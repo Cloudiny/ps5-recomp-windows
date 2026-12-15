@@ -12,10 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from hub import APP_NAME, CATALOG_URL, HUB_ROOT, config_home, data_home
+from hub import APP_NAME, CATALOG_URL, HUB_ROOT, __version__, config_home, data_home
 
 FALLBACK_CATALOG_PATH = HUB_ROOT / "hub" / "data" / "ports_fallback.json"
-USER_AGENT = f"{APP_NAME}/0.1.0 (+https://github.com/Cloudiny/ps5-recomp-windows)"
+USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
 
 
 @dataclass

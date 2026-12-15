@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
 import shutil
 import sys
 import tarfile
@@ -26,6 +27,7 @@ from hub import (  # noqa: E402
     MARKER,
     MARKER_PATH,
     ROOTFS_NAME,
+    RUNTIME_ABI_VERSION,
     SDK_ARCHIVE,
     SDK_DIGEST,
     SDK_SHARED_URL,
@@ -34,6 +36,7 @@ from hub import (  # noqa: E402
 
 LOCK = ROOT / "scripts" / "windows_runtime.lock"
 DEFAULT_OUTPUT = ROOT / "out" / f"{APP_NAME}-v{__version__}-windows-x64.zip"
+DEFAULT_CORE_OUTPUT = ROOT / "out" / f"{APP_NAME}-v{__version__}-windows-core-update.zip"
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 
@@ -200,25 +203,83 @@ def build_hub_zip(
     return output
 
 
+def build_core_update_zip(output: Path = DEFAULT_CORE_OUTPUT) -> Path:
+    """Package lightweight Windows core-update ZIP (manifest.json, hub/, assets/, docs) + .sha256."""
+    icon_path = ROOT / "assets" / "hub-icon.png"
+    if not icon_path.is_file():
+        raise FileNotFoundError(f"Hub icon missing: {icon_path}. Run scripts/generate_hub_icon.py first.")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        work = Path(temp)
+        shutil.copytree(
+            ROOT / "hub",
+            work / "hub",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        shutil.copytree(ROOT / "assets", work / "assets")
+        for doc in ("LICENSE", "NOTICE", "README.md"):
+            src_doc = ROOT / doc
+            if src_doc.is_file():
+                shutil.copyfile(src_doc, work / doc)
+
+        manifest = {
+            "app_name": APP_NAME,
+            "version": __version__,
+            "min_runtime_abi": RUNTIME_ABI_VERSION,
+        }
+        (work / "manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+
+        tmp_zip = work / f".{output.name}.tmp"
+        with zipfile.ZipFile(tmp_zip, "w") as zf:
+            for item in sorted(work.rglob("*")):
+                if item.is_dir() or item == tmp_zip:
+                    continue
+                arcname = item.relative_to(work).as_posix()
+                compress = zipfile.ZIP_STORED if item.suffix in (".png", ".zip") else zipfile.ZIP_DEFLATED
+                zf.write(item, arcname, compress_type=compress)
+        tmp_zip.replace(output)
+
+    sha_out = Path(f"{output}.sha256")
+    sha_out.write_text(f"{file_sha256(output)}  {output.name}\n", encoding="ascii")
+    return output
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=ROOT / "build" / "windows-downloads")
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--rootfs", type=Path, required=True)
-    parser.add_argument("--rootfs-sha256", type=Path, required=True)
-    parser.add_argument("--package-manifest", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--core-only", action="store_true", help="Build only the lightweight core-update ZIP.")
+    parser.add_argument("--rootfs", type=Path, default=None)
+    parser.add_argument("--rootfs-sha256", type=Path, default=None)
+    parser.add_argument("--package-manifest", type=Path, default=None)
     parser.add_argument("--sdk-archive", type=Path, default=None)
     args = parser.parse_args(argv)
 
+    if args.core_only:
+        core_out = args.out or DEFAULT_CORE_OUTPUT
+        out = build_core_update_zip(core_out)
+        print(f"[ok] Packaged core update {out} ({out.stat().st_size / 1024:.1f} KiB)")
+        return 0
+
+    if not args.rootfs or not args.rootfs_sha256 or not args.package_manifest:
+        parser.error("--rootfs, --rootfs-sha256, and --package-manifest are required unless --core-only is set")
+
+    full_out = args.out or DEFAULT_OUTPUT
     out = build_hub_zip(
         cache=args.cache,
-        output=args.out,
+        output=full_out,
         rootfs=args.rootfs,
         rootfs_sha256=args.rootfs_sha256,
         package_manifest=args.package_manifest,
         sdk_archive=args.sdk_archive,
     )
     print(f"[ok] Packaged {out} ({out.stat().st_size / (1024**2):.1f} MiB)")
+    core_out = full_out.parent / DEFAULT_CORE_OUTPUT.name
+    core_pkg = build_core_update_zip(core_out)
+    print(f"[ok] Packaged core update {core_pkg} ({core_pkg.stat().st_size / 1024:.1f} KiB)")
     return 0
 
 

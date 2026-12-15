@@ -27,10 +27,12 @@ from hub import (
     SDK_SHARED_URL,
     SHARED_SDK_LINUX_DIR,
     WSL_USER,
+    __version__,
     data_home,
     hub_root,
 )
 
+USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
 ProgressCb = Callable[[int, str], None]
 
 _WSL_UNC_RE = re.compile(r"^[\\/]{2}(wsl\$|wsl\.localhost)[\\/]([^\\/]+)", re.IGNORECASE)
@@ -230,7 +232,7 @@ def ensure_linux_ps5_kit(progress: ProgressCb | None = None) -> Path:
             progress(5, f"[SDK] Downloading {SDK_ARCHIVE} from Cloudiny/ps5-kit...")
         req = urllib.request.Request(
             SDK_SHARED_URL,
-            headers={"User-Agent": f"{APP_NAME}/0.1.0 (+https://github.com/Cloudiny/ps5-recomp-windows)"},
+            headers={"User-Agent": USER_AGENT},
         )
         downloaded = 0
         with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:

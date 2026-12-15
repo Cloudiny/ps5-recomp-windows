@@ -7,7 +7,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+RUNTIME_ABI_VERSION = 2
 
 APP_NAME = "PS5RecompHub"
 APP_TITLE = "Cloudiny PS5 Recomp Hub"

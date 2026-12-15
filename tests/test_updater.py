@@ -1,0 +1,518 @@
+# ps5-recomp-windows — TDD tests for v0.2.0 self-updater & core-update packaging.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Automated tests for hub.updater, version/User-Agent wiring, and --core-only packaging."""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import hub  # noqa: E402
+from hub import catalog, wsl_runtime  # noqa: E402
+
+
+class _TestHTTPServer:
+    """Minimal threaded HTTP server for real urllib requests in updater tests."""
+
+    def __init__(self, routes: dict[str, tuple[int, bytes, str]]) -> None:
+        self.routes = routes
+        self.requests: list[tuple[str, str]] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                ua = self.headers.get("User-Agent", "")
+                outer.requests.append((self.path, ua))
+                entry = outer.routes.get(self.path)
+                if entry is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                status, body, content_type = entry
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> _TestHTTPServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
+
+
+def _write_core_zip(
+    path: Path,
+    entries: dict[str, bytes],
+    *,
+    symlinks: list[tuple[str, str]] | None = None,
+) -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+        for link_name, target in symlinks or []:
+            info = zipfile.ZipInfo(link_name)
+            info.create_system = 3  # Unix
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, target.encode("utf-8"))
+    return path
+
+
+def test_version_abi_and_dynamic_user_agents() -> None:
+    assert hub.__version__ == "0.2.0"
+    assert hub.RUNTIME_ABI_VERSION == 2
+    assert "PS5RecompHub/0.2.0" in catalog.USER_AGENT
+    assert "PS5RecompHub/0.2.0" in wsl_runtime.USER_AGENT
+
+
+def test_parse_semver_and_is_newer_version() -> None:
+    from hub.updater import is_newer_version, parse_semver
+
+    assert parse_semver("0.2.0")[:3] == (0, 2, 0)
+    assert parse_semver("v0.2.1")[:3] == (0, 2, 1)
+    assert parse_semver("1.10.3-beta.1") == (1, 10, 3, ("beta", 1))
+
+    assert is_newer_version("v0.2.1", "0.2.0") is True
+    assert is_newer_version("0.10.0", "0.2.0") is True
+    assert is_newer_version("1.10.3", "1.10.3-beta.1") is True
+    assert is_newer_version("1.10.3-beta.2", "1.10.3-beta.1") is True
+
+    assert is_newer_version("0.2.0", "0.2.0") is False
+    assert is_newer_version("v0.2.0", "0.2.0") is False
+    assert is_newer_version("0.1.9", "0.2.0") is False
+    assert is_newer_version("1.10.3-beta.1", "1.10.3") is False
+
+
+def _release_payload(
+    *,
+    tag: str = "v0.2.1",
+    body: str = "Bug fixes",
+    assets: list[dict[str, Any]] | None = None,
+) -> bytes:
+    if assets is None:
+        assets = [
+            {
+                "name": f"PS5RecompHub-{tag}-linux-x64.AppImage",
+                "browser_download_url": f"https://example.invalid/PS5RecompHub-{tag}-linux-x64.AppImage",
+                "size": 12345,
+            },
+            {
+                "name": f"PS5RecompHub-{tag}-linux-x64.AppImage.sha256",
+                "browser_download_url": f"https://example.invalid/PS5RecompHub-{tag}-linux-x64.AppImage.sha256",
+                "size": 96,
+            },
+            {
+                "name": f"PS5RecompHub-{tag}-windows-core-update.zip",
+                "browser_download_url": f"https://example.invalid/PS5RecompHub-{tag}-windows-core-update.zip",
+                "size": 5432,
+            },
+            {
+                "name": f"PS5RecompHub-{tag}-windows-core-update.zip.sha256",
+                "browser_download_url": f"https://example.invalid/PS5RecompHub-{tag}-windows-core-update.zip.sha256",
+                "size": 96,
+            },
+        ]
+    return json.dumps(
+        {
+            "tag_name": tag,
+            "html_url": f"https://github.com/Cloudiny/ps5-recomp-windows/releases/tag/{tag}",
+            "body": body,
+            "assets": assets,
+        }
+    ).encode("utf-8")
+
+
+def test_check_for_hub_update_linux_appimage_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hub.updater import check_for_hub_update
+
+    appimg = tmp_path / "PS5RecompHub.AppImage"
+    appimg.write_bytes(b"old-appimage")
+    monkeypatch.setenv("APPIMAGE", str(appimg))
+
+    routes = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(tag="v0.2.1"),
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes) as srv:
+        info = check_for_hub_update(
+            current_version="0.2.0",
+            platform="linux",
+            api_base=srv.base_url,
+        )
+
+    assert info is not None
+    assert info.update_kind == "linux_appimage"
+    assert info.latest_version == "0.2.1"
+    assert info.tag == "v0.2.1"
+    assert info.asset_name == "PS5RecompHub-v0.2.1-linux-x64.AppImage"
+    assert info.sha256_url is not None and info.sha256_url.endswith(".AppImage.sha256")
+    assert any("PS5RecompHub/0.2.0" in ua for _, ua in srv.requests)
+
+
+def test_check_for_hub_update_linux_without_appimage_falls_back_to_manual(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hub.updater import check_for_hub_update
+
+    monkeypatch.delenv("APPIMAGE", raising=False)
+    routes = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(tag="v0.2.1"),
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes) as srv:
+        info = check_for_hub_update(
+            current_version="0.2.0",
+            platform="linux",
+            api_base=srv.base_url,
+        )
+
+    assert info is not None
+    assert info.update_kind == "manual_release"
+
+
+def test_check_for_hub_update_windows_core_zip_and_reinstall_marker() -> None:
+    from hub.updater import check_for_hub_update
+
+    routes_normal = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(tag="v0.2.1", body="Core update available."),
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes_normal) as srv:
+        info = check_for_hub_update(
+            current_version="0.2.0",
+            platform="win32",
+            api_base=srv.base_url,
+        )
+
+    assert info is not None
+    assert info.update_kind == "windows_core_zip"
+    assert info.asset_name == "PS5RecompHub-v0.2.1-windows-core-update.zip"
+    assert info.sha256_url is not None and info.sha256_url.endswith("-core-update.zip.sha256")
+
+    routes_reinstall = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(
+                tag="v0.3.0",
+                body="Python runtime upgraded [requires-full-reinstall].",
+            ),
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes_reinstall) as srv:
+        info_reinstall = check_for_hub_update(
+            current_version="0.2.0",
+            platform="win32",
+            api_base=srv.base_url,
+        )
+
+    assert info_reinstall is not None
+    assert info_reinstall.update_kind == "manual_release"
+
+
+def test_check_for_hub_update_returns_none_when_not_newer() -> None:
+    from hub.updater import check_for_hub_update
+
+    routes = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(tag="v0.2.0"),
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes) as srv:
+        assert (
+            check_for_hub_update(
+                current_version="0.2.0",
+                platform="win32",
+                api_base=srv.base_url,
+            )
+            is None
+        )
+
+
+def test_download_verified_asset_success_and_sha_mismatch(tmp_path: Path) -> None:
+    from hub.updater import download_verified_asset
+
+    payload = b"verified-binary-payload-123456"
+    good_sha = hashlib.sha256(payload).hexdigest()
+    bad_sha = "0" * 64
+
+    routes = {
+        "/asset.bin": (200, payload, "application/octet-stream"),
+        "/asset.bin.sha256": (200, f"{good_sha}  asset.bin\n".encode("ascii"), "text/plain"),
+        "/asset.bin.badsha": (200, f"{bad_sha}  asset.bin\n".encode("ascii"), "text/plain"),
+    }
+
+    with _TestHTTPServer(routes) as srv:
+        dest_ok = tmp_path / "good" / "asset.bin"
+        out = download_verified_asset(
+            f"{srv.base_url}/asset.bin",
+            f"{srv.base_url}/asset.bin.sha256",
+            dest_ok,
+        )
+        assert out == dest_ok
+        assert dest_ok.read_bytes() == payload
+        assert not (dest_ok.parent / "asset.bin.part").exists()
+
+        dest_bad = tmp_path / "bad" / "asset.bin"
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            download_verified_asset(
+                f"{srv.base_url}/asset.bin",
+                f"{srv.base_url}/asset.bin.badsha",
+                dest_bad,
+            )
+        assert not dest_bad.exists()
+        assert not (dest_bad.parent / "asset.bin.part").exists()
+
+
+def test_apply_linux_appimage_update_stages_chmods_and_replaces(tmp_path: Path) -> None:
+    from hub.updater import apply_linux_appimage_update
+
+    target_dir = tmp_path / "bin"
+    target_dir.mkdir()
+    target = target_dir / "PS5RecompHub.AppImage"
+    target.write_bytes(b"old-binary")
+    os.chmod(target, 0o644)
+
+    dl_dir = tmp_path / "downloads"
+    dl_dir.mkdir()
+    downloaded = dl_dir / "PS5RecompHub-v0.2.1-linux-x64.AppImage"
+    downloaded.write_bytes(b"new-binary-elf")
+
+    result = apply_linux_appimage_update(downloaded, target)
+    assert result == target
+    assert target.read_bytes() == b"new-binary-elf"
+    mode = stat.S_IMODE(target.stat().st_mode)
+    assert mode == 0o755
+    # Ensure no leftover staging files in target directory
+    assert [p.name for p in target_dir.iterdir()] == ["PS5RecompHub.AppImage"]
+
+
+def _make_fake_windows_install(root: Path) -> Path:
+    project = root / "project"
+    (project / "hub").mkdir(parents=True)
+    (project / "hub" / "__init__.py").write_text('__version__ = "0.2.0"\n', encoding="utf-8")
+    (project / "hub" / "stale_old_module.py").write_text("# stale\n", encoding="utf-8")
+    (project / "assets").mkdir()
+    (project / "assets" / "hub-icon.png").write_bytes(b"old-icon")
+    (project / "wsl-rootfs.tar").write_bytes(b"BIG-ROOTFS")
+    (project / "ps5-kit-v1.tar.zst").write_bytes(b"BIG-SDK")
+    (root / "runtime").mkdir()
+    (root / "runtime" / "pythonw.exe").write_bytes(b"PYEXE")
+    (root / "out").mkdir()
+    (root / "out" / "save.txt").write_text("keep-me", encoding="utf-8")
+    (root / "PS5RecompHub.exe").write_bytes(b"LAUNCHER")
+    return root
+
+
+def test_apply_windows_core_update_rejects_unsafe_and_incompatible_zips(tmp_path: Path) -> None:
+    from hub.updater import apply_windows_core_update
+
+    install = _make_fake_windows_install(tmp_path / "install")
+    valid_manifest = json.dumps({"version": "0.2.1", "min_runtime_abi": 2}).encode("utf-8")
+
+    # 1. Path traversal
+    traversal_zip = _write_core_zip(
+        tmp_path / "traversal.zip",
+        {"manifest.json": valid_manifest, "../escape.txt": b"pwn"},
+    )
+    with pytest.raises(ValueError):
+        apply_windows_core_update(traversal_zip, install)
+
+    # 2. Absolute path
+    abs_zip = _write_core_zip(
+        tmp_path / "abs.zip",
+        {"manifest.json": valid_manifest, "/etc/passwd": b"pwn"},
+    )
+    with pytest.raises(ValueError):
+        apply_windows_core_update(abs_zip, install)
+
+    # 3. Symlink entry
+    sym_zip = _write_core_zip(
+        tmp_path / "sym.zip",
+        {"manifest.json": valid_manifest, "hub/__init__.py": b"ok"},
+        symlinks=[("hub/evil_link", "/etc/passwd")],
+    )
+    with pytest.raises(ValueError):
+        apply_windows_core_update(sym_zip, install)
+
+    # 4. Disallowed member outside allowlist
+    disallowed_zip = _write_core_zip(
+        tmp_path / "disallowed.zip",
+        {"manifest.json": valid_manifest, "runtime/pythonw.exe": b"trojan"},
+    )
+    with pytest.raises(ValueError):
+        apply_windows_core_update(disallowed_zip, install)
+
+    # 5. Incompatible min_runtime_abi > RUNTIME_ABI_VERSION
+    abi_zip = _write_core_zip(
+        tmp_path / "bad_abi.zip",
+        {
+            "manifest.json": json.dumps({"version": "0.9.0", "min_runtime_abi": 99}).encode("utf-8"),
+            "hub/__init__.py": b'__version__ = "0.9.0"\n',
+        },
+    )
+    with pytest.raises(ValueError):
+        apply_windows_core_update(abi_zip, install)
+
+    # Original install must remain completely untouched
+    assert (install / "project" / "hub" / "__init__.py").read_text(encoding="utf-8") == '__version__ = "0.2.0"\n'
+    assert (install / "project" / "hub" / "stale_old_module.py").is_file()
+    assert (install / "runtime" / "pythonw.exe").read_bytes() == b"PYEXE"
+
+
+def test_apply_windows_core_update_swaps_hub_and_assets_preserving_runtime(tmp_path: Path) -> None:
+    from hub.updater import apply_windows_core_update
+
+    install = _make_fake_windows_install(tmp_path / "install")
+    good_zip = _write_core_zip(
+        tmp_path / "core-update.zip",
+        {
+            "manifest.json": json.dumps({"version": "0.2.1", "min_runtime_abi": 2}).encode("utf-8"),
+            "hub/__init__.py": b'__version__ = "0.2.1"\n',
+            "hub/new_mod.py": b"NEW = True\n",
+            "assets/hub-icon.png": b"new-icon",
+            "README.md": b"updated readme\n",
+        },
+    )
+
+    manifest = apply_windows_core_update(good_zip, install)
+    assert manifest["version"] == "0.2.1"
+    assert (install / "project" / "hub" / "__init__.py").read_bytes() == b'__version__ = "0.2.1"\n'
+    assert (install / "project" / "hub" / "new_mod.py").is_file()
+    assert not (install / "project" / "hub" / "stale_old_module.py").exists()
+    assert (install / "project" / "assets" / "hub-icon.png").read_bytes() == b"new-icon"
+    assert (install / "project" / "README.md").read_bytes() == b"updated readme\n"
+
+    # Preserved large/runtime/output artifacts
+    assert (install / "project" / "wsl-rootfs.tar").read_bytes() == b"BIG-ROOTFS"
+    assert (install / "project" / "ps5-kit-v1.tar.zst").read_bytes() == b"BIG-SDK"
+    assert (install / "runtime" / "pythonw.exe").read_bytes() == b"PYEXE"
+    assert (install / "out" / "save.txt").read_text(encoding="utf-8") == "keep-me"
+
+
+def test_relaunch_hub_linux_clears_appimage_env_and_windows_spawns_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hub.updater import relaunch_hub
+
+    appimg = tmp_path / "PS5RecompHub.AppImage"
+    appimg.write_bytes(b"appimage")
+    monkeypatch.setenv("APPIMAGE", str(appimg))
+    monkeypatch.setenv("APPDIR", "/tmp/.mount_old")
+    monkeypatch.setenv("ARGV0", "PS5RecompHub.AppImage")
+    monkeypatch.setenv("OWD", "/tmp")
+    monkeypatch.setenv("PYTHONPATH", "/tmp/.mount_old/usr/share/ps5-recomp-hub")
+    monkeypatch.setenv("KEEP_CUSTOM_VAR", "1")
+
+    spawned: list[tuple[list[str], dict[str, str]]] = []
+    exited: list[int] = []
+
+    relaunch_hub(
+        platform="linux",
+        spawn_fn=lambda cmd, env: spawned.append((list(cmd), dict(env))),
+        exit_fn=lambda code: exited.append(code),
+    )
+
+    assert len(spawned) == 1
+    cmd, child_env = spawned[0]
+    assert cmd == [str(appimg)]
+    for var in ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "PYTHONPATH"):
+        assert var not in child_env
+    assert child_env.get("KEEP_CUSTOM_VAR") == "1"
+    assert exited == [0]
+
+    # Windows relaunch resolves PS5RecompHub.exe
+    win_root = tmp_path / "win_hub"
+    win_root.mkdir()
+    win_exe = win_root / "PS5RecompHub.exe"
+    win_exe.write_bytes(b"MZ")
+
+    win_spawned: list[tuple[list[str], dict[str, str]]] = []
+    win_exited: list[int] = []
+    relaunch_hub(
+        platform="win32",
+        hub_install_root=win_root,
+        spawn_fn=lambda cmd, env: win_spawned.append((list(cmd), dict(env))),
+        exit_fn=lambda code: win_exited.append(code),
+    )
+    assert len(win_spawned) == 1
+    assert win_spawned[0][0] == [str(win_exe)]
+    assert win_exited == [0]
+
+
+def test_make_windows_hub_core_only_cli_emits_valid_zip_and_sha256(tmp_path: Path) -> None:
+    out_zip = tmp_path / "PS5RecompHub-core.zip"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "make_windows_hub.py"),
+            "--core-only",
+            "--out",
+            str(out_zip),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out_zip.is_file(), res.stdout + res.stderr
+    sha_file = Path(f"{out_zip}.sha256")
+    assert sha_file.is_file()
+
+    expected_sha = sha_file.read_text(encoding="ascii").split()[0].lower()
+    actual_sha = hashlib.sha256(out_zip.read_bytes()).hexdigest()
+    assert actual_sha == expected_sha
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+        assert "manifest.json" in names
+        assert "hub/__init__.py" in names
+        assert "assets/hub-icon.png" in names
+        assert not any("wsl-rootfs.tar" in n for n in names)
+        assert not any("ps5-kit-v1.tar.zst" in n for n in names)
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["version"] == hub.__version__
+        assert manifest["min_runtime_abi"] == hub.RUNTIME_ABI_VERSION
