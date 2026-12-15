@@ -24,6 +24,7 @@ from hub import (
     ROOTFS_NAME,
     SDK_ARCHIVE,
     SDK_DIGEST,
+    SDK_SHARED_URL,
     SHARED_SDK_LINUX_DIR,
     WSL_USER,
     data_home,
@@ -197,6 +198,85 @@ def list_wsl_distros() -> set[str]:
     }
 
 
+def linux_ps5_kit_dir() -> Path:
+    """Resolve the active Linux ps5-kit directory (PS5_SDK_SRC or ~/ps5-kit)."""
+    env_sdk = os.environ.get("PS5_SDK_SRC", "").strip()
+    if env_sdk and (Path(env_sdk) / "tools" / "bin" / "clang").is_file():
+        return Path(env_sdk)
+    for cand in (Path.home() / "ps5-kit", Path.home() / "ps5-sdk"):
+        if (cand / "tools" / "bin" / "clang").is_file():
+            return cand
+    return Path.home() / "ps5-kit"
+
+
+def ensure_linux_ps5_kit(progress: ProgressCb | None = None) -> Path:
+    """Download, SHA-256-verify, and extract shared ps5-kit-v1 into ~/ps5-kit on Linux."""
+    existing = linux_ps5_kit_dir()
+    if (existing / "tools" / "bin" / "clang").is_file():
+        if progress:
+            progress(100, f"[SDK] Linux ps5-kit ready ({existing})")
+        return existing
+
+    import urllib.request
+
+    target = Path.home() / "ps5-kit"
+    cache_dir = data_home() / "sdk"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    archive = cache_dir / SDK_ARCHIVE
+
+    if not (archive.is_file() and file_sha256(archive) == SDK_DIGEST):
+        tmp = archive.with_suffix(archive.suffix + ".part")
+        if progress:
+            progress(5, f"[SDK] Downloading {SDK_ARCHIVE} from Cloudiny/ps5-kit...")
+        req = urllib.request.Request(
+            SDK_SHARED_URL,
+            headers={"User-Agent": f"{APP_NAME}/0.1.0 (+https://github.com/Cloudiny/ps5-recomp-windows)"},
+        )
+        downloaded = 0
+        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+            cl = resp.headers.get("Content-Length")
+            total = int(cl) if cl and cl.isdigit() else 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if progress and total > 0:
+                    pct = min(78, 5 + int(downloaded * 73 / total))
+                    progress(
+                        pct,
+                        f"[SDK] Downloading ps5-kit-v1 ({downloaded / (1024**2):.1f}/{total / (1024**2):.1f} MB)...",
+                    )
+        if progress:
+            progress(80, "[SDK] Verifying ps5-kit-v1 SHA-256...")
+        got = file_sha256(tmp)
+        if got != SDK_DIGEST:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"ps5-kit-v1 SHA-256 mismatch: expected {SDK_DIGEST[:12]}..., got {got[:12]}...")
+        tmp.replace(archive)
+
+    if progress:
+        progress(86, f"[SDK] Extracting ps5-kit-v1 -> {target}...")
+    stage = target.parent / f".{target.name}.staging"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "--zstd", "-xf", str(archive), "-C", str(stage)], check=True)
+    src = stage / "ps5-kit" if (stage / "ps5-kit" / "tools" / "bin" / "clang").is_file() else stage
+    if not (src / "tools" / "bin" / "clang").is_file():
+        shutil.rmtree(stage, ignore_errors=True)
+        raise RuntimeError("Extracted ps5-kit archive is missing tools/bin/clang")
+    if target.exists():
+        shutil.rmtree(target)
+    src.rename(target)
+    if stage.exists():
+        shutil.rmtree(stage, ignore_errors=True)
+    if progress:
+        progress(100, f"[SDK] Installed ps5-kit-v1 -> {target}")
+    return target
+
+
 def probe_runtime_status(base_root: Path | None = None) -> RuntimeStatus:
     """Fast non-destructive probe used by the Hub UI header badge."""
     rootfs_img, rootfs_chk = resolve_bundled_rootfs(base_root)
@@ -205,14 +285,20 @@ def probe_runtime_status(base_root: Path | None = None) -> RuntimeStatus:
     sdk_bundled = sdk_arc.is_file()
 
     if sys.platform != "win32":
+        kit_dir = linux_ps5_kit_dir()
+        sdk_ok = (kit_dir / "tools" / "bin" / "clang").is_file()
         return RuntimeStatus(
             is_windows=False,
             wsl_installed=False,
-            distro_ready=False,
-            sdk_ready=False,
+            distro_ready=True,
+            sdk_ready=sdk_ok,
             rootfs_bundled=rootfs_bundled,
             sdk_bundled=sdk_bundled,
-            detail="Linux preview mode (AppImages run natively on Linux)",
+            detail=(
+                f"Native Linux + ps5-kit ready ({kit_dir})"
+                if sdk_ok
+                else "Native Linux · Click to download shared ps5-kit-v1 (~263 MB) into ~/ps5-kit"
+            ),
         )
 
     try:

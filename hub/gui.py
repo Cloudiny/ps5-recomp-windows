@@ -74,9 +74,11 @@ from hub.catalog import (
 )
 from hub.wsl_runtime import (
     RuntimeStatus,
+    ensure_linux_ps5_kit,
     ensure_shared_sdk,
     ensure_universal_distro,
     extract_appimage_windows,
+    linux_ps5_kit_dir,
     probe_runtime_status,
 )
 
@@ -99,11 +101,14 @@ STRINGS: dict[str, str] = {
     "wsl_ready": "WSL2 + ps5-kit ready",
     "wsl_pending": "WSL2 ready · One-time setup on launch",
     "wsl_missing": "WSL2 not detected",
-    "linux_mode": "Native Linux mode",
-    "footer_ready": "One shared WSL2 + ps5-kit runtime for all ports (~15–26 MB Linux AppImage per game).",
+    "linux_ready": "Linux + ps5-kit ready",
+    "linux_install_sdk": "Linux · Install ps5-kit",
+    "footer_ready": "One hub for every Cloudiny PS5 Static Recompilation (~15–26 MB Linux AppImage per game).",
     "no_matches": "No ports match your search.",
     "prepare_wsl_title": "Prepare Shared WSL2 Runtime",
     "prepare_wsl_msg": "This imports the offline PS5RecompHub-v2 runtime and unpacks shared ps5-kit-v1 once. Continue?",
+    "prepare_linux_sdk_title": "Install Shared ps5-kit-v1",
+    "prepare_linux_sdk_msg": "Download and verify shared ps5-kit-v1 (~263 MB) from Cloudiny/ps5-kit into ~/ps5-kit? Continue?",
     "error_title": "Could Not Launch Builder",
 }
 
@@ -170,10 +175,14 @@ class PrepareRuntimeWorker(QThread):
 
     def run(self) -> None:
         try:
-            ensure_universal_distro(lambda p, m: self.progress.emit(p, m))
-            ensure_shared_sdk(lambda p, m: self.progress.emit(p, m))
-            self.progress.emit(100, f"{DISTRO} + ps5-kit-v1 ready.")
-            self.finished_ok.emit(f"{DISTRO} + ps5-kit-v1 ready!")
+            if sys.platform == "win32":
+                ensure_universal_distro(lambda p, m: self.progress.emit(p, m))
+                ensure_shared_sdk(lambda p, m: self.progress.emit(p, m))
+                self.progress.emit(100, f"{DISTRO} + ps5-kit-v1 ready.")
+                self.finished_ok.emit(f"{DISTRO} + ps5-kit-v1 ready!")
+            else:
+                kit = ensure_linux_ps5_kit(lambda p, m: self.progress.emit(p, m))
+                self.finished_ok.emit(f"Shared ps5-kit-v1 ready at {kit}")
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -1199,7 +1208,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._brand_title.setStyleSheet(
             "color: #f5f8ff; font-size: 18px; font-weight: 800; letter-spacing: 0.6px;"
         )
-        self._brand_sub = QLabel("Cloudiny · Universal Windows Runner")
+        self._brand_sub = QLabel("Cloudiny · Universal PS5 Recomp Hub")
         self._brand_sub.setStyleSheet("color: #889ab8; font-size: 11px; font-weight: 600;")
         brand_box.addWidget(self._brand_title)
         brand_box.addWidget(self._brand_sub)
@@ -1557,7 +1566,10 @@ class PS5RecompHubWindow(QMainWindow):
     def _render_wsl_badge(self, status: RuntimeStatus) -> None:
         tr = STRINGS
         if not status.is_windows:
-            dot, text = "#4da3ff", tr["linux_mode"]
+            if status.sdk_ready:
+                dot, text = "#38d39f", tr["linux_ready"]
+            else:
+                dot, text = "#f5c542", tr["linux_install_sdk"]
         elif status.distro_ready and status.sdk_ready:
             dot, text = "#38d39f", tr["wsl_ready"]
         elif status.wsl_installed:
@@ -1576,7 +1588,7 @@ class PS5RecompHubWindow(QMainWindow):
         )
 
     def _on_wsl_badge_clicked(self) -> None:
-        if self._runtime_status is None or not self._runtime_status.is_windows:
+        if self._runtime_status is None:
             return
         if self._active_worker is not None and self._active_worker.isRunning():
             return
@@ -1584,7 +1596,11 @@ class PS5RecompHubWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME, self._runtime_status.detail)
             return
         tr = STRINGS
-        reply = QMessageBox.question(self, tr["prepare_wsl_title"], tr["prepare_wsl_msg"])
+        if self._runtime_status.is_windows:
+            title, msg = tr["prepare_wsl_title"], tr["prepare_wsl_msg"]
+        else:
+            title, msg = tr["prepare_linux_sdk_title"], tr["prepare_linux_sdk_msg"]
+        reply = QMessageBox.question(self, title, msg)
         if reply != QMessageBox.StandardButton.Yes:
             return
         worker = PrepareRuntimeWorker(self)
@@ -1647,6 +1663,7 @@ class PS5RecompHubWindow(QMainWindow):
     def _on_ready_to_spawn(self, port_id: str | None, info: dict[str, Any]) -> None:
         self._set_port_busy(port_id, None)
         mode = info.get("mode")
+        env = os.environ.copy()
         if mode == "windows_bridge":
             cmd = [
                 sys.executable,
@@ -1659,8 +1676,14 @@ class PS5RecompHubWindow(QMainWindow):
             ]
         else:
             cmd = [str(info["appimage"])]
+            kit_dir = linux_ps5_kit_dir()
+            if (kit_dir / "tools" / "bin" / "clang").is_file():
+                env.setdefault("PS5_SDK_SRC", str(kit_dir))
+            # Clear parent AppImage env vars so child port AppImages mount cleanly
+            for k in ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "PYTHONPATH"):
+                env.pop(k, None)
 
-        proc = subprocess.Popen(cmd, shell=False)
+        proc = subprocess.Popen(cmd, env=env, shell=False)
         self._child_procs.append(proc)
         self._status_label.setText(f"Launched {Path(info['appimage']).name} ({info.get('tag', '')})")
         # Refresh WSL badge after successful first-time provisioning
