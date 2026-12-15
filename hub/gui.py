@@ -20,6 +20,7 @@ from PyQt6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QVariantAnimation,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -248,23 +249,25 @@ class LaunchPortWorker(QThread):
 
 
 class TiltCardWidget(QWidget):
-    """3D-tilt Collector's Steelbook Card with specular glare, Title ID badge & Launch CTA."""
+    """3D-tilt Collector's Steelbook Card with cached artwork, 2-layer parallax, glare & sheen."""
 
     clicked = pyqtSignal(object)
     launch_requested = pyqtSignal(object)
     cover_changed = pyqtSignal(str)
 
+    MAX_TILT_DEG = 16.0
+
     def __init__(
         self,
         port: PortEntry,
         *,
-        lang: str = "es",
+        lang: str = "en",
         compact: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.port = port
-        self.lang = lang
+        self.lang = "en"
         self.compact = compact
         self._focused = True
         self._base_yaw = 0.0
@@ -272,12 +275,20 @@ class TiltCardWidget(QWidget):
         self._hover_pitch = 0.0
         self._cur_yaw = 0.0
         self._cur_pitch = 0.0
+        self._cur_scale = 1.0
+        self._tgt_scale = 1.0
+        self._glare_alpha = 0.0
+        self._tgt_glare_alpha = 0.0
+        self._sheen_pos = -0.5
+        self._sheen_active = False
         self._mouse_nx = 0.0
         self._mouse_ny = 0.0
         self._hovered = False
         self._busy_pct: int | None = None
         self._busy_text = ""
         self._cover_pixmap: QPixmap | None = None
+        self._art_cache: QPixmap | None = None
+        self._art_cache_size = QSize()
         self._cover_btn_rect = QRectF()
         self._cta_btn_rect = QRectF()
         self._cta_hovered = False
@@ -288,11 +299,24 @@ class TiltCardWidget(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         if compact:
-            self.setFixedSize(268, 392)
+            self.setFixedSize(284, 412)
         else:
-            self.setFixedSize(336, 486)
+            self.setFixedSize(372, 526)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
 
         self._reload_cover()
+
+    def _ensure_anim(self) -> None:
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def trigger_sheen(self) -> None:
+        self._sheen_pos = -0.45
+        self._sheen_active = True
+        self._ensure_anim()
 
     def _reload_cover(self) -> None:
         p = get_custom_cover(self.port.id)
@@ -301,13 +325,15 @@ class TiltCardWidget(QWidget):
             self._cover_pixmap = pm if not pm.isNull() else None
         else:
             self._cover_pixmap = None
+        self._art_cache = None
         self.update()
 
     def set_lang(self, lang: str) -> None:
-        self.lang = lang
+        self.lang = "en"
         self.update()
 
     def set_carousel_pose(self, *, focused: bool, base_yaw: float, size: QSize) -> None:
+        was_focused = self._focused
         self._focused = focused
         self._base_yaw = base_yaw
         if self.size() != size:
@@ -315,6 +341,11 @@ class TiltCardWidget(QWidget):
         if not focused:
             self._hover_yaw = 0.0
             self._hover_pitch = 0.0
+            self._tgt_glare_alpha = 0.0
+            self._tgt_scale = 1.0
+        elif not was_focused:
+            self.trigger_sheen()
+        self._ensure_anim()
         self.update()
 
     def set_busy(self, pct: int | None, text: str = "") -> None:
@@ -322,45 +353,83 @@ class TiltCardWidget(QWidget):
         self._busy_text = text
         self.update()
 
+    def _on_anim_tick(self) -> None:
+        if not self.tick_animation():
+            self._anim_timer.stop()
+
     def tick_animation(self) -> bool:
         target_yaw = self._base_yaw + (self._hover_yaw if (self._focused or self.compact) else 0.0)
         target_pitch = self._hover_pitch if (self._focused or self.compact) else 0.0
-        dy = target_yaw - self._cur_yaw
-        dp = target_pitch - self._cur_pitch
-        if abs(dy) < 0.04 and abs(dp) < 0.04:
+        lerp = 0.34 if self._hovered else 0.12
+        self._cur_yaw += (target_yaw - self._cur_yaw) * lerp
+        self._cur_pitch += (target_pitch - self._cur_pitch) * lerp
+        self._cur_scale += (self._tgt_scale - self._cur_scale) * 0.22
+        self._glare_alpha += (self._tgt_glare_alpha - self._glare_alpha) * (0.28 if self._hovered else 0.12)
+
+        if self._sheen_active:
+            self._sheen_pos += 0.065
+            if self._sheen_pos >= 1.55:
+                self._sheen_active = False
+
+        settled = (
+            abs(target_yaw - self._cur_yaw) < 0.05
+            and abs(target_pitch - self._cur_pitch) < 0.05
+            and abs(self._tgt_scale - self._cur_scale) < 0.002
+            and abs(self._tgt_glare_alpha - self._glare_alpha) < 0.005
+            and not self._sheen_active
+        )
+        if settled:
             self._cur_yaw = target_yaw
             self._cur_pitch = target_pitch
+            self._cur_scale = self._tgt_scale
+            self._glare_alpha = self._tgt_glare_alpha
+            self.update()
             return False
-        self._cur_yaw += dy * 0.18
-        self._cur_pitch += dp * 0.18
         self.update()
         return True
 
+    def _card_rect(self) -> QRectF:
+        pad = 32.0 if not self.compact else 20.0
+        return QRectF(pad, pad, max(80.0, self.width() - 2.0 * pad), max(120.0, self.height() - 2.0 * pad))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        if self._focused or self.compact:
+            self._tgt_glare_alpha = 1.0
+            self._tgt_scale = 1.03
+            self.trigger_sheen()
+            self._ensure_anim()
+        super().enterEvent(event)
+
     def mouseMoveEvent(self, event) -> None:
         pos = event.position()
-        w, h = max(1, self.width()), max(1, self.height())
-        nx = max(-1.0, min(1.0, (pos.x() / w) * 2.0 - 1.0))
-        ny = max(-1.0, min(1.0, (pos.y() / h) * 2.0 - 1.0))
+        r = self._card_rect()
+        nx = max(-1.0, min(1.0, (pos.x() - r.center().x()) / max(1.0, r.width() * 0.5)))
+        ny = max(-1.0, min(1.0, (pos.y() - r.center().y()) / max(1.0, r.height() * 0.5)))
         self._mouse_nx = nx
         self._mouse_ny = ny
         self._hovered = True
         if self._focused or self.compact:
-            max_yaw = 9.5 if not self.compact else 8.0
-            max_pitch = 7.5 if not self.compact else 6.0
+            max_yaw = self.MAX_TILT_DEG if not self.compact else 13.0
+            max_pitch = (self.MAX_TILT_DEG * 0.85) if not self.compact else 10.5
             self._hover_yaw = nx * max_yaw
             self._hover_pitch = -ny * max_pitch
+            self._tgt_glare_alpha = 1.0
+            self._tgt_scale = 1.03
+            self._ensure_anim()
         self._cta_hovered = self._cta_btn_rect.contains(pos)
         self._cover_hovered = self._cover_btn_rect.contains(pos)
-        self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
         self._hover_yaw = 0.0
         self._hover_pitch = 0.0
+        self._tgt_glare_alpha = 0.0
+        self._tgt_scale = 1.0
         self._cta_hovered = False
         self._cover_hovered = False
-        self.update()
+        self._ensure_anim()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
@@ -394,6 +463,42 @@ class TiltCardWidget(QWidget):
             self.launch_requested.emit(self.port)
         super().mouseDoubleClickEvent(event)
 
+    def _ensure_art_cache(self, accent: QColor, accent2: QColor) -> QPixmap:
+        if self._art_cache is not None:
+            return self._art_cache
+        target = QSize(344, 496)
+        pm = QPixmap(target)
+        pm.fill(QColor("#070b14"))
+        pt = QPainter(pm)
+        pt.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+            | QPainter.RenderHint.TextAntialiasing
+        )
+        full = QRectF(0, 0, target.width(), target.height())
+        if self._cover_pixmap is not None:
+            scaled = self._cover_pixmap.scaled(
+                target.width(),
+                target.height(),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - target.width()) // 2)
+            sy = max(0, (scaled.height() - target.height()) // 2)
+            pt.drawPixmap(QPointF(0, 0), scaled, QRectF(sx, sy, target.width(), target.height()))
+            vig = QLinearGradient(0, 0, 0, target.height())
+            vig.setColorAt(0.0, QColor(5, 8, 16, 130))
+            vig.setColorAt(0.28, QColor(5, 8, 16, 12))
+            vig.setColorAt(0.62, QColor(5, 8, 16, 48))
+            vig.setColorAt(1.0, QColor(5, 8, 16, 225))
+            pt.fillRect(full, vig)
+        else:
+            self._paint_steelbook_bg(pt, full, accent, accent2)
+        pt.end()
+        self._art_cache = pm
+        self._art_cache_size = target
+        return pm
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHints(
@@ -402,34 +507,32 @@ class TiltCardWidget(QWidget):
             | QPainter.RenderHint.TextAntialiasing
         )
 
-        w, h = float(self.width()), float(self.height())
-        pad = 16.0 if not self.compact else 12.0
-        card = QRectF(pad, pad, w - 2 * pad, h - 2 * pad)
+        card = self._card_rect()
         radius = 18.0 if not self.compact else 14.0
-
         accent = _color(self.port.accent, "#1a75ff")
         accent2 = _color(self.port.accent2, "#f5c542")
 
-        # 3D perspective transform around card center (smooth yaw + pitch!)
+        # 3D perspective transform around card center (strong ±16° yaw/pitch + hover pop!)
         tf = QTransform()
-        cx, cy = w * 0.5, h * 0.5
+        cx, cy = card.center().x(), card.center().y()
         tf.translate(cx, cy)
-        tf.rotate(self._cur_yaw, Qt.Axis.YAxis)
-        tf.rotate(self._cur_pitch, Qt.Axis.XAxis)
+        tf.scale(self._cur_scale, self._cur_scale)
+        if abs(self._cur_yaw) > 0.01:
+            tf.rotate(self._cur_yaw, Qt.Axis.YAxis)
+        if abs(self._cur_pitch) > 0.01:
+            tf.rotate(self._cur_pitch, Qt.Axis.XAxis)
         tf.translate(-cx, -cy)
         p.setTransform(tf)
 
-        # Ambient outer glow behind focused/hovered card
+        # Layer 0: Colored 3D-tilting ambient outer glow
         if self._focused or self._hovered:
-            glow_alpha = 95 if self._focused else 60
-            for spread, a_mul in ((12.0, 0.28), (6.0, 0.55), (2.5, 0.85)):
-                grect = card.adjusted(-spread, -spread, spread, spread)
-                glow_pen = QPen(_blend(accent, accent2, 0.35), 2.2)
-                c_glow = QColor(glow_pen.color())
-                c_glow.setAlpha(int(glow_alpha * a_mul))
+            glow_boost = 1.25 if (self._focused and self._hovered) else (1.0 if self._focused else 0.65)
+            for spread, base_a in ((18.0, 22), (10.0, 44), (4.0, 78)):
+                c_glow = _blend(accent, accent2, 0.35)
+                c_glow.setAlpha(int(min(255, base_a * glow_boost)))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(c_glow)
-                p.drawRoundedRect(grect, radius + spread * 0.5, radius + spread * 0.5)
+                p.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread), radius + spread * 0.4, radius + spread * 0.4)
 
         # Clip to rounded steelbook card
         clip = QPainterPath()
@@ -437,47 +540,52 @@ class TiltCardWidget(QWidget):
         p.save()
         p.setClipPath(clip)
 
-        # Background artwork: user custom cover OR procedural Collector's Steelbook
-        if self._cover_pixmap is not None:
-            scaled = self._cover_pixmap.scaled(
-                int(card.width()),
-                int(card.height()),
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            sx = max(0, (scaled.width() - int(card.width())) // 2)
-            sy = max(0, (scaled.height() - int(card.height())) // 2)
-            p.drawPixmap(card.topLeft(), scaled, QRectF(sx, sy, card.width(), card.height()))
-            # Subtle dark readability vignette at top & bottom
-            vig = QLinearGradient(card.left(), card.top(), card.left(), card.bottom())
-            vig.setColorAt(0.0, QColor(5, 8, 16, 155))
-            vig.setColorAt(0.28, QColor(5, 8, 16, 20))
-            vig.setColorAt(0.58, QColor(5, 8, 16, 55))
-            vig.setColorAt(1.0, QColor(5, 8, 16, 235))
-            p.fillRect(card, vig)
-        else:
-            self._paint_steelbook_art(p, card, accent, accent2)
+        # Layer 1: Cached steelbook/cover artwork with reverse parallax shift (deep layer)
+        art_pm = self._ensure_art_cache(accent, accent2)
+        bg_dx = -self._cur_yaw * 0.45
+        bg_dy = self._cur_pitch * 0.45
+        art_dest = card.adjusted(-12.0 + bg_dx, -12.0 + bg_dy, 12.0 + bg_dx, 12.0 + bg_dy)
+        p.drawPixmap(art_dest, art_pm, QRectF(art_pm.rect()))
 
-        # Dynamic diagonal specular sheen responding to 3D tilt
-        sheen_x = card.left() + card.width() * (0.35 + self._cur_yaw * 0.03)
-        sheen_y = card.top() + card.height() * (0.22 - self._cur_pitch * 0.03)
-        sheen = QRadialGradient(QPointF(sheen_x, sheen_y), card.width() * 0.85)
-        sheen_strength = 48 if (self._focused or self._hovered) else 18
-        sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_strength))
-        sheen.setColorAt(0.45, QColor(accent2.red(), accent2.green(), accent2.blue(), int(sheen_strength * 0.35)))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.fillRect(card, sheen)
+        # Layer 2: Interactive radial specular glare (Overlay) + focus sheen beam
+        if self._glare_alpha > 0.01:
+            gx = cx + self._mouse_nx * (card.width() * 0.48)
+            gy = cy + self._mouse_ny * (card.height() * 0.48)
+            glare = QRadialGradient(QPointF(gx, gy), max(card.width(), card.height()) * 0.62)
+            glare.setColorAt(0.0, QColor(255, 252, 240, int(115 * self._glare_alpha)))
+            glare.setColorAt(0.40, QColor(accent2.red(), accent2.green(), accent2.blue(), int(46 * self._glare_alpha)))
+            glare.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.save()
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Overlay)
+            p.fillRect(card, glare)
+            p.restore()
 
-        # Top badges: Title ID pill (left) + Custom Cover icon button (right)
+        if self._sheen_active:
+            sx = card.left() + self._sheen_pos * card.width()
+            beam = QLinearGradient(sx - 90.0, card.top(), sx + 90.0, card.bottom())
+            beam.setColorAt(0.0, QColor(255, 255, 255, 0))
+            beam.setColorAt(0.5, QColor(255, 252, 240, 76))
+            beam.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillRect(card, beam)
+
+        # Layer 3: Floating 3D Parallax Foreground (translateZ illusion — crest, badges & tray!)
+        active_tilt = (self._focused or self.compact) and (abs(self._hover_yaw) > 0.01 or abs(self._hover_pitch) > 0.01 or self._hovered)
+        par_x = (self._cur_yaw - self._base_yaw) * 0.95 if active_tilt else 0.0
+        par_y = -self._cur_pitch * 0.95 if active_tilt else 0.0
+        p.save()
+        p.translate(par_x, par_y)
+
+        if self._cover_pixmap is None:
+            self._paint_floating_crest(p, card, accent, accent2)
+
         tr = STRINGS
         self._paint_top_bar(p, card, accent, accent2, tr)
-
-        # Bottom frosted glass info & Launch CTA tray
         self._paint_footer_tray(p, card, accent, accent2, tr)
+        p.restore()
 
         # Dim unfocused side cards subtly for crisp cover-flow depth
         if not self._focused and not self.compact:
-            p.fillRect(card, QColor(6, 10, 18, 88))
+            p.fillRect(card, QColor(6, 10, 18, 86))
 
         p.restore()
 
@@ -486,7 +594,7 @@ class TiltCardWidget(QWidget):
         if self._focused or self._hovered:
             border_grad.setColorAt(0.0, accent2)
             border_grad.setColorAt(0.5, accent)
-            border_grad.setColorAt(1.0, accent2.lighter(115))
+            border_grad.setColorAt(1.0, accent2.lighter(118))
             pen_w = 2.4 if self._focused else 1.8
         else:
             border_grad.setColorAt(0.0, QColor(255, 255, 255, 55))
@@ -498,35 +606,40 @@ class TiltCardWidget(QWidget):
 
         p.end()
 
-    def _paint_steelbook_art(self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor) -> None:
-        # Deep obsidian steelbook base gradient
+    def _paint_steelbook_bg(self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor) -> None:
+        """Static deep steelbook gradient + spotlight + pinstripes (rendered once into QPixmap cache)."""
         base = QLinearGradient(card.topLeft(), card.bottomRight())
-        base.setColorAt(0.0, _blend(QColor("#0a1020"), accent, 0.24))
+        base.setColorAt(0.0, _blend(QColor("#0a1020"), accent, 0.26))
         base.setColorAt(0.55, QColor("#090e1a"))
-        base.setColorAt(1.0, _blend(QColor("#060911"), accent2, 0.16))
+        base.setColorAt(1.0, _blend(QColor("#060911"), accent2, 0.18))
         p.fillRect(card, base)
 
-        # Upper-center spotlight halo
         halo = QRadialGradient(
             QPointF(card.center().x(), card.top() + card.height() * 0.34),
             card.width() * 0.72,
         )
         c1 = QColor(accent)
-        c1.setAlpha(120)
+        c1.setAlpha(128)
         c2 = QColor(accent2)
-        c2.setAlpha(45)
+        c2.setAlpha(48)
         halo.setColorAt(0.0, c1)
         halo.setColorAt(0.52, c2)
         halo.setColorAt(1.0, QColor(0, 0, 0, 0))
         p.fillRect(card, halo)
 
-        # Subtle geometric architectural rings (collector's crest)
+        p.setPen(QPen(QColor(255, 255, 255, 11), 1.0))
+        step = 18
+        for x in range(int(card.left() - card.height()), int(card.right() + card.height()), step):
+            p.drawLine(QPointF(x, card.top()), QPointF(x + card.height() * 0.4, card.bottom()))
+
+    def _paint_floating_crest(self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor) -> None:
+        """Floating collector emblem rendered in the foreground parallax layer."""
         small = card.width() < 260.0
         cx = card.center().x()
         cy = card.top() + card.height() * (0.33 if not small else 0.31)
         ring_r = card.width() * (0.28 if not small else 0.25)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for mul, alpha, dash in ((1.32, 26, True), (1.0, 68, False), (0.76, 40, False)):
+        for mul, alpha, dash in ((1.32, 28, True), (1.0, 74, False), (0.76, 44, False)):
             pen = QPen(QColor(accent2.red(), accent2.green(), accent2.blue(), alpha), 1.3)
             if dash:
                 pen.setStyle(Qt.PenStyle.DashLine)
@@ -534,16 +647,14 @@ class TiltCardWidget(QWidget):
             r = ring_r * mul
             p.drawEllipse(QPointF(cx, cy), r, r)
 
-        # Rotated diamond frame inside crest
         p.save()
         p.translate(cx, cy)
         p.rotate(45)
         d = ring_r * 0.72
-        p.setPen(QPen(QColor(255, 255, 255, 42), 1.1))
+        p.setPen(QPen(QColor(255, 255, 255, 48), 1.1))
         p.drawRect(QRectF(-d, -d, 2 * d, 2 * d))
         p.restore()
 
-        # Stylized monogram in center of collector's crest
         mono = _monogram(self.port)
         m_size = 30 if (not self.compact and not small) else (22 if not small else 19)
         if len(mono) >= 4:
@@ -551,30 +662,23 @@ class TiltCardWidget(QWidget):
         mfont = QFont("DejaVu Sans", m_size, QFont.Weight.Black)
         mfont.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.4)
         p.setFont(mfont)
-        p.setPen(QColor(245, 248, 255, 232))
+        p.setPen(QColor(245, 248, 255, 238))
         p.drawText(
             QRectF(card.left() + 12, cy - 32, card.width() - 24, 64),
             Qt.AlignmentFlag.AlignCenter,
             mono,
         )
 
-        # Subtle PS5 Native Recomp watermark strip below crest (full-size cards only)
         if not self.compact and not small:
             sub_font = QFont("DejaVu Sans", 7, QFont.Weight.DemiBold)
             sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.2)
             p.setFont(sub_font)
-            p.setPen(QColor(accent2.red(), accent2.green(), accent2.blue(), 175))
+            p.setPen(QColor(accent2.red(), accent2.green(), accent2.blue(), 185))
             p.drawText(
                 QRectF(card.left() + 12, cy + ring_r + 12, card.width() - 24, 18),
                 Qt.AlignmentFlag.AlignCenter,
                 "PS5 NATIVE RECOMP",
             )
-
-        # Delicate diagonal metallic pinstripe lines
-        p.setPen(QPen(QColor(255, 255, 255, 11), 1.0))
-        step = 18
-        for x in range(int(card.left() - card.height()), int(card.right() + card.height()), step):
-            p.drawLine(QPointF(x, card.top()), QPointF(x + card.height() * 0.4, card.bottom()))
 
     def _paint_top_bar(
         self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor, tr: dict[str, str]
@@ -826,10 +930,15 @@ class CarouselStage(QWidget):
         self._empty_label.setStyleSheet("color: #8b9bb8; font-size: 15px;")
         self._empty_label.hide()
 
-        self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(16)
-        self._anim_timer.timeout.connect(self._tick)
-        self._anim_timer.start()
+        self._scroll_pos = 0.0
+        self._slide_anim = QVariantAnimation(self)
+        self._slide_anim.setDuration(240)
+        self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._slide_anim.valueChanged.connect(self._on_slide_value)
+
+    def _on_slide_value(self, val: Any) -> None:
+        self._scroll_pos = float(val)
+        self._layout_cards()
 
     def set_lang(self, lang: str) -> None:
         self.lang = "en"
@@ -838,6 +947,7 @@ class CarouselStage(QWidget):
         self._empty_label.setText(STRINGS["no_matches"])
 
     def set_ports(self, ports: list[PortEntry], keep_id: str | None = None) -> None:
+        self._slide_anim.stop()
         for card in self._cards:
             card.deleteLater()
         self._cards.clear()
@@ -848,6 +958,7 @@ class CarouselStage(QWidget):
                 if item.id == keep_id:
                     self._index = i
                     break
+        self._scroll_pos = float(self._index)
         for idx, port in enumerate(self._ports):
             card = TiltCardWidget(port, lang=self.lang, compact=False, parent=self)
             card.clicked.connect(lambda _p, i=idx: self._on_card_clicked(i))
@@ -872,22 +983,38 @@ class CarouselStage(QWidget):
                 return c
         return None
 
-    def set_index(self, idx: int) -> None:
+    def set_index(self, idx: int, *, animate: bool = True) -> None:
         if not self._ports:
             return
-        idx = idx % len(self._ports)
-        if idx != self._index:
-            self._index = idx
+        n = len(self._ports)
+        target_mod = idx % n
+        if target_mod == self._index:
+            return
+        # Shortest circular delta for smooth continuous sliding
+        delta = target_mod - (self._scroll_pos % n)
+        if delta > n / 2.0:
+            delta -= n
+        elif delta < -n / 2.0:
+            delta += n
+        self._index = target_mod
+        if animate:
+            self._slide_anim.stop()
+            self._slide_anim.setStartValue(self._scroll_pos)
+            self._slide_anim.setEndValue(self._scroll_pos + delta)
+            self._slide_anim.start()
+        else:
+            self._slide_anim.stop()
+            self._scroll_pos = float(self._index)
             self._layout_cards()
-            self.index_changed.emit(self._index)
+        self.index_changed.emit(self._index)
 
     def step(self, delta: int) -> None:
         if self._ports:
-            self.set_index(self._index + delta)
+            self.set_index(self._index + delta, animate=True)
 
     def _on_card_clicked(self, idx: int) -> None:
         if idx != self._index:
-            self.set_index(idx)
+            self.set_index(idx, animate=True)
 
     def _tick(self) -> None:
         for card in self._cards:
@@ -926,44 +1053,37 @@ class CarouselStage(QWidget):
         self._prev_btn.setVisible(show_arrows)
         self._next_btn.setVisible(show_arrows)
 
-        cx = w // 2
-        cy = h // 2
+        cx = w * 0.5
+        cy = h * 0.5
         n = len(self._cards)
+        cur = self._scroll_pos % n
 
-        # Compute signed circular offset relative to active index
-        positioned: list[tuple[int, int, TiltCardWidget]] = []
+        positioned: list[tuple[float, float, int, TiltCardWidget]] = []
         for idx, card in enumerate(self._cards):
-            rel = idx - self._index
+            rel = idx - cur
             if n > 2:
-                if rel > n // 2:
+                if rel > n * 0.5:
                     rel -= n
-                elif rel < -(n // 2):
+                elif rel < -n * 0.5:
                     rel += n
-            positioned.append((abs(rel), rel, card))
+            positioned.append((abs(rel), rel, idx, card))
 
-        # Hide distant cards; paint furthest first so center card stays on top
-        for dist, rel, card in sorted(positioned, key=lambda item: -item[0]):
-            if dist > 2:
+        for dist, rel, idx, card in sorted(positioned, key=lambda item: -item[0]):
+            if dist > 2.35:
                 card.hide()
                 continue
-            if rel == 0:
-                cw, ch = 342, 492
-                dx = 0
-                dy = 0
-                yaw = 0.0
-            elif dist == 1:
-                cw, ch = 278, 404
-                dx = rel * 316
-                dy = 12
-                yaw = -15.0 * rel
-            else:
-                cw, ch = 226, 332
-                dx = rel * 288
-                dy = 26
-                yaw = -22.0 * (1 if rel > 0 else -1)
+            # Smoothly interpolate size, horizontal spacing & inward 3D cover-flow yaw
+            t1 = min(1.0, dist)
+            t2 = max(0.0, min(1.0, dist - 1.0))
+            cw = int(372 - 66 * t1 - 50 * t2)
+            ch = int(526 - 88 * t1 - 66 * t2)
+            dx = rel * (322.0 - 20.0 * t2)
+            dy = int(12.0 * t1 + 14.0 * t2)
+            yaw = max(-24.0, min(24.0, -16.0 * rel))
+            focused = (idx == self._index and dist < 0.35)
 
-            card.set_carousel_pose(focused=(rel == 0), base_yaw=yaw, size=QSize(cw, ch))
-            card.move(cx + dx - cw // 2, cy + dy - ch // 2)
+            card.set_carousel_pose(focused=focused, base_yaw=yaw, size=QSize(cw, ch))
+            card.move(int(cx + dx - cw * 0.5), int(cy + dy - ch * 0.5))
             card.show()
             card.raise_()
 
@@ -1163,11 +1283,10 @@ class PS5RecompHubWindow(QMainWindow):
 
         root.addLayout(bottom)
 
-        # Smooth ambient glow interpolation timer (60 FPS)
+        # Smooth ambient glow interpolation timer (runs only while transitioning, 0% CPU idle!)
         self._bg_timer = QTimer(self)
         self._bg_timer.setInterval(16)
         self._bg_timer.timeout.connect(self._tick_ambient_bg)
-        self._bg_timer.start()
 
         # Load bundled catalog immediately so first paint is instant
         entries, _ = load_catalog(prefer_live=False)
@@ -1322,11 +1441,13 @@ class PS5RecompHubWindow(QMainWindow):
             return
         self._target_accent = _color(port.accent, "#1a75ff")
         self._target_accent2 = _color(port.accent2, "#f5c542")
+        if not self._bg_timer.isActive():
+            self._bg_timer.start()
         txt = port.summary_en or port.summary_es
         self._summary_label.setText(txt)
 
     def _tick_ambient_bg(self) -> None:
-        # Smoothly blend window backdrop glow towards active card's palette
+        # Smoothly blend window backdrop glow towards active card's palette, then stop timer
         if (
             abs(self._bg_accent.red() - self._target_accent.red()) <= 1
             and abs(self._bg_accent.green() - self._target_accent.green()) <= 1
@@ -1335,9 +1456,12 @@ class PS5RecompHubWindow(QMainWindow):
             and abs(self._bg_accent2.green() - self._target_accent2.green()) <= 1
             and abs(self._bg_accent2.blue() - self._target_accent2.blue()) <= 1
         ):
+            self._bg_accent = QColor(self._target_accent)
+            self._bg_accent2 = QColor(self._target_accent2)
+            self._bg_timer.stop()
             return
-        self._bg_accent = _blend(self._bg_accent, self._target_accent, 0.12)
-        self._bg_accent2 = _blend(self._bg_accent2, self._target_accent2, 0.12)
+        self._bg_accent = _blend(self._bg_accent, self._target_accent, 0.16)
+        self._bg_accent2 = _blend(self._bg_accent2, self._target_accent2, 0.16)
         self.update()
 
     def paintEvent(self, event) -> None:
