@@ -97,8 +97,9 @@ def is_newer_version(latest: str, current: str) -> bool:
 
 
 def _validate_http_url(url: str) -> str:
-    scheme = urllib.parse.urlsplit(url).scheme.lower()
-    if scheme not in ("http", "https"):
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Unsupported URL scheme {scheme!r} for {url!r}; expected http or https")
     return url
 
@@ -113,10 +114,22 @@ def _http_get_json(url: str, *, timeout: float = 10.0) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _is_safe_asset_name(name: str) -> bool:
+    if not name or name in (".", ".."):
+        return False
+    if any(ch in name for ch in ("/", "\\", ":", "\x00")) or ".." in name:
+        return False
+    return Path(name).name == name
+
+
 def _find_asset_pair(
     assets: list[dict[str, Any]], suffix: str
 ) -> tuple[dict[str, Any], str] | None:
-    by_name = {str(a.get("name", "")): a for a in assets if isinstance(a, dict)}
+    by_name = {
+        str(a.get("name", "")): a
+        for a in assets
+        if isinstance(a, dict) and _is_safe_asset_name(str(a.get("name", "")))
+    }
     for name, asset in by_name.items():
         if name.endswith(suffix) and asset.get("browser_download_url"):
             sha_asset = by_name.get(f"{name}.sha256")
@@ -132,12 +145,26 @@ def _is_writable_appimage(path_str: str) -> bool:
     return p.is_file() and os.access(p, os.W_OK) and os.access(p.parent, os.W_OK)
 
 
+def _is_writable_windows_install(root: Path | None = None) -> bool:
+    target_root = Path(root) if root is not None else hub_root()
+    has_exe = (target_root / f"{APP_NAME}.exe").is_file() or (
+        target_root.parent / f"{APP_NAME}.exe"
+    ).is_file()
+    if not has_exe:
+        return False
+    project_dir = target_root / "project"
+    if not project_dir.is_dir():
+        project_dir = target_root
+    return project_dir.is_dir() and os.access(project_dir, os.W_OK)
+
+
 def check_for_hub_update(
     *,
     repo: str = GITHUB_REPO,
     current_version: str = __version__,
     platform: str | None = None,
     appimage_path: str | Path | None = None,
+    hub_install_root: Path | None = None,
     api_base: str = "https://api.github.com",
     timeout: float = 10.0,
 ) -> HubUpdateInfo | None:
@@ -154,9 +181,14 @@ def check_for_hub_update(
     latest_version = f"{maj}.{min_v}.{pat}" + (
         f"-{'.'.join(str(x) for x in pre)}" if pre else ""
     )
-    release_url = str(
-        data.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag}"
-    ).strip()
+    fallback_release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+    raw_release_url = str(data.get("html_url") or "").strip()
+    try:
+        release_url = (
+            _validate_http_url(raw_release_url) if raw_release_url else fallback_release_url
+        )
+    except ValueError:
+        release_url = fallback_release_url
     body = str(data.get("body") or "")
     raw_assets = data.get("assets")
     assets = raw_assets if isinstance(raw_assets, list) else []
@@ -184,7 +216,10 @@ def check_for_hub_update(
                 sha256_url = sha_url
                 size = int(asset.get("size") or 0)
     elif plat.startswith("win"):
-        if "[requires-full-reinstall]" not in body.lower():
+        if (
+            "[requires-full-reinstall]" not in body.lower()
+            and _is_writable_windows_install(hub_install_root)
+        ):
             pair = _find_asset_pair(assets, "-core-update.zip")
             if pair is not None:
                 asset, sha_url = pair
@@ -314,7 +349,7 @@ def _validate_core_zip_member(info: zipfile.ZipInfo) -> tuple[str, ...]:
 
 
 def _replace_with_retry(
-    src: Path, dst: Path, *, attempts: int = 3, delay: float = 0.05
+    src: Path, dst: Path, *, attempts: int = 6, delay: float = 0.05
 ) -> None:
     for attempt in range(attempts):
         try:
@@ -323,7 +358,7 @@ def _replace_with_retry(
         except PermissionError:
             if attempt + 1 >= attempts:
                 raise
-            time.sleep(delay)
+            time.sleep(delay * (attempt + 1))
 
 
 def _remove_path(path: Path) -> None:

@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -74,11 +76,14 @@ class ReleaseAsset:
     sha256_url: str | None = None
 
 
+_PREFS_LOCK = threading.Lock()
+
+
 def prefs_path() -> Path:
     return config_home() / "prefs.json"
 
 
-def load_prefs() -> dict[str, Any]:
+def _load_prefs_unlocked() -> dict[str, Any]:
     try:
         p = prefs_path()
         if p.is_file():
@@ -90,17 +95,32 @@ def load_prefs() -> dict[str, Any]:
     return {}
 
 
+def load_prefs() -> dict[str, Any]:
+    with _PREFS_LOCK:
+        return _load_prefs_unlocked()
+
+
 def save_prefs(**updates: Any) -> None:
-    try:
-        p = prefs_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        data = load_prefs()
-        for k, v in updates.items():
-            if v is not None:
-                data[k] = v
-        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    except Exception:
-        pass
+    with _PREFS_LOCK:
+        tmp_path: Path | None = None
+        try:
+            p = prefs_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = _load_prefs_unlocked()
+            for k, v in updates.items():
+                if v is not None:
+                    data[k] = v
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent)
+            )
+            tmp_path = Path(raw_tmp)
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(json.dumps(data, indent=2) + "\n")
+            os.replace(tmp_path, p)
+            tmp_path = None
+        except Exception:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
 
 def get_custom_cover(port_id: str) -> Path | None:

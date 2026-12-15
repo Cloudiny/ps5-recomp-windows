@@ -13,6 +13,7 @@ from typing import Any
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QObject,
     QPointF,
     QRectF,
     QSize,
@@ -166,6 +167,9 @@ def _monogram(port: PortEntry) -> str:
     return "".join(w[0].upper() for w in words[:4])
 
 
+_DETACHED_BG_THREADS: set[QThread] = set()
+
+
 class CatalogLoaderThread(QThread):
     loaded = pyqtSignal(list, bool)
 
@@ -235,7 +239,15 @@ class HubUpdateWorker(QThread):
         try:
             if not self.info.asset_url or not self.info.sha256_url or not self.info.asset_name:
                 raise RuntimeError("Missing verified update asset metadata.")
-            dest = data_home() / "updates" / self.info.asset_name
+            updates_root = data_home() / "updates"
+            updates_resolved = updates_root.resolve()
+            dest = updates_root / self.info.asset_name
+            dest_resolved = dest.resolve()
+            if (
+                not dest_resolved.is_relative_to(updates_resolved)
+                or dest_resolved.parent != updates_resolved
+            ):
+                raise RuntimeError(f"Unsafe update asset filename: {self.info.asset_name!r}")
             downloaded = download_verified_asset(
                 self.info.asset_url,
                 self.info.sha256_url,
@@ -283,8 +295,13 @@ class LaunchPortWorker(QThread):
     ready_to_spawn = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, port: PortEntry | None, local_appimage: Path | None = None) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        port: PortEntry | None,
+        local_appimage: Path | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
         self.port = port
         self.local_appimage = local_appimage
 
@@ -413,6 +430,8 @@ class TiltCardWidget(QWidget):
         self._cover_hovered = False
         self._press_pos: QPointF | None = None
         self._drag_swiped = False
+        self._last_tf = QTransform()
+        self._last_par = QPointF(0.0, 0.0)
 
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -434,7 +453,7 @@ class TiltCardWidget(QWidget):
         h = float(self.height())
         if self.compact:
             return max(46.0, min(68.0, h * 0.115))
-        return max(66.0, min(94.0, h * 0.128))
+        return max(66.0, h * 0.135)
 
     def _card_rect(self) -> QRectF:
         pad = self.glow_pad()
@@ -444,6 +463,15 @@ class TiltCardWidget(QWidget):
             max(80.0, float(self.width()) - 2.0 * pad),
             max(120.0, float(self.height()) - 2.0 * pad),
         )
+
+    def _to_card_base_pos(self, widget_pos: QPointF) -> QPointF:
+        inv, invertible = self._last_tf.inverted()
+        if invertible:
+            return inv.map(widget_pos)
+        return widget_pos
+
+    def _to_card_fg_pos(self, widget_pos: QPointF) -> QPointF:
+        return self._to_card_base_pos(widget_pos) - self._last_par
 
     def _ensure_anim(self) -> None:
         if not self._anim_timer.isActive():
@@ -610,8 +638,9 @@ class TiltCardWidget(QWidget):
             self._tgt_scale = 0.98
         self._ensure_anim()
 
-        new_cta = self._cta_btn_rect.contains(pos)
-        new_cov = self._cover_btn_rect.contains(pos)
+        fg_pos = self._to_card_fg_pos(pos)
+        new_cta = self._cta_btn_rect.contains(fg_pos)
+        new_cov = self._cover_btn_rect.contains(fg_pos)
         if new_cta != self._cta_hovered:
             self._cta_hovered = new_cta
             self._fg_cache = None
@@ -637,17 +666,24 @@ class TiltCardWidget(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         if event.button() == Qt.MouseButton.LeftButton:
-            self._press_pos = pos
+            card_pos = self._to_card_base_pos(pos)
+            fg_pos = card_pos - self._last_par
+            self._press_pos = pos if self._card_rect().contains(card_pos) else None
             self._drag_swiped = False
-            if (self._focused or self.compact) and self._cover_btn_rect.contains(pos):
+            if (self._focused or self.compact) and self._cover_btn_rect.contains(fg_pos):
                 self._press_pos = None
                 self._pick_custom_cover()
                 return
-            if (self._focused or self.compact) and self._cta_btn_rect.contains(pos):
+            if (self._focused or self.compact) and self._cta_btn_rect.contains(fg_pos):
                 self._press_pos = None
                 self.launch_requested.emit(self.port)
                 return
-            if self._focused and not self.compact and not self._video_tile_rect.isNull() and self._video_tile_rect.contains(pos):
+            if (
+                self._focused
+                and not self.compact
+                and not self._video_tile_rect.isNull()
+                and self._video_tile_rect.contains(fg_pos)
+            ):
                 self._press_pos = None
                 self.video_requested.emit(self.port)
                 return
@@ -655,10 +691,12 @@ class TiltCardWidget(QWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            had_press = self._press_pos is not None
             was_swiped = self._drag_swiped
             self._press_pos = None
             self._drag_swiped = False
-            if not was_swiped and self._card_rect().contains(event.position()):
+            card_pos = self._to_card_base_pos(event.position())
+            if had_press and not was_swiped and self._card_rect().contains(card_pos):
                 self.clicked.emit(self.port)
         super().mouseReleaseEvent(event)
 
@@ -1154,6 +1192,7 @@ class TiltCardWidget(QWidget):
         if abs(self._cur_pitch) > 0.01:
             tf.rotate(self._cur_pitch, Qt.Axis.XAxis)
         tf.translate(-cx, -cy)
+        self._last_tf = QTransform(tf)
         p.setTransform(tf)
 
         # Layer 0: Soft 5-step feathered 3D-tilting ambient outer glow (max spread 26px)
@@ -1210,6 +1249,7 @@ class TiltCardWidget(QWidget):
         fg_pm = self._ensure_fg_cache(card, dpr, accent, accent2)
         par_x = self._cur_yaw * 1.0
         par_y = -self._cur_pitch * 1.0
+        self._last_par = QPointF(par_x, par_y)
         fg_dest = card.translated(par_x, par_y)
         p.drawPixmap(fg_dest, fg_pm, QRectF(fg_pm.rect()))
 
@@ -1478,14 +1518,14 @@ class CarouselStage(QWidget):
         cur = self._scroll_pos % n
 
         # True 2:3 box-art proportions with generous glow_pad so ±12° tilt + 26px glow never clips
-        est_pad = max(66.0, min(94.0, float(h) * 0.128))
+        est_pad = max(66.0, float(h) * 0.135)
         inner_h = max(210.0, float(h) - 2.0 * est_pad - 4.0)
         inner_w = inner_h * (2.0 / 3.0)
         max_inner_w = max(150.0, (float(w) - 130.0) / 3.15)
         if inner_w > max_inner_w:
             inner_w = max_inner_w
             inner_h = inner_w * 1.5
-        pad = max(66.0, min(94.0, (inner_h + 2.0 * est_pad) * 0.128))
+        pad = max(66.0, inner_h * (0.135 / (1.0 - 2.0 * 0.135)))
         center_w = inner_w + 2.0 * pad
         center_h = inner_h + 2.0 * pad
         step_x = inner_w * 1.14
@@ -1528,6 +1568,8 @@ class VideoPreviewWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._thumb: QPixmap | None = None
+        self._scaled_thumb: QPixmap | None = None
+        self._scaled_thumb_key: tuple[int, int, float] | None = None
         self._accent = QColor("#1a75ff")
         self._accent2 = QColor("#f5c542")
         self._hovered = False
@@ -1545,6 +1587,8 @@ class VideoPreviewWidget(QWidget):
             if not loaded.isNull():
                 pm = loaded
         self._thumb = pm
+        self._scaled_thumb = None
+        self._scaled_thumb_key = None
         self.update()
 
     def enterEvent(self, event) -> None:
@@ -1579,15 +1623,19 @@ class VideoPreviewWidget(QWidget):
             dpr = max(1.0, float(self.devicePixelRatioF()))
             tw = max(1, int(round(r.width() * dpr)))
             th = max(1, int(round(r.height() * dpr)))
-            scaled = self._thumb.scaled(
-                tw,
-                th,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            sx = max(0, (scaled.width() - tw) // 2)
-            sy = max(0, (scaled.height() - th) // 2)
-            p.drawPixmap(r, scaled, QRectF(float(sx), float(sy), float(tw), float(th)))
+            key = (tw, th, round(dpr, 2))
+            if self._scaled_thumb is None or self._scaled_thumb_key != key:
+                scaled = self._thumb.scaled(
+                    tw,
+                    th,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                sx = max(0, (scaled.width() - tw) // 2)
+                sy = max(0, (scaled.height() - th) // 2)
+                self._scaled_thumb = scaled.copy(sx, sy, tw, th)
+                self._scaled_thumb_key = key
+            p.drawPixmap(r, self._scaled_thumb, QRectF(self._scaled_thumb.rect()))
         else:
             grad = QLinearGradient(r.topLeft(), r.bottomRight())
             grad.setColorAt(0.0, _blend(QColor("#0d1526"), self._accent, 0.35))
@@ -1662,9 +1710,13 @@ class PS5RecompHubWindow(QMainWindow):
         self._target_accent2 = QColor("#f5c542")
         self._runtime_status: RuntimeStatus | None = None
         self._update_info: HubUpdateInfo | None = None
+        self._manual_update_check = False
+        self._cat_loader: CatalogLoaderThread | None = None
+        self._status_probe: StatusProbeThread | None = None
         self._update_check: UpdateCheckThread | None = None
         self._stars_loader: StarsLoaderThread | None = None
         self._thumbs_loader: ThumbsLoaderThread | None = None
+        self._bg_threads: list[QThread] = []
         self._stars_by_repo: dict[str, int] = cached_repo_stars()
         self._thumbs_by_port: dict[str, Path] = {}
         self._offline_preview = offline_preview
@@ -2001,18 +2053,22 @@ class PS5RecompHubWindow(QMainWindow):
 
         if not offline_preview:
             self._cat_loader = CatalogLoaderThread(self)
+            self._track_bg_thread(self._cat_loader)
             self._cat_loader.loaded.connect(self._on_live_catalog)
             self._cat_loader.start()
 
             self._status_probe = StatusProbeThread(self)
+            self._track_bg_thread(self._status_probe)
             self._status_probe.probed.connect(self._on_runtime_probed)
             self._status_probe.start()
 
             self._update_check = UpdateCheckThread(self)
+            self._track_bg_thread(self._update_check)
             self._update_check.found.connect(self._on_update_found)
             self._update_check.start()
 
             self._stars_loader = StarsLoaderThread(self)
+            self._track_bg_thread(self._stars_loader)
             self._stars_loader.loaded.connect(self._on_stars_loaded)
             self._stars_loader.start()
         else:
@@ -2027,6 +2083,17 @@ class PS5RecompHubWindow(QMainWindow):
                     detail=f"{DISTRO} + ps5-kit-v1 ready",
                 )
             )
+
+    def _track_bg_thread(self, thread: Any) -> None:
+        if not isinstance(thread, QThread):
+            return
+        if thread not in self._bg_threads:
+            self._bg_threads.append(thread)
+        thread.finished.connect(lambda t=thread: self._on_bg_thread_finished(t))
+
+    def _on_bg_thread_finished(self, thread: QThread) -> None:
+        if thread in self._bg_threads:
+            self._bg_threads.remove(thread)
 
     def _load_window_icon(self) -> None:
         icon_p = Path(__file__).resolve().parent.parent / "assets" / "hub-icon.png"
@@ -2166,6 +2233,7 @@ class PS5RecompHubWindow(QMainWindow):
                 self._thumbs_loader.requestInterruption()
                 self._thumbs_loader.wait(500)
             self._thumbs_loader = ThumbsLoaderThread(self._all_ports, self)
+            self._track_bg_thread(self._thumbs_loader)
             self._thumbs_loader.thumb_ready.connect(self._on_thumb_ready)
             self._thumbs_loader.start()
 
@@ -2295,7 +2363,7 @@ class PS5RecompHubWindow(QMainWindow):
 
     def _open_gameplay_video(self, port: PortEntry) -> None:
         yt_id = (port.youtube_id or "").strip()
-        if not yt_id:
+        if not yt_id or youtube_thumb_cache_path(yt_id) is None:
             return
         watch_url = f"https://www.youtube.com/watch?v={yt_id}"
         try:
@@ -2427,6 +2495,7 @@ class PS5RecompHubWindow(QMainWindow):
     def _on_runtime_prepared(self, msg: str) -> None:
         self._status_label.setText(msg)
         self._status_probe = StatusProbeThread(self)
+        self._track_bg_thread(self._status_probe)
         self._status_probe.probed.connect(self._on_runtime_probed)
         self._status_probe.start()
 
@@ -2449,7 +2518,7 @@ class PS5RecompHubWindow(QMainWindow):
         if self._active_worker is not None and self._active_worker.isRunning():
             return
         pid = port.id if port else None
-        worker = LaunchPortWorker(port, local_appimage)
+        worker = LaunchPortWorker(port, local_appimage, parent=self)
         worker.progress.connect(lambda pct, msg, p=pid: self._on_launch_progress(p, pct, msg))
         worker.ready_to_spawn.connect(lambda info, p=pid: self._on_ready_to_spawn(p, info))
         worker.failed.connect(lambda err, p=pid: self._on_launch_error(p, err))
@@ -2495,10 +2564,14 @@ class PS5RecompHubWindow(QMainWindow):
             if (kit_dir / "tools" / "bin" / "clang").is_file():
                 env["PS5_SDK_SRC"] = str(kit_dir)
             # Clear parent AppImage env vars so child port AppImages mount cleanly
-            for k in ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "PYTHONPATH"):
+            for k in ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "PYTHONPATH", "PS5_RECOMP_HUB_ROOT"):
                 env.pop(k, None)
 
-        proc = subprocess.Popen(cmd, env=env, shell=False)
+        try:
+            proc = subprocess.Popen(cmd, env=env, shell=False)
+        except OSError as exc:
+            self._on_launch_error(port_id, f"Failed to launch builder process: {exc}")
+            return
         self._child_procs.append(proc)
         if port_id:
             c = self._carousel.card_for_port(port_id)
@@ -2510,15 +2583,42 @@ class PS5RecompHubWindow(QMainWindow):
         self._status_label.setText(f"Launched {Path(info['appimage']).name} ({info.get('tag', '')})")
         # Refresh WSL badge after successful first-time provisioning
         self._status_probe = StatusProbeThread(self)
+        self._track_bg_thread(self._status_probe)
         self._status_probe.probed.connect(self._on_runtime_probed)
         self._status_probe.start()
 
     def closeEvent(self, event) -> None:
-        for attr in ("_thumbs_loader", "_stars_loader", "_cat_loader", "_update_check", "_status_probe"):
-            thr = getattr(self, attr, None)
-            if isinstance(thr, QThread) and thr.isRunning():
-                thr.requestInterruption()
-                thr.wait(400)
+        if self._active_worker is not None and self._active_worker.isRunning():
+            self._status_label.setText("Operation in progress — please wait before closing.")
+            event.ignore()
+            return
+
+        seen: set[int] = set()
+        threads: list[QThread] = []
+        named = [
+            getattr(self, attr, None)
+            for attr in ("_thumbs_loader", "_stars_loader", "_cat_loader", "_update_check", "_status_probe")
+        ]
+        for thr in (*self._bg_threads, *named):
+            if isinstance(thr, QThread) and id(thr) not in seen:
+                seen.add(id(thr))
+                threads.append(thr)
+
+        for thr in threads:
+            if not thr.isRunning():
+                continue
+            thr.requestInterruption()
+            if not thr.wait(250):
+                for sig_name in ("loaded", "probed", "thumb_ready", "found", "finished"):
+                    sig = getattr(thr, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except TypeError:
+                            pass
+                thr.setParent(None)
+                _DETACHED_BG_THREADS.add(thr)
+                thr.finished.connect(lambda t=thr: _DETACHED_BG_THREADS.discard(t))
         super().closeEvent(event)
 
     def _on_launch_error(self, port_id: str | None, err: str) -> None:
@@ -2527,7 +2627,11 @@ class PS5RecompHubWindow(QMainWindow):
         QMessageBox.critical(self, STRINGS["error_title"], err)
 
     def _on_update_found(self, info: HubUpdateInfo | None) -> None:
+        was_manual = self._manual_update_check
+        self._manual_update_check = False
         if info is None:
+            if was_manual:
+                self._status_label.setText(f"{APP_NAME} v{__version__} is up to date.")
             return
         self._update_info = info
         self._version_btn.setText(f"↑ Update v{info.latest_version}")
@@ -2542,8 +2646,10 @@ class PS5RecompHubWindow(QMainWindow):
             if not self._offline_preview and (
                 self._update_check is None or not self._update_check.isRunning()
             ):
+                self._manual_update_check = True
                 self._status_label.setText("Checking for Hub updates...")
                 self._update_check = UpdateCheckThread(self)
+                self._track_bg_thread(self._update_check)
                 self._update_check.found.connect(self._on_update_found)
                 self._update_check.start()
             return

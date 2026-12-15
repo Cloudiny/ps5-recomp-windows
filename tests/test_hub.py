@@ -525,7 +525,7 @@ def test_tilt_card_zero_corner_clipping_and_zero_paint_disk_io(
     entries, _ = load_catalog(prefer_live=False)
     port = next(p for p in entries if p.title_id == "PPSA99206")
 
-    for compact, w, h in ((False, 420, 620), (True, 300, 440)):
+    for compact, w, h in ((False, 420, 620), (False, 760, 1046), (True, 300, 440)):
         card = gui.TiltCardWidget(port, compact=compact)
         card.setFixedSize(QSize(w, h))
         rect = card._card_rect()
@@ -659,3 +659,277 @@ def test_carousel_editorial_strip_stars_and_video_controls(
         assert win._info_strip.isVisible() is False
     finally:
         win.close()
+
+
+def test_tilt_card_3d_parallax_hit_testing_and_release_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6.QtCore import QEvent, QPointF, QSize, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    entries, _ = load_catalog(prefer_live=False)
+    port = next(p for p in entries if p.title_id == "PPSA99206")
+
+    card = gui.TiltCardWidget(port, compact=False)
+    card.setFixedSize(QSize(420, 620))
+    card.show()
+    app.processEvents()
+
+    launched: list[object] = []
+    videos: list[object] = []
+    clicked: list[object] = []
+    covers: list[bool] = []
+    card.launch_requested.connect(lambda p: launched.append(p))
+    card.video_requested.connect(lambda p: videos.append(p))
+    card.clicked.connect(lambda p: clicked.append(p))
+    monkeypatch.setattr(card, "_pick_custom_cover", lambda: covers.append(True))
+
+    def _make_ev(ev_type: QEvent.Type, pt: QPointF) -> QMouseEvent:
+        return QMouseEvent(
+            ev_type,
+            pt,
+            card.mapToGlobal(pt.toPoint()).toPointF(),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+
+    for yaw in (-12.0, 12.0):
+        for pitch in (-12.0, 12.0):
+            card._focused = True
+            card._hovered = True
+            card._cur_yaw = yaw
+            card._cur_pitch = pitch
+            card._cur_scale = 1.02
+            assert not card.grab().isNull()
+
+            assert not card._cta_btn_rect.isNull()
+            assert not card._cover_btn_rect.isNull()
+            assert not card._video_tile_rect.isNull()
+
+            # 1. Visibly projected centers of CTA, Cover, and Video tile must hit accurately
+            vis_cta = card._last_tf.map(card._cta_btn_rect.center() + card._last_par)
+            vis_cov = card._last_tf.map(card._cover_btn_rect.center() + card._last_par)
+            vis_vid = card._last_tf.map(card._video_tile_rect.center() + card._last_par)
+
+            assert card._cta_btn_rect.contains(card._to_card_fg_pos(vis_cta))
+            assert card._cover_btn_rect.contains(card._to_card_fg_pos(vis_cov))
+            assert card._video_tile_rect.contains(card._to_card_fg_pos(vis_vid))
+
+            # Pressing CTA + releasing must emit launch_requested and NOT clicked
+            launched.clear()
+            clicked.clear()
+            card.mousePressEvent(_make_ev(QEvent.Type.MouseButtonPress, vis_cta))
+            card.mouseReleaseEvent(_make_ev(QEvent.Type.MouseButtonRelease, vis_cta))
+            assert len(launched) == 1
+            assert clicked == []
+
+            # Pressing Cover + releasing must invoke _pick_custom_cover and NOT clicked
+            covers.clear()
+            clicked.clear()
+            card.mousePressEvent(_make_ev(QEvent.Type.MouseButtonPress, vis_cov))
+            card.mouseReleaseEvent(_make_ev(QEvent.Type.MouseButtonRelease, vis_cov))
+            assert covers == [True]
+            assert clicked == []
+
+            # Pressing Video tile + releasing must emit video_requested and NOT clicked
+            videos.clear()
+            clicked.clear()
+            card.mousePressEvent(_make_ev(QEvent.Type.MouseButtonPress, vis_vid))
+            card.mouseReleaseEvent(_make_ev(QEvent.Type.MouseButtonRelease, vis_vid))
+            assert len(videos) == 1
+            assert clicked == []
+
+    # 2. mouseReleaseEvent inside card without prior mousePressEvent must NOT emit clicked
+    clicked.clear()
+    card._press_pos = None
+    card._drag_swiped = False
+    vis_body = card._last_tf.map(QPointF(card._card_rect().left() + 30.0, card._card_rect().top() + 85.0))
+    card.mouseReleaseEvent(_make_ev(QEvent.Type.MouseButtonRelease, vis_body))
+    assert clicked == []
+
+    # 3. Press + release on card body DOES emit clicked
+    card.mousePressEvent(_make_ev(QEvent.Type.MouseButtonPress, vis_body))
+    card.mouseReleaseEvent(_make_ev(QEvent.Type.MouseButtonRelease, vis_body))
+    assert len(clicked) == 1
+    card.close()
+
+
+def test_manual_update_check_none_updates_status_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+    from hub import APP_NAME, __version__
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        initial_status = win._status_label.text()
+        # Non-manual check returning None leaves status label unchanged
+        win._on_update_found(None)
+        assert win._status_label.text() == initial_status
+
+        # Manual click on version pill triggers check; returning None displays "up to date"
+        win._offline_preview = False
+
+        class _ImmediateNoneThread(gui.QThread):
+            found = gui.pyqtSignal(object)
+
+            def start(self, priority=gui.QThread.Priority.InheritPriority) -> None:  # type: ignore[override]
+                self.found.emit(None)
+
+        monkeypatch.setattr(gui, "UpdateCheckThread", _ImmediateNoneThread)
+        win._version_btn.click()
+        app.processEvents()
+        assert win._manual_update_check is False
+        assert win._status_label.text() == f"{APP_NAME} v{__version__} is up to date."
+    finally:
+        win.close()
+
+
+def test_qt_thread_lifecycle_close_event_and_defensive_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import time
+    from PyQt6.QtCore import QThread, pyqtSignal
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+    from hub import __version__
+    from hub.updater import HubUpdateInfo
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+
+    # 1. LaunchPortWorker accepts parent and passes to QThread
+    parent_win = gui.PS5RecompHubWindow(offline_preview=True)
+    w = gui.LaunchPortWorker(None, parent=parent_win)
+    assert w.parent() is parent_win
+
+    # 2. closeEvent ignores close while _active_worker is running
+    class _RunningWorker:
+        def isRunning(self) -> bool:
+            return True
+
+    parent_win._active_worker = _RunningWorker()  # type: ignore[assignment]
+    closed = parent_win.close()
+    assert closed is False
+    assert "wait" in parent_win._status_label.text().lower() or "progress" in parent_win._status_label.text().lower()
+    parent_win._active_worker = None
+
+    # 3. closeEvent cleanly detaches a slow/blocked background read-only thread
+    class _SlowBgThread(QThread):
+        loaded = pyqtSignal(dict)
+
+        def run(self) -> None:
+            time.sleep(0.4)
+            self.loaded.emit({"a": 1})
+
+    slow = _SlowBgThread(parent_win)
+    received: list[dict] = []
+    slow.loaded.connect(lambda d: received.append(d))
+    parent_win._track_bg_thread(slow)
+    slow.start()
+    assert parent_win.close() is True
+    assert slow.parent() is None
+    slow.wait(1000)
+    app.processEvents()
+    assert received == []
+
+    # 4. HubUpdateWorker rejects unsafe traversal asset_name
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    bad_info = HubUpdateInfo(
+        current_version=__version__,
+        latest_version="0.3.0",
+        tag="v0.3.0",
+        update_kind="windows_core_zip",
+        release_url="https://example.invalid/rel",
+        asset_name="../escape.zip",
+        asset_url="https://example.invalid/core.zip",
+        sha256_url="https://example.invalid/core.zip.sha256",
+    )
+    hw = gui.HubUpdateWorker(bad_info)
+    errs: list[str] = []
+    hw.failed.connect(lambda e: errs.append(e))
+    hw.run()
+    assert len(errs) == 1
+
+    # 5. _open_gameplay_video rejects invalid youtube_id and _on_ready_to_spawn handles OSError + clears PS5_RECOMP_HUB_ROOT
+    win2 = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        opened: list[str] = []
+        monkeypatch.setattr(gui.webbrowser, "open", lambda u: opened.append(u) or True)
+        bad_port = PortEntry(
+            id="bad",
+            title_id="PPSA00000",
+            name="Bad",
+            series="Test",
+            repo="Cloudiny/test",
+            status="playable",
+            resolution="1080p",
+            fps="60fps",
+            accent="#112233",
+            accent2="#445566",
+            youtube_id="../evil",
+        )
+        win2._open_gameplay_video(bad_port)
+        assert opened == []
+
+        monkeypatch.setenv("PS5_RECOMP_HUB_ROOT", "/stale/root")
+        seen_envs: list[dict[str, str]] = []
+
+        def _capture_popen(cmd, env=None, shell=False):
+            seen_envs.append(dict(env or {}))
+            raise OSError("cannot exec")
+
+        crit_msgs: list[str] = []
+        monkeypatch.setattr(gui.subprocess, "Popen", _capture_popen)
+        monkeypatch.setattr(gui.QMessageBox, "critical", lambda _p, _t, msg: crit_msgs.append(msg))
+        win2._on_ready_to_spawn(
+            None,
+            {"mode": "linux_direct", "appimage": str(tmp_path / "Missing.AppImage"), "tag": "v1.0.0"},
+        )
+        assert len(seen_envs) == 1
+        assert "PS5_RECOMP_HUB_ROOT" not in seen_envs[0]
+        assert len(crit_msgs) == 1 and "cannot exec" in crit_msgs[0]
+    finally:
+        win2.close()
+
+
+def test_prefs_save_and_load_thread_safe_and_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import hub.catalog as catalog
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    errors: list[Exception] = []
+
+    def writer(idx: int) -> None:
+        try:
+            for j in range(15):
+                catalog.save_prefs(**{f"k_{idx}": j})
+                _ = catalog.load_prefs()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert errors == []
+    final = catalog.load_prefs()
+    for i in range(6):
+        assert final.get(f"k_{i}") == 14
+    leftover_tmps = list(catalog.prefs_path().parent.glob("*.tmp"))
+    assert leftover_tmps == []

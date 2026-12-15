@@ -208,8 +208,10 @@ def test_check_for_hub_update_linux_without_appimage_falls_back_to_manual(
     assert info.update_kind == "manual_release"
 
 
-def test_check_for_hub_update_windows_core_zip_and_reinstall_marker() -> None:
+def test_check_for_hub_update_windows_core_zip_and_reinstall_marker(tmp_path: Path) -> None:
     from hub.updater import check_for_hub_update
+
+    win_root = _make_fake_windows_install(tmp_path / "win_hub")
 
     routes_normal = {
         "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
@@ -222,6 +224,7 @@ def test_check_for_hub_update_windows_core_zip_and_reinstall_marker() -> None:
         info = check_for_hub_update(
             current_version="0.2.0",
             platform="win32",
+            hub_install_root=win_root,
             api_base=srv.base_url,
         )
 
@@ -244,6 +247,7 @@ def test_check_for_hub_update_windows_core_zip_and_reinstall_marker() -> None:
         info_reinstall = check_for_hub_update(
             current_version="0.2.0",
             platform="win32",
+            hub_install_root=win_root,
             api_base=srv.base_url,
         )
 
@@ -642,8 +646,10 @@ def test_url_scheme_rejection_and_non_ascii_sha256(tmp_path: Path) -> None:
             )
 
 
-def test_check_for_hub_update_malformed_release_json() -> None:
+def test_check_for_hub_update_malformed_release_json(tmp_path: Path) -> None:
     from hub.updater import check_for_hub_update
+
+    win_root = _make_fake_windows_install(tmp_path / "win_hub")
 
     # 1. size: null on valid asset
     routes_null_size = {
@@ -668,7 +674,12 @@ def test_check_for_hub_update_malformed_release_json() -> None:
         )
     }
     with _TestHTTPServer(routes_null_size) as srv:
-        info = check_for_hub_update(current_version="0.2.0", platform="win32", api_base=srv.base_url)
+        info = check_for_hub_update(
+            current_version="0.2.0",
+            platform="win32",
+            hub_install_root=win_root,
+            api_base=srv.base_url,
+        )
     assert info is not None
     assert info.update_kind == "windows_core_zip"
     assert info.size == 0
@@ -691,7 +702,12 @@ def test_check_for_hub_update_malformed_release_json() -> None:
         )
     }
     with _TestHTTPServer(routes_no_url) as srv:
-        info_no_url = check_for_hub_update(current_version="0.2.0", platform="win32", api_base=srv.base_url)
+        info_no_url = check_for_hub_update(
+            current_version="0.2.0",
+            platform="win32",
+            hub_install_root=win_root,
+            api_base=srv.base_url,
+        )
     assert info_no_url is not None
     assert info_no_url.update_kind == "manual_release"
 
@@ -771,3 +787,153 @@ def test_relaunch_hub_clears_hub_root_and_resolves_exe_from_project(
     assert win_spawned[0][0] == [str(win_exe)]
     assert "PS5_RECOMP_HUB_ROOT" not in win_spawned[0][1]
     assert win_exited == [0]
+
+
+def test_check_for_hub_update_windows_readonly_or_missing_exe_falls_back_to_manual(
+    tmp_path: Path,
+) -> None:
+    from hub.updater import check_for_hub_update
+
+    routes = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(tag="v0.2.1", body="Core update."),
+            "application/json",
+        )
+    }
+
+    # 1. Missing PS5RecompHub.exe -> manual_release
+    no_exe_root = tmp_path / "no_exe"
+    (no_exe_root / "project").mkdir(parents=True)
+    with _TestHTTPServer(routes) as srv:
+        info_no_exe = check_for_hub_update(
+            current_version="0.2.0",
+            platform="win32",
+            hub_install_root=no_exe_root,
+            api_base=srv.base_url,
+        )
+    assert info_no_exe is not None
+    assert info_no_exe.update_kind == "manual_release"
+
+    # 2. Present exe but read-only project dir -> manual_release
+    ro_root = _make_fake_windows_install(tmp_path / "ro_hub")
+    proj_dir = ro_root / "project"
+    os.chmod(proj_dir, 0o555)
+    try:
+        with _TestHTTPServer(routes) as srv:
+            info_ro = check_for_hub_update(
+                current_version="0.2.0",
+                platform="win32",
+                hub_install_root=ro_root,
+                api_base=srv.base_url,
+            )
+        assert info_ro is not None
+        assert info_ro.update_kind == "manual_release"
+    finally:
+        os.chmod(proj_dir, 0o755)
+
+
+def test_check_for_hub_update_rejects_unsafe_asset_names(tmp_path: Path) -> None:
+    from hub.updater import _find_asset_pair, check_for_hub_update
+
+    win_root = _make_fake_windows_install(tmp_path / "win_hub")
+    unsafe_names = [
+        "../evil-windows-core-update.zip",
+        "sub/evil-windows-core-update.zip",
+        "sub\\evil-windows-core-update.zip",
+        "C:evil-windows-core-update.zip",
+        "bad\x00-windows-core-update.zip",
+        "..\\evil-windows-core-update.zip",
+    ]
+    for bad in unsafe_names:
+        assets = [
+            {
+                "name": bad,
+                "browser_download_url": "https://example.invalid/evil.zip",
+                "size": 100,
+            },
+            {
+                "name": f"{bad}.sha256",
+                "browser_download_url": "https://example.invalid/evil.zip.sha256",
+                "size": 64,
+            },
+        ]
+        assert _find_asset_pair(assets, "-core-update.zip") is None
+
+        routes = {
+            "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+                200,
+                _release_payload(tag="v0.2.1", assets=assets),
+                "application/json",
+            )
+        }
+        with _TestHTTPServer(routes) as srv:
+            info = check_for_hub_update(
+                current_version="0.2.0",
+                platform="win32",
+                hub_install_root=win_root,
+                api_base=srv.base_url,
+            )
+        assert info is not None
+        assert info.update_kind == "manual_release"
+        assert info.asset_name is None
+
+
+def test_check_for_hub_update_invalid_release_url_falls_back_to_github_tag(tmp_path: Path) -> None:
+    from hub.updater import check_for_hub_update
+
+    win_root = _make_fake_windows_install(tmp_path / "win_hub")
+    for bad_url in ("javascript:alert(1)", "file:///etc/passwd", "ftp://example.invalid/x", ""):
+        payload = json.dumps(
+            {
+                "tag_name": "v0.2.1",
+                "html_url": bad_url,
+                "body": "Core update.",
+                "assets": [],
+            }
+        ).encode("utf-8")
+        routes = {
+            "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+                200,
+                payload,
+                "application/json",
+            )
+        }
+        with _TestHTTPServer(routes) as srv:
+            info = check_for_hub_update(
+                current_version="0.2.0",
+                platform="win32",
+                hub_install_root=win_root,
+                api_base=srv.base_url,
+            )
+        assert info is not None
+        assert info.release_url == "https://github.com/Cloudiny/ps5-recomp-windows/releases/tag/v0.2.1"
+
+
+def test_replace_with_retry_uses_six_attempts_with_progressive_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hub.updater as updater
+
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_text("new", encoding="utf-8")
+    dst.write_text("old", encoding="utf-8")
+
+    sleeps: list[float] = []
+    calls = {"count": 0}
+    real_replace = os.replace
+
+    def flaky_replace(a: Path | str, b: Path | str) -> None:
+        calls["count"] += 1
+        if calls["count"] < 6:
+            raise PermissionError("locked")
+        real_replace(a, b)
+
+    monkeypatch.setattr(updater.os, "replace", flaky_replace)
+    monkeypatch.setattr(updater.time, "sleep", lambda s: sleeps.append(round(s, 4)))
+
+    updater._replace_with_retry(src, dst)
+    assert calls["count"] == 6
+    assert sleeps == [0.05, 0.1, 0.15, 0.2, 0.25]
+    assert dst.read_text(encoding="utf-8") == "new"
