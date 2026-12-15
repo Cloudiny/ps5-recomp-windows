@@ -12,6 +12,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -27,7 +29,14 @@ _SEMVER_RE = re.compile(
 )
 _CORE_ALLOWED_FILES = frozenset({"manifest.json", "LICENSE", "NOTICE", "README.md"})
 _CORE_ALLOWED_DIRS = frozenset({"hub", "assets"})
-_APPIMAGE_STALE_ENV_VARS = ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "PYTHONPATH")
+_APPIMAGE_STALE_ENV_VARS = (
+    "APPIMAGE",
+    "APPDIR",
+    "ARGV0",
+    "OWD",
+    "PYTHONPATH",
+    "PS5_RECOMP_HUB_ROOT",
+)
 
 ProgressCb = Callable[[int, str], None]
 
@@ -87,7 +96,15 @@ def is_newer_version(latest: str, current: str) -> bool:
     return _semver_sort_key(parsed_latest) > _semver_sort_key(parsed_current)
 
 
+def _validate_http_url(url: str) -> str:
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme {scheme!r} for {url!r}; expected http or https")
+    return url
+
+
 def _http_get_json(url: str, *, timeout: float = 10.0) -> Any:
+    _validate_http_url(url)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
@@ -101,7 +118,7 @@ def _find_asset_pair(
 ) -> tuple[dict[str, Any], str] | None:
     by_name = {str(a.get("name", "")): a for a in assets if isinstance(a, dict)}
     for name, asset in by_name.items():
-        if name.endswith(suffix):
+        if name.endswith(suffix) and asset.get("browser_download_url"):
             sha_asset = by_name.get(f"{name}.sha256")
             if sha_asset and sha_asset.get("browser_download_url"):
                 return asset, str(sha_asset["browser_download_url"])
@@ -127,6 +144,8 @@ def check_for_hub_update(
     """Query GitHub Releases for a newer Hub version and select the safe update strategy."""
     url = f"{api_base.rstrip('/')}/repos/{repo}/releases/latest"
     data = _http_get_json(url, timeout=timeout)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object from {url}, got {type(data).__name__}")
     tag = str(data.get("tag_name", "")).strip()
     if not tag or not is_newer_version(tag, current_version):
         return None
@@ -163,7 +182,7 @@ def check_for_hub_update(
                 asset_name = str(asset["name"])
                 asset_url = str(asset["browser_download_url"])
                 sha256_url = sha_url
-                size = int(asset.get("size", 0))
+                size = int(asset.get("size") or 0)
     elif plat.startswith("win"):
         if "[requires-full-reinstall]" not in body.lower():
             pair = _find_asset_pair(assets, "-core-update.zip")
@@ -173,7 +192,7 @@ def check_for_hub_update(
                 asset_name = str(asset["name"])
                 asset_url = str(asset["browser_download_url"])
                 sha256_url = sha_url
-                size = int(asset.get("size", 0))
+                size = int(asset.get("size") or 0)
 
     return HubUpdateInfo(
         current_version=current_version,
@@ -198,9 +217,15 @@ def download_verified_asset(
     timeout: float = 60.0,
 ) -> Path:
     """Download *asset_url* to *dest* via a `.part` temp file and verify its `.sha256`."""
+    _validate_http_url(asset_url)
+    _validate_http_url(sha256_url)
     sha_req = urllib.request.Request(sha256_url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(sha_req, timeout=min(timeout, 20.0)) as resp:
-        raw_sha = resp.read().decode("ascii", errors="ignore").strip()
+        raw_bytes = resp.read(4096)
+    try:
+        raw_sha = raw_bytes.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"Invalid non-ASCII SHA-256 digest payload from {sha256_url}") from exc
     expected_sha = raw_sha.split()[0].lower() if raw_sha else ""
     if len(expected_sha) != 64 or not all(c in "0123456789abcdef" for c in expected_sha):
         raise RuntimeError(f"Invalid SHA-256 digest payload from {sha256_url}")
@@ -259,16 +284,19 @@ def apply_linux_appimage_update(downloaded_appimage: Path, target_appimage: Path
 
 def _validate_core_zip_member(info: zipfile.ZipInfo) -> tuple[str, ...]:
     raw_name = info.filename
-    if stat.S_ISLNK(info.external_attr >> 16):
+    unix_mode = info.external_attr >> 16
+    if stat.S_ISLNK(unix_mode):
         raise ValueError(f"Symlink entry is not allowed in core update: {raw_name!r}")
-    if not raw_name or raw_name.startswith(("/", "\\")) or "\\" in raw_name:
+    if stat.S_IFMT(unix_mode) not in (0, stat.S_IFREG, stat.S_IFDIR):
+        raise ValueError(f"Unsupported file mode in core update: {raw_name!r}")
+    if not raw_name or "\x00" in raw_name or raw_name.startswith(("/", "\\")) or "\\" in raw_name:
         raise ValueError(f"Unsafe path in core update: {raw_name!r}")
     if len(raw_name) >= 2 and raw_name[1] == ":":
         raise ValueError(f"Drive-prefixed path is not allowed in core update: {raw_name!r}")
 
     trimmed = raw_name.rstrip("/")
     parts = tuple(trimmed.split("/")) if trimmed else ()
-    if not parts or any(p in ("", ".", "..") for p in parts):
+    if not parts or any(p in ("", ".", "..") or "\x00" in p or ":" in p for p in parts):
         raise ValueError(f"Invalid path segments in core update: {raw_name!r}")
 
     top = parts[0]
@@ -285,21 +313,52 @@ def _validate_core_zip_member(info: zipfile.ZipInfo) -> tuple[str, ...]:
     return parts
 
 
-def _swap_directory_atomically(src_dir: Path, dst_dir: Path) -> None:
-    backup = dst_dir.parent / f".{dst_dir.name}.old.{os.getpid()}"
-    if backup.exists():
-        shutil.rmtree(backup)
-    had_dst = dst_dir.exists()
-    if had_dst:
-        os.replace(dst_dir, backup)
+def _replace_with_retry(
+    src: Path, dst: Path, *, attempts: int = 3, delay: float = 0.05
+) -> None:
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay)
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists() or path.is_symlink():
+        path.unlink(missing_ok=True)
+
+
+def _apply_transactional_swap(targets: list[tuple[Path, Path]]) -> None:
+    backups: list[tuple[Path, Path]] = []
+    installed: list[Path] = []
+    pid = os.getpid()
+
     try:
-        os.replace(src_dir, dst_dir)
+        for _, dst in targets:
+            if dst.exists():
+                backup = dst.parent / f".{dst.name}.old.{pid}"
+                _remove_path(backup)
+                _replace_with_retry(dst, backup)
+                backups.append((dst, backup))
+
+        for src, dst in targets:
+            _replace_with_retry(src, dst)
+            installed.append(dst)
     except Exception:
-        if had_dst and backup.exists() and not dst_dir.exists():
-            os.replace(backup, dst_dir)
+        for dst in reversed(installed):
+            _remove_path(dst)
+        for dst, backup in reversed(backups):
+            if backup.exists() and not dst.exists():
+                _replace_with_retry(backup, dst)
         raise
-    if backup.exists():
-        shutil.rmtree(backup, ignore_errors=True)
+
+    for _, backup in backups:
+        _remove_path(backup)
 
 
 def apply_windows_core_update(core_zip: Path, hub_install_root: Path) -> dict[str, Any]:
@@ -356,15 +415,18 @@ def apply_windows_core_update(core_zip: Path, hub_install_root: Path) -> dict[st
                 with zf.open(info, "r") as src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
 
+            targets: list[tuple[Path, Path]] = []
             for dir_name in sorted(_CORE_ALLOWED_DIRS):
                 staged_dir = stage / dir_name
                 if staged_dir.is_dir():
-                    _swap_directory_atomically(staged_dir, project_dir / dir_name)
+                    targets.append((staged_dir, project_dir / dir_name))
 
             for file_name in sorted(_CORE_ALLOWED_FILES):
                 staged_file = stage / file_name
                 if staged_file.is_file():
-                    os.replace(staged_file, project_dir / file_name)
+                    targets.append((staged_file, project_dir / file_name))
+
+            _apply_transactional_swap(targets)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
@@ -406,6 +468,7 @@ def relaunch_hub(
                 exe = parent_exe
         if not exe.is_file():
             raise FileNotFoundError(f"Cannot relaunch Windows Hub: {exe} not found")
+        child_env.pop("PS5_RECOMP_HUB_ROOT", None)
         cmd = [str(exe), *extra_args]
     else:
         raise RuntimeError(f"Unsupported platform for self-relaunch: {plat}")

@@ -516,3 +516,258 @@ def test_make_windows_hub_core_only_cli_emits_valid_zip_and_sha256(tmp_path: Pat
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert manifest["version"] == hub.__version__
         assert manifest["min_runtime_abi"] == hub.RUNTIME_ABI_VERSION
+
+
+def test_apply_windows_core_update_transactional_rollback_on_mid_swap_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hub.updater as updater
+    from hub.updater import apply_windows_core_update
+
+    install = _make_fake_windows_install(tmp_path / "install")
+    (install / "project" / "README.md").write_text("old readme\n", encoding="utf-8")
+    good_zip = _write_core_zip(
+        tmp_path / "core-update.zip",
+        {
+            "manifest.json": json.dumps({"version": "0.2.1", "min_runtime_abi": 2}).encode("utf-8"),
+            "hub/__init__.py": b'__version__ = "0.2.1"\n',
+            "assets/hub-icon.png": b"new-icon",
+            "README.md": b"new readme\n",
+        },
+    )
+
+    real_replace = os.replace
+    target_hub = install / "project" / "hub"
+
+    def fail_on_hub_install(src: Path | str, dst: Path | str) -> None:
+        if Path(dst) == target_hub and "staging" in str(src):
+            raise OSError("simulated mid-swap disk failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(updater.os, "replace", fail_on_hub_install)
+    with pytest.raises(OSError, match="simulated mid-swap disk failure"):
+        apply_windows_core_update(good_zip, install)
+
+    # Both assets/ and hub/ and README.md must be completely restored intact
+    assert (install / "project" / "assets" / "hub-icon.png").read_bytes() == b"old-icon"
+    assert (install / "project" / "hub" / "__init__.py").read_text(encoding="utf-8") == '__version__ = "0.2.0"\n'
+    assert (install / "project" / "hub" / "stale_old_module.py").is_file()
+    assert (install / "project" / "README.md").read_text(encoding="utf-8") == "old readme\n"
+    leftover = [p.name for p in (install / "project").iterdir() if ".old." in p.name or "staging" in p.name]
+    assert leftover == []
+
+    # Transient PermissionError on replace should succeed after brief retry
+    attempts = {"count": 0}
+
+    def transient_perm_error(src: Path | str, dst: Path | str) -> None:
+        if Path(dst) == target_hub and "staging" in str(src) and attempts["count"] == 0:
+            attempts["count"] += 1
+            raise PermissionError("simulated AV scanner lock")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(updater.os, "replace", transient_perm_error)
+    manifest = apply_windows_core_update(good_zip, install)
+    assert manifest["version"] == "0.2.1"
+    assert attempts["count"] == 1
+    assert (install / "project" / "hub" / "__init__.py").read_bytes() == b'__version__ = "0.2.1"\n'
+    assert (install / "project" / "assets" / "hub-icon.png").read_bytes() == b"new-icon"
+
+
+def test_apply_windows_core_update_rejects_backslash_drive_nul_colon_fifo_bool_and_missing_manifest(
+    tmp_path: Path,
+) -> None:
+    from hub.updater import apply_windows_core_update
+
+    install = _make_fake_windows_install(tmp_path / "install")
+    valid_manifest = json.dumps({"version": "0.2.1", "min_runtime_abi": 2}).encode("utf-8")
+
+    bad_entries_list: list[dict[str, bytes]] = [
+        {"manifest.json": valid_manifest, "..\\escape.txt": b"pwn"},
+        {"manifest.json": valid_manifest, "C:evil.txt": b"pwn"},
+        {"manifest.json": valid_manifest, "hub/stream:ads.py": b"pwn"},
+        {
+            "manifest.json": json.dumps({"version": "0.2.1", "min_runtime_abi": True}).encode("utf-8"),
+            "hub/__init__.py": b"ok",
+        },
+        {"hub/__init__.py": b"no manifest"},
+    ]
+    for idx, entries in enumerate(bad_entries_list):
+        zpath = _write_core_zip(tmp_path / f"bad_{idx}.zip", entries)
+        with pytest.raises(ValueError):
+            apply_windows_core_update(zpath, install)
+
+    # NUL byte in ZIP filename (tested directly against _validate_core_zip_member since
+    # Python's ZipFile reader strips at NUL on read)
+    from hub.updater import _validate_core_zip_member
+
+    nul_info = zipfile.ZipInfo("hub/bad.py")
+    nul_info.filename = "hub/bad\x00.py"
+    with pytest.raises(ValueError):
+        _validate_core_zip_member(nul_info)
+
+    # Non-regular Unix mode (FIFO)
+    fifo_zip = tmp_path / "fifo.zip"
+    with zipfile.ZipFile(fifo_zip, "w") as zf:
+        zf.writestr("manifest.json", valid_manifest)
+        info = zipfile.ZipInfo("hub/pipe")
+        info.create_system = 3
+        info.external_attr = (stat.S_IFIFO | 0o644) << 16
+        zf.writestr(info, b"")
+    with pytest.raises(ValueError):
+        apply_windows_core_update(fifo_zip, install)
+
+
+def test_url_scheme_rejection_and_non_ascii_sha256(tmp_path: Path) -> None:
+    from hub.updater import check_for_hub_update, download_verified_asset
+
+    with pytest.raises(ValueError):
+        check_for_hub_update(api_base="file:///etc")
+
+    dest = tmp_path / "out.bin"
+    with pytest.raises(ValueError):
+        download_verified_asset("file:///etc/passwd", "http://127.0.0.1/a.sha256", dest)
+    with pytest.raises(ValueError):
+        download_verified_asset("http://127.0.0.1/a", "file:///etc/passwd", dest)
+
+    routes = {
+        "/asset.bin": (200, b"payload", "application/octet-stream"),
+        "/asset.bin.sha256": (200, b"\xff\xfe" + b"a" * 64, "text/plain"),
+    }
+    with _TestHTTPServer(routes) as srv:
+        with pytest.raises(RuntimeError, match="ASCII"):
+            download_verified_asset(
+                f"{srv.base_url}/asset.bin",
+                f"{srv.base_url}/asset.bin.sha256",
+                dest,
+            )
+
+
+def test_check_for_hub_update_malformed_release_json() -> None:
+    from hub.updater import check_for_hub_update
+
+    # 1. size: null on valid asset
+    routes_null_size = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(
+                tag="v0.2.1",
+                assets=[
+                    {
+                        "name": "PS5RecompHub-v0.2.1-windows-core-update.zip",
+                        "browser_download_url": "https://example.invalid/core.zip",
+                        "size": None,
+                    },
+                    {
+                        "name": "PS5RecompHub-v0.2.1-windows-core-update.zip.sha256",
+                        "browser_download_url": "https://example.invalid/core.zip.sha256",
+                        "size": None,
+                    },
+                ],
+            ),
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes_null_size) as srv:
+        info = check_for_hub_update(current_version="0.2.0", platform="win32", api_base=srv.base_url)
+    assert info is not None
+    assert info.update_kind == "windows_core_zip"
+    assert info.size == 0
+
+    # 2. Missing browser_download_url falls back to manual_release
+    routes_no_url = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            _release_payload(
+                tag="v0.2.1",
+                assets=[
+                    {"name": "PS5RecompHub-v0.2.1-windows-core-update.zip", "size": 100},
+                    {
+                        "name": "PS5RecompHub-v0.2.1-windows-core-update.zip.sha256",
+                        "browser_download_url": "https://example.invalid/core.zip.sha256",
+                    },
+                ],
+            ),
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes_no_url) as srv:
+        info_no_url = check_for_hub_update(current_version="0.2.0", platform="win32", api_base=srv.base_url)
+    assert info_no_url is not None
+    assert info_no_url.update_kind == "manual_release"
+
+    # 3. Non-dict JSON payload raises ValueError
+    routes_non_dict = {
+        "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+            200,
+            b"[]",
+            "application/json",
+        )
+    }
+    with _TestHTTPServer(routes_non_dict) as srv:
+        with pytest.raises(ValueError):
+            check_for_hub_update(current_version="0.2.0", platform="win32", api_base=srv.base_url)
+
+
+def test_check_for_hub_update_linux_non_writable_appimage_falls_back_to_manual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hub.updater import check_for_hub_update
+
+    appimg = tmp_path / "PS5RecompHub.AppImage"
+    appimg.write_bytes(b"ro-appimage")
+    os.chmod(appimg, 0o444)
+    monkeypatch.setenv("APPIMAGE", str(appimg))
+    try:
+        routes = {
+            "/repos/Cloudiny/ps5-recomp-windows/releases/latest": (
+                200,
+                _release_payload(tag="v0.2.1"),
+                "application/json",
+            )
+        }
+        with _TestHTTPServer(routes) as srv:
+            info = check_for_hub_update(
+                current_version="0.2.0",
+                platform="linux",
+                api_base=srv.base_url,
+            )
+        assert info is not None
+        assert info.update_kind == "manual_release"
+    finally:
+        os.chmod(appimg, 0o644)
+
+
+def test_relaunch_hub_clears_hub_root_and_resolves_exe_from_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hub.updater import relaunch_hub
+
+    monkeypatch.setenv("PS5_RECOMP_HUB_ROOT", "/stale/hub/root")
+    appimg = tmp_path / "PS5RecompHub.AppImage"
+    appimg.write_bytes(b"appimage")
+    monkeypatch.setenv("APPIMAGE", str(appimg))
+
+    linux_spawned: list[tuple[list[str], dict[str, str]]] = []
+    relaunch_hub(
+        platform="linux",
+        spawn_fn=lambda cmd, env: linux_spawned.append((list(cmd), dict(env))),
+        exit_fn=lambda code: None,
+    )
+    assert "PS5_RECOMP_HUB_ROOT" not in linux_spawned[0][1]
+
+    win_root = tmp_path / "win_hub"
+    (win_root / "project").mkdir(parents=True)
+    win_exe = win_root / "PS5RecompHub.exe"
+    win_exe.write_bytes(b"MZ")
+
+    win_spawned: list[tuple[list[str], dict[str, str]]] = []
+    win_exited: list[int] = []
+    relaunch_hub(
+        platform="win32",
+        hub_install_root=win_root / "project",
+        spawn_fn=lambda cmd, env: win_spawned.append((list(cmd), dict(env))),
+        exit_fn=lambda code: win_exited.append(code),
+    )
+    assert win_spawned[0][0] == [str(win_exe)]
+    assert "PS5_RECOMP_HUB_ROOT" not in win_spawned[0][1]
+    assert win_exited == [0]
