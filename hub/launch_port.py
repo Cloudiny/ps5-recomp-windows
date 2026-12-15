@@ -217,8 +217,10 @@ def launch_extracted_appimage(
     wsl_backend = patch_port_backend(extracted, bridge_linux_path=bridge_path)
 
     if check_only:
-        res = wsl_backend.check_environment(
-            progress=lambda pct, msg: print(f"[{pct}%] {msg}", flush=True)
+        res = wsl_backend._invoke(
+            "check",
+            {},
+            progress=lambda pct, msg: print(f"[{pct}%] {msg}", flush=True),
         )
         print(json.dumps(res, indent=2), flush=True)
         return 0
