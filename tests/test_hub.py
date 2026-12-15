@@ -154,3 +154,354 @@ def test_gui_renders_offscreen_3d_carousel_and_grid(tmp_path: Path) -> None:
     subprocess.run([sys.executable, "-c", script], check=True)
     assert (tmp_path / "carousel.png").stat().st_size > 15_000
     assert (tmp_path / "grid.png").stat().st_size > 15_000
+
+
+def test_fetch_repo_stars_caches_and_falls_back_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hub.catalog as catalog
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    calls: list[str] = []
+
+    def fake_get_json(url: str, *, timeout: float = 6.0):
+        calls.append(url)
+        return [
+            {"full_name": "Cloudiny/fefw-ps5-recomp", "stargazers_count": 42},
+            {"full_name": "Cloudiny/Bayonetta2-PS5", "stargazers_count": 17},
+            {"full_name": "Cloudiny/empty-stars", "stargazers_count": None},
+        ]
+
+    monkeypatch.setattr(catalog, "_http_get_json", fake_get_json)
+
+    stars = catalog.fetch_repo_stars("Cloudiny", timeout=3.0)
+    assert calls == ["https://api.github.com/users/Cloudiny/repos?per_page=100"]
+    assert stars == {
+        "cloudiny/fefw-ps5-recomp": 42,
+        "cloudiny/bayonetta2-ps5": 17,
+        "cloudiny/empty-stars": 0,
+    }
+    assert catalog.cached_repo_stars() == stars
+
+    def failing_get_json(url: str, *, timeout: float = 6.0):
+        raise OSError("network down")
+
+    monkeypatch.setattr(catalog, "_http_get_json", failing_get_json)
+    fallback = catalog.fetch_repo_stars("Cloudiny")
+    assert fallback == stars
+
+
+def test_fetch_youtube_thumb_validates_caches_and_rejects_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+    import hub.catalog as catalog
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    # Invalid / traversal IDs rejected without touching network
+    for bad_id in ("", "abc", "../etc/passwd", "a/b/cdef", "id with spaces", "x" * 25):
+        assert catalog.youtube_thumb_cache_path(bad_id) is None
+        assert catalog.fetch_youtube_thumb(bad_id) is None
+
+    urls_seen: list[str] = []
+    payload = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+
+    class _FakeResp:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def read(self, n: int = -1) -> bytes:
+            if n is None or n < 0:
+                out, self._data = self._data, b""
+                return out
+            out, self._data = self._data[:n], self._data[n:]
+            return out
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+    def fake_urlopen(req, timeout: float = 8.0):
+        urls_seen.append(req.full_url)
+        return _FakeResp(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    vid = "dQw4w9WgXcQ"
+    thumb = catalog.fetch_youtube_thumb(vid)
+    expected = catalog.data_home() / "thumbs" / f"{vid}.jpg"
+    assert thumb == expected
+    assert expected.is_file()
+    assert expected.read_bytes().startswith(b"\xff\xd8")
+    assert urls_seen == [f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"]
+
+    # Second call uses cache immediately without hitting network
+    def boom_urlopen(*args, **kwargs):
+        raise AssertionError("network should not be called when thumb is cached")
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom_urlopen)
+    assert catalog.fetch_youtube_thumb(vid) == expected
+
+    # Non-JPEG response is rejected and leaves no cached file
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=8.0: _FakeResp(b"<html>not a jpeg</html>"),
+    )
+    bad_vid = "NotAJpeg123"
+    assert catalog.fetch_youtube_thumb(bad_vid) is None
+    assert not (catalog.data_home() / "thumbs" / f"{bad_vid}.jpg").exists()
+
+
+def test_launch_port_worker_linux_auto_installs_ps5_kit_when_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hub.gui as gui
+
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+
+    kit_dir = tmp_path / "ps5-kit"
+    appimage = tmp_path / "PortBuilder-x86_64.AppImage"
+    appimage.write_bytes(b"#!/bin/sh\n")
+
+    monkeypatch.setattr(gui, "linux_ps5_kit_dir", lambda: kit_dir)
+
+    ensure_calls: list[bool] = []
+
+    def fake_ensure_kit(progress=None) -> Path:
+        ensure_calls.append(True)
+        if progress:
+            progress(50, "Downloading ps5-kit-v1...")
+        clang = kit_dir / "tools" / "bin" / "clang"
+        clang.parent.mkdir(parents=True, exist_ok=True)
+        clang.write_bytes(b"clang")
+        return kit_dir
+
+    monkeypatch.setattr(gui, "ensure_linux_ps5_kit", fake_ensure_kit)
+
+    worker = gui.LaunchPortWorker(port=None, local_appimage=appimage)
+    progress_events: list[tuple[int, str]] = []
+    ready_payloads: list[dict] = []
+    failed_msgs: list[str] = []
+    worker.progress.connect(lambda p, m: progress_events.append((p, m)))
+    worker.ready_to_spawn.connect(lambda d: ready_payloads.append(d))
+    worker.failed.connect(lambda e: failed_msgs.append(e))
+
+    worker.run()
+
+    assert failed_msgs == []
+    assert ensure_calls == [True]
+    assert any("Downloading ps5-kit-v1" in m and 52 <= p <= 96 for p, m in progress_events)
+    assert len(ready_payloads) == 1
+    assert ready_payloads[0]["mode"] == "linux_direct"
+    assert ready_payloads[0]["ps5_kit"] == str(kit_dir)
+
+    # Second run: clang already exists, so ensure_linux_ps5_kit must NOT be called
+    ensure_calls.clear()
+    ready_payloads.clear()
+    worker2 = gui.LaunchPortWorker(port=None, local_appimage=appimage)
+    worker2.ready_to_spawn.connect(lambda d: ready_payloads.append(d))
+    worker2.failed.connect(lambda e: failed_msgs.append(e))
+    worker2.run()
+
+    assert failed_msgs == []
+    assert ensure_calls == []
+    assert ready_payloads[0]["ps5_kit"] == str(kit_dir)
+
+
+def test_gui_header_version_pill_and_update_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+    from hub import __version__
+    from hub.updater import HubUpdateInfo
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        assert win._version_btn.text() == f"v{__version__}"
+
+        info = HubUpdateInfo(
+            current_version=__version__,
+            latest_version="0.3.0",
+            tag="v0.3.0",
+            update_kind="manual_release",
+            release_url="https://github.com/Cloudiny/ps5-recomp-windows/releases/tag/v0.3.0",
+        )
+        win._on_update_found(info)
+        assert win._version_btn.text() == "↑ Update v0.3.0"
+
+        opened_urls: list[str] = []
+        monkeypatch.setattr(gui.webbrowser, "open", lambda url: opened_urls.append(url) or True)
+
+        class _RunningWorker:
+            def isRunning(self) -> bool:
+                return True
+
+        win._active_worker = _RunningWorker()  # type: ignore[assignment]
+        win._version_btn.click()
+        app.processEvents()
+        assert opened_urls == []
+
+        win._active_worker = None
+        win._version_btn.click()
+        app.processEvents()
+        assert opened_urls == [info.release_url]
+
+        # Test _on_hub_update_finished triggers relaunch_hub and _on_hub_update_failed restores pill
+        relaunch_calls: list[bool] = []
+        monkeypatch.setattr(gui, "relaunch_hub", lambda: relaunch_calls.append(True))
+        win._on_hub_update_finished(info)
+        assert relaunch_calls == [True]
+
+        crit_calls: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            gui.QMessageBox,
+            "critical",
+            lambda parent, title, text: crit_calls.append((title, text)),
+        )
+        win._version_btn.setEnabled(False)
+        win._on_hub_update_failed("checksum mismatch")
+        assert win._version_btn.isEnabled() is True
+        assert win._version_btn.text() == "↑ Update v0.3.0"
+        assert crit_calls == [("Hub Update Failed", "checksum mismatch")]
+    finally:
+        win.close()
+
+
+def test_update_check_and_hub_update_worker_and_spawn_ps5_kit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+    from hub import __version__
+    from hub.updater import HubUpdateInfo
+
+    # 1. UpdateCheckThread emits None on exception
+    monkeypatch.setattr(gui, "check_for_hub_update", lambda: (_ for _ in ()).throw(RuntimeError("offline")))
+    chk = gui.UpdateCheckThread()
+    found_items: list[object] = []
+    chk.found.connect(lambda x: found_items.append(x))
+    chk.run()
+    assert found_items == [None]
+
+    # 2. HubUpdateWorker downloads and applies linux_appimage / windows_core_zip
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    appimage_target = tmp_path / "Hub.AppImage"
+    appimage_target.write_bytes(b"old")
+    monkeypatch.setenv("APPIMAGE", str(appimage_target))
+
+    dl_calls: list[tuple[str, str, Path]] = []
+
+    def fake_download(asset_url: str, sha_url: str, dest: Path, *, progress_cb=None) -> Path:
+        dl_calls.append((asset_url, sha_url, dest))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"new-binary")
+        if progress_cb:
+            progress_cb(50, "half")
+        return dest
+
+    applied_linux: list[tuple[Path, Path]] = []
+    applied_win: list[tuple[Path, Path]] = []
+    monkeypatch.setattr(gui, "download_verified_asset", fake_download)
+    monkeypatch.setattr(
+        gui,
+        "apply_linux_appimage_update",
+        lambda src, dst: applied_linux.append((src, dst)) or dst,
+    )
+    monkeypatch.setattr(
+        gui,
+        "apply_windows_core_update",
+        lambda src, root: applied_win.append((src, root)) or {},
+    )
+
+    linux_info = HubUpdateInfo(
+        current_version=__version__,
+        latest_version="0.3.0",
+        tag="v0.3.0",
+        update_kind="linux_appimage",
+        release_url="https://example.invalid/rel",
+        asset_name="PS5RecompHub-0.3.0-linux-x64.AppImage",
+        asset_url="https://example.invalid/hub.AppImage",
+        sha256_url="https://example.invalid/hub.AppImage.sha256",
+    )
+    w_linux = gui.HubUpdateWorker(linux_info)
+    ok_items: list[object] = []
+    err_items: list[str] = []
+    w_linux.finished_ok.connect(lambda x: ok_items.append(x))
+    w_linux.failed.connect(lambda e: err_items.append(e))
+    w_linux.run()
+    assert err_items == []
+    assert ok_items == [linux_info]
+    assert len(applied_linux) == 1
+    assert applied_linux[0][1] == appimage_target
+
+    monkeypatch.setattr(gui, "hub_root", lambda: tmp_path / "win_hub")
+    win_info = HubUpdateInfo(
+        current_version=__version__,
+        latest_version="0.3.0",
+        tag="v0.3.0",
+        update_kind="windows_core_zip",
+        release_url="https://example.invalid/rel",
+        asset_name="PS5RecompHub-0.3.0-core-update.zip",
+        asset_url="https://example.invalid/core.zip",
+        sha256_url="https://example.invalid/core.zip.sha256",
+    )
+    ok_items.clear()
+    w_win = gui.HubUpdateWorker(win_info)
+    w_win.finished_ok.connect(lambda x: ok_items.append(x))
+    w_win.failed.connect(lambda e: err_items.append(e))
+    w_win.run()
+    assert err_items == []
+    assert ok_items == [win_info]
+    assert applied_win == [(dl_calls[-1][2], tmp_path / "win_hub")]
+
+    # 3. _on_ready_to_spawn prefers info["ps5_kit"] for PS5_SDK_SRC
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        custom_kit = tmp_path / "custom-ps5-kit"
+        clang = custom_kit / "tools" / "bin" / "clang"
+        clang.parent.mkdir(parents=True, exist_ok=True)
+        clang.write_bytes(b"clang")
+
+        spawned: list[tuple[list[str], dict[str, str]]] = []
+        monkeypatch.setattr(
+            gui.subprocess,
+            "Popen",
+            lambda cmd, env=None, shell=False: spawned.append((cmd, dict(env or {}))) or object(),
+        )
+
+        class _NoopProbe:
+            def __init__(self, parent=None):
+                self.probed = type("_Sig", (), {"connect": lambda *a, **kw: None})()
+
+            def start(self) -> None:
+                return None
+
+        monkeypatch.setattr(gui, "StatusProbeThread", _NoopProbe)
+        win._on_ready_to_spawn(
+            None,
+            {
+                "mode": "linux_direct",
+                "appimage": str(tmp_path / "Game.AppImage"),
+                "tag": "v1.0.0",
+                "ps5_kit": str(custom_kit),
+            },
+        )
+        app.processEvents()
+        assert len(spawned) == 1
+        assert spawned[0][1]["PS5_SDK_SRC"] == str(custom_kit)
+    finally:
+        win.close()

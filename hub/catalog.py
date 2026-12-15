@@ -6,16 +6,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from hub import APP_NAME, CATALOG_URL, HUB_ROOT, __version__, config_home, data_home
+from hub import APP_NAME, CATALOG_URL, GITHUB_OWNER, HUB_ROOT, __version__, config_home, data_home
 
 FALLBACK_CATALOG_PATH = HUB_ROOT / "hub" / "data" / "ports_fallback.json"
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
+_YT_ID_RE = re.compile(r"[A-Za-z0-9_-]{6,20}")
 
 
 @dataclass
@@ -153,6 +157,84 @@ def _http_get_json(url: str, *, timeout: float = 8.0) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def cached_repo_stars() -> dict[str, int]:
+    """Return cached `{full_name_lower: stars}` mapping from user preferences."""
+    raw = load_prefs().get("repo_stars", {})
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        try:
+            out[str(k).lower()] = int(v)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def fetch_repo_stars(owner: str = GITHUB_OWNER, *, timeout: float = 6.0) -> dict[str, int]:
+    """Fetch public repository star counts for *owner*, falling back to cached values on error."""
+    safe_owner = urllib.parse.quote(owner, safe="")
+    url = f"https://api.github.com/users/{safe_owner}/repos?per_page=100"
+    try:
+        raw = _http_get_json(url, timeout=timeout)
+        if not isinstance(raw, list):
+            return cached_repo_stars()
+        stars: dict[str, int] = {}
+        for r in raw:
+            if isinstance(r, dict) and r.get("full_name"):
+                stars[str(r["full_name"]).lower()] = int(r.get("stargazers_count") or 0)
+        if stars:
+            save_prefs(repo_stars=stars)
+            return stars
+        return cached_repo_stars()
+    except Exception:
+        return cached_repo_stars()
+
+
+def youtube_thumb_cache_dir() -> Path:
+    """Return writable cache directory for YouTube thumbnail JPEGs."""
+    d = data_home() / "thumbs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def youtube_thumb_cache_path(youtube_id: str) -> Path | None:
+    """Validate *youtube_id* against safe characters and return its cache file path."""
+    if not isinstance(youtube_id, str) or _YT_ID_RE.fullmatch(youtube_id) is None:
+        return None
+    return youtube_thumb_cache_dir() / f"{youtube_id}.jpg"
+
+
+def fetch_youtube_thumb(youtube_id: str, *, timeout: float = 8.0) -> Path | None:
+    """Download and cache a YouTube `hqdefault.jpg` thumbnail if valid JPEG, or return None."""
+    dest = youtube_thumb_cache_path(youtube_id)
+    if dest is None:
+        return None
+    try:
+        if dest.is_file():
+            with dest.open("rb") as fp:
+                if fp.read(2) == b"\xff\xd8":
+                    return dest
+    except Exception:
+        pass
+
+    url = f"https://i.ytimg.com/vi/{youtube_id}/hqdefault.jpg"
+    part = dest.with_name(f"{dest.name}.part")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read(5 * 1024 * 1024)
+        if len(data) < 2 or data[:2] != b"\xff\xd8":
+            part.unlink(missing_ok=True)
+            return None
+        part.write_bytes(data)
+        os.replace(part, dest)
+        return dest
+    except Exception:
+        part.unlink(missing_ok=True)
+        return None
 
 
 def load_catalog(*, prefer_live: bool = True, timeout: float = 6.0) -> tuple[list[PortEntry], bool]:

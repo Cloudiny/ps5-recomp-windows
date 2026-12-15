@@ -59,7 +59,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import APP_NAME, APP_TITLE, DISTRO, HUB_URL, __version__
+from hub import APP_NAME, APP_TITLE, DISTRO, HUB_URL, __version__, data_home, hub_root
 from hub.catalog import (
     PortEntry,
     cached_appimage_for,
@@ -71,6 +71,14 @@ from hub.catalog import (
     resolve_latest_appimage,
     save_prefs,
     set_custom_cover,
+)
+from hub.updater import (
+    HubUpdateInfo,
+    apply_linux_appimage_update,
+    apply_windows_core_update,
+    check_for_hub_update,
+    download_verified_asset,
+    relaunch_hub,
 )
 from hub.wsl_runtime import (
     RuntimeStatus,
@@ -168,6 +176,53 @@ class StatusProbeThread(QThread):
         self.probed.emit(probe_runtime_status())
 
 
+class UpdateCheckThread(QThread):
+    found = pyqtSignal(object)
+
+    def run(self) -> None:
+        try:
+            self.found.emit(check_for_hub_update())
+        except Exception:
+            self.found.emit(None)
+
+
+class HubUpdateWorker(QThread):
+    progress = pyqtSignal(int, str)
+    finished_ok = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, info: HubUpdateInfo, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.info = info
+
+    def run(self) -> None:
+        try:
+            if not self.info.asset_url or not self.info.sha256_url or not self.info.asset_name:
+                raise RuntimeError("Missing verified update asset metadata.")
+            dest = data_home() / "updates" / self.info.asset_name
+            downloaded = download_verified_asset(
+                self.info.asset_url,
+                self.info.sha256_url,
+                dest,
+                progress_cb=lambda p, m: self.progress.emit(int(p * 0.9), m),
+            )
+            if self.info.update_kind == "linux_appimage":
+                appimage_raw = os.environ.get("APPIMAGE", "").strip()
+                if not appimage_raw:
+                    raise RuntimeError("APPIMAGE environment variable is not set.")
+                self.progress.emit(94, f"Applying {self.info.asset_name}...")
+                apply_linux_appimage_update(downloaded, Path(appimage_raw))
+            elif self.info.update_kind == "windows_core_zip":
+                self.progress.emit(94, f"Applying {self.info.asset_name}...")
+                apply_windows_core_update(downloaded, hub_root())
+            else:
+                raise RuntimeError(f"Unsupported update kind: {self.info.update_kind}")
+            self.progress.emit(100, f"Updated to v{self.info.latest_version}. Restarting...")
+            self.finished_ok.emit(self.info)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class PrepareRuntimeWorker(QThread):
     progress = pyqtSignal(int, str)
     finished_ok = pyqtSignal(str)
@@ -244,6 +299,14 @@ class LaunchPortWorker(QThread):
                     }
                 )
             else:
+                kit_dir = linux_ps5_kit_dir()
+                if not (kit_dir / "tools" / "bin" / "clang").is_file():
+                    self.progress.emit(52, "Installing shared ps5-kit-v1...")
+                    kit_dir = ensure_linux_ps5_kit(
+                        progress=lambda p, m: self.progress.emit(
+                            max(52, min(96, 52 + int(p * 0.44))), m
+                        )
+                    )
                 os.chmod(appimage_path, appimage_path.stat().st_mode | 0o111)
                 self.progress.emit(100, f"Launching {appimage_path.name}...")
                 self.ready_to_spawn.emit(
@@ -251,6 +314,7 @@ class LaunchPortWorker(QThread):
                         "mode": "linux_direct",
                         "appimage": str(appimage_path),
                         "tag": tag_label,
+                        "ps5_kit": str(kit_dir),
                     }
                 )
         except Exception as exc:
@@ -1183,6 +1247,9 @@ class PS5RecompHubWindow(QMainWindow):
         self._target_accent = QColor("#1a75ff")
         self._target_accent2 = QColor("#f5c542")
         self._runtime_status: RuntimeStatus | None = None
+        self._update_info: HubUpdateInfo | None = None
+        self._update_check: UpdateCheckThread | None = None
+        self._offline_preview = offline_preview
         self._child_procs: list[subprocess.Popen] = []
 
         self.setWindowTitle(f"{APP_TITLE} — v{__version__}")
@@ -1204,13 +1271,24 @@ class PS5RecompHubWindow(QMainWindow):
 
         brand_box = QVBoxLayout()
         brand_box.setSpacing(1)
+        brand_title_row = QHBoxLayout()
+        brand_title_row.setSpacing(8)
+        brand_title_row.setContentsMargins(0, 0, 0, 0)
         self._brand_title = QLabel("PS5RecompHub")
         self._brand_title.setStyleSheet(
             "color: #f5f8ff; font-size: 18px; font-weight: 800; letter-spacing: 0.6px;"
         )
+        self._version_btn = QPushButton(f"v{__version__}")
+        self._version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._version_btn.setStyleSheet(self._version_pill_css(available=False))
+        self._version_btn.setToolTip(f"PS5RecompHub v{__version__}")
+        self._version_btn.clicked.connect(self._on_version_btn_clicked)
+        brand_title_row.addWidget(self._brand_title)
+        brand_title_row.addWidget(self._version_btn)
+        brand_title_row.addStretch(1)
         self._brand_sub = QLabel("Cloudiny · Universal PS5 Recomp Hub")
         self._brand_sub.setStyleSheet("color: #889ab8; font-size: 11px; font-weight: 600;")
-        brand_box.addWidget(self._brand_title)
+        brand_box.addLayout(brand_title_row)
         brand_box.addWidget(self._brand_sub)
         top.addLayout(brand_box)
 
@@ -1366,6 +1444,10 @@ class PS5RecompHubWindow(QMainWindow):
             self._status_probe = StatusProbeThread(self)
             self._status_probe.probed.connect(self._on_runtime_probed)
             self._status_probe.start()
+
+            self._update_check = UpdateCheckThread(self)
+            self._update_check.found.connect(self._on_update_found)
+            self._update_check.start()
         else:
             self._on_runtime_probed(
                 RuntimeStatus(
@@ -1383,6 +1465,30 @@ class PS5RecompHubWindow(QMainWindow):
         icon_p = Path(__file__).resolve().parent.parent / "assets" / "hub-icon.png"
         if icon_p.is_file():
             self.setWindowIcon(QIcon(str(icon_p)))
+
+    @staticmethod
+    def _version_pill_css(*, available: bool = False) -> str:
+        if available:
+            return (
+                "QPushButton {"
+                "  background: rgba(245, 197, 66, 38); color: #ffe082;"
+                "  border: 1px solid rgba(245, 197, 66, 175); border-radius: 10px;"
+                "  padding: 2px 10px; font-size: 11px; font-weight: 700;"
+                "}"
+                "QPushButton:hover {"
+                "  background: rgba(245, 197, 66, 68); color: #ffffff; border-color: #f5c542;"
+                "}"
+            )
+        return (
+            "QPushButton {"
+            "  background: rgba(255, 255, 255, 18); color: #a8bbd8;"
+            "  border: 1px solid rgba(255, 255, 255, 34); border-radius: 10px;"
+            "  padding: 2px 9px; font-size: 11px; font-weight: 700;"
+            "}"
+            "QPushButton:hover {"
+            "  background: rgba(255, 255, 255, 32); color: #f5f8ff; border-color: rgba(245, 197, 66, 130);"
+            "}"
+        )
 
     @staticmethod
     def _pill_btn_css(*, accent: bool = False) -> str:
@@ -1676,9 +1782,10 @@ class PS5RecompHubWindow(QMainWindow):
             ]
         else:
             cmd = [str(info["appimage"])]
-            kit_dir = linux_ps5_kit_dir()
+            raw_kit = info.get("ps5_kit")
+            kit_dir = Path(raw_kit) if raw_kit else linux_ps5_kit_dir()
             if (kit_dir / "tools" / "bin" / "clang").is_file():
-                env.setdefault("PS5_SDK_SRC", str(kit_dir))
+                env["PS5_SDK_SRC"] = str(kit_dir)
             # Clear parent AppImage env vars so child port AppImages mount cleanly
             for k in ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "PYTHONPATH"):
                 env.pop(k, None)
@@ -1695,6 +1802,56 @@ class PS5RecompHubWindow(QMainWindow):
         self._set_port_busy(port_id, None)
         self._status_label.setText(f"Error: {err}")
         QMessageBox.critical(self, STRINGS["error_title"], err)
+
+    def _on_update_found(self, info: HubUpdateInfo | None) -> None:
+        if info is None:
+            return
+        self._update_info = info
+        self._version_btn.setText(f"↑ Update v{info.latest_version}")
+        self._version_btn.setStyleSheet(self._version_pill_css(available=True))
+        self._version_btn.setToolTip(f"Update available: v{info.latest_version} — click to update")
+
+    def _on_version_btn_clicked(self) -> None:
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+        info = self._update_info
+        if info is None:
+            if not self._offline_preview and (
+                self._update_check is None or not self._update_check.isRunning()
+            ):
+                self._status_label.setText("Checking for Hub updates...")
+                self._update_check = UpdateCheckThread(self)
+                self._update_check.found.connect(self._on_update_found)
+                self._update_check.start()
+            return
+        if info.update_kind == "manual_release" or not info.asset_url or not info.sha256_url or not info.asset_name:
+            webbrowser.open(info.release_url)
+            return
+        self._version_btn.setEnabled(False)
+        self._version_btn.setText("Updating...")
+        worker = HubUpdateWorker(info, self)
+        worker.progress.connect(lambda pct, msg: self._status_label.setText(f"[{pct}%] {msg}"))
+        worker.finished_ok.connect(self._on_hub_update_finished)
+        worker.failed.connect(self._on_hub_update_failed)
+        self._active_worker = worker
+        worker.start()
+
+    def _on_hub_update_finished(self, info: HubUpdateInfo) -> None:
+        self._status_label.setText(f"Updated to v{info.latest_version}. Restarting...")
+        QApplication.processEvents()
+        try:
+            relaunch_hub()
+        except Exception as exc:
+            self._on_hub_update_failed(f"Update applied, but automatic restart failed: {exc}")
+
+    def _on_hub_update_failed(self, err: str) -> None:
+        self._version_btn.setEnabled(True)
+        if self._update_info is not None:
+            self._version_btn.setText(f"↑ Update v{self._update_info.latest_version}")
+        else:
+            self._version_btn.setText(f"v{__version__}")
+        self._status_label.setText(f"Update failed: {err}")
+        QMessageBox.critical(self, "Hub Update Failed", err)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if self._search.hasFocus():
