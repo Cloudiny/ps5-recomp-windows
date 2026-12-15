@@ -1,36 +1,48 @@
-# PS5RecompHub — Universal Windows 10/11 Runner
+# PS5RecompHub — Universal Windows 10/11 & Linux Hub
 
-**One Windows install. Every Cloudiny PS5 Static Recompilation.**
+**One hub. Every Cloudiny PS5 Static Recompilation.**
 
-`PS5RecompHub` replaces per-game `~750 MB` Windows builder ZIPs with a single, 100% offline Windows 10/11 runtime (`PS5RecompHub-v2` WSL2 distro + shared [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit) + embedded Python 3.14 / PyQt6) that downloads and launches **any port's lightweight `~15–26 MB` Linux `.AppImage`** natively on Windows.
+![PS5RecompHub 3D Carousel](assets/hub-preview.jpg)
 
-> Official Catalog: **https://cloudiny.github.io** · Author: **https://github.com/Cloudiny**
+`PS5RecompHub` replaces per-game `~750 MB` Windows builder ZIPs with a single, universal desktop launcher for **Windows 10/11** and **Linux** that auto-syncs with **[cloudiny.github.io](https://cloudiny.github.io)** and runs **any port's lightweight `~15–26 MB` Linux `.AppImage`**.
+
+> Official Catalog: **https://cloudiny.github.io** · Author: **https://github.com/Cloudiny** · Shared SDK: **https://github.com/Cloudiny/ps5-kit**
 
 ---
 
-## Why a Universal Windows Runner?
+## Why PS5RecompHub?
 
-- **Install once, run every port:** Only one shared WSL2 distribution (`PS5RecompHub-v2`) and one shared `ps5-kit-v1` (~263 MB) — never duplicate `750 MB` per game.
-- **100% parity with Linux AppImages:** Every hotfix published to a game's Linux `.AppImage` works immediately on Windows with zero separate Windows build step.
+- **One shared runtime on Windows 10/11:** Install once (`PS5RecompHub-v2` offline WSL2 distro + shared `ps5-kit-v1` + embedded Python 3.14 / PyQt6) — never duplicate `750 MB` per game.
+- **100% Native on Linux (~1.1 MB AppImage):** Runs natively with zero WSL overhead, automatic 1-click `~/ps5-kit` installation, and direct `.AppImage` launching.
+- **100% Linux ↔ Windows Parity:** Every fix, shader update, or Fast Update shipped in a game's Linux `.AppImage` works immediately on Windows with zero separate Windows build step.
 - **Zero interference with personal WSL:** Runs strictly inside its own isolated `PS5RecompHub-v2` distribution (`--user ps5builder`), never modifying Ubuntu or other personal WSL distros.
-- **3D Collector's Carousel & Grid Hub:** Browse all official ports by **Title ID (`PPSAxxxxx`)** or **Game Name**, add optional local cover art per card, or launch any local/WIP `.AppImage` directly via **+ Local .AppImage**.
+- **3D Collector Carousel & Grid View:** Browse all 9+ official ports by **Title ID (`PPSAxxxxx`)** or **Game Name**, attach optional local cover art per card, or test any local/WIP build via **+ Local .AppImage**.
 
 ---
 
-## Quick Start (Windows 10 / 11)
+## Quick Start
 
+### Windows 10 / 11
 1. Make sure **WSL2** is enabled on Windows (once per PC, in an elevated PowerShell):
    ```powershell
    wsl --install --no-distribution
    ```
-   *(Reboot if Windows asks.)*
+   *(Reboot if Windows prompts.)*
 2. Download and extract **`PS5RecompHub-v0.1.0-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
 3. Double-click **`PS5RecompHub.exe`**.
-4. Pick any game card (e.g. **`PPSA99206` — Fire Emblem: Fortune's Weave**) and click **Launch →** (or click **+ Local .AppImage** to run a local build).
-   - First launch imports `PS5RecompHub-v2` and unpacks the bundled `ps5-kit-v1` once automatically.
+4. Pick any game card (e.g. **`PPSA99206` — Fire Emblem: Fortune's Weave**) and click **Launch →** (or click **+ Local .AppImage**).
+   - First launch imports `PS5RecompHub-v2` and unpacks the bundled `ps5-kit-v1` automatically.
    - Then it downloads the port's `~15–26 MB` Linux `.AppImage` (SHA-256 verified), extracts it cleanly inside WSL2 ext4, and opens that port's native PS5 Builder GUI!
+   - Built PS5 output bundles are saved to `<PS5RecompHub_folder>\out\<TITLE_ID>-vulkan\` by default (or any folder you choose via `Browse...`).
 
-> **Tip for fast PS5 updates:** Leave `.ffpkg` unchecked during early port updates so you can push `eboot.bin` / `.ini` patches in seconds via **Fast Update** without re-uploading 25+ GB of RomFS.
+### Linux (x86_64)
+1. Download **`PS5RecompHub-v0.1.0-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
+2. Make it executable and launch:
+   ```bash
+   chmod +x PS5RecompHub-v0.1.0-linux-x64.AppImage
+   ./PS5RecompHub-v0.1.0-linux-x64.AppImage
+   ```
+3. If `~/ps5-kit` isn't installed yet, click the top-right **`Linux · Install ps5-kit`** badge for automatic 1-click download & SHA-256 verification from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit).
 
 ---
 
@@ -40,22 +52,21 @@
 - `Enter` — Launch the centered port
 - `G` — Toggle **3D Carousel** ↔ **Grid View**
 - `Ctrl+F` — Focus search (filter by Title ID or game name)
-- Top-right image icon on any card — Set a custom local cover image (right-click to reset to steelbook)
+- Top-right image icon on any card — Set a custom local cover image (right-click to reset)
 
 ---
 
 ## Packaging from Source (Maintainers)
 
 ```bash
-# 1. Generate procedural icon
-python3 scripts/generate_hub_icon.py
+# Linux AppImage (~1.1 MB)
+python3 scripts/make_linux_appimage.py
 
-# 2. Retarget a verified Ubuntu 24.04 PS5 WSL2 rootfs into PS5RecompHub-v2
+# Windows 10/11 Offline ZIP (~717 MB, requires Pillow + lief==0.17.6)
 python3 scripts/build_universal_rootfs.py \
   --src /path/to/base-wsl-rootfs.tar \
   --out build/wsl-rootfs.tar
 
-# 3. Package the self-contained offline Windows x64 ZIP (requires Pillow + lief==0.17.6)
 python3 scripts/make_windows_hub.py \
   --cache build/windows-downloads \
   --rootfs build/wsl-rootfs.tar \
