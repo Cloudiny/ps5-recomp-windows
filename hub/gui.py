@@ -633,14 +633,15 @@ class TiltCardWidget(QWidget):
             p.drawLine(QPointF(x, card.top()), QPointF(x + card.height() * 0.4, card.bottom()))
 
     def _paint_floating_crest(self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor) -> None:
-        """Floating collector emblem rendered in the foreground parallax layer."""
+        """Floating collector emblem rendered in the upper artwork area (scales with card size)."""
         small = card.width() < 260.0
+        scale = card.width() / 320.0
         cx = card.center().x()
-        cy = card.top() + card.height() * (0.33 if not small else 0.31)
-        ring_r = card.width() * (0.28 if not small else 0.25)
+        cy = card.top() + card.height() * (0.27 if not small else 0.28)
+        ring_r = card.width() * (0.24 if not small else 0.22)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for mul, alpha, dash in ((1.32, 28, True), (1.0, 74, False), (0.76, 44, False)):
-            pen = QPen(QColor(accent2.red(), accent2.green(), accent2.blue(), alpha), 1.3)
+        for mul, alpha, dash in ((1.30, 28, True), (1.0, 74, False), (0.76, 44, False)):
+            pen = QPen(QColor(accent2.red(), accent2.green(), accent2.blue(), alpha), max(1.0, 1.2 * scale))
             if dash:
                 pen.setStyle(Qt.PenStyle.DashLine)
             p.setPen(pen)
@@ -651,31 +652,32 @@ class TiltCardWidget(QWidget):
         p.translate(cx, cy)
         p.rotate(45)
         d = ring_r * 0.72
-        p.setPen(QPen(QColor(255, 255, 255, 48), 1.1))
+        p.setPen(QPen(QColor(255, 255, 255, 48), max(1.0, 1.0 * scale)))
         p.drawRect(QRectF(-d, -d, 2 * d, 2 * d))
         p.restore()
 
         mono = _monogram(self.port)
-        m_size = 30 if (not self.compact and not small) else (22 if not small else 19)
+        base_pt = int(round(27 * scale))
         if len(mono) >= 4:
-            m_size = max(16, m_size - 4)
+            base_pt = int(round(base_pt * 0.86))
+        m_size = max(15, min(42, base_pt))
         mfont = QFont("DejaVu Sans", m_size, QFont.Weight.Black)
-        mfont.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.4)
+        mfont.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.2 * scale)
         p.setFont(mfont)
         p.setPen(QColor(245, 248, 255, 238))
         p.drawText(
-            QRectF(card.left() + 12, cy - 32, card.width() - 24, 64),
+            QRectF(card.left() + 12, cy - ring_r * 0.65, card.width() - 24, ring_r * 1.3),
             Qt.AlignmentFlag.AlignCenter,
             mono,
         )
 
         if not self.compact and not small:
-            sub_font = QFont("DejaVu Sans", 7, QFont.Weight.DemiBold)
-            sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.2)
+            sub_font = QFont("DejaVu Sans", max(7, min(10, int(round(7.2 * scale)))), QFont.Weight.DemiBold)
+            sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.0 * scale)
             p.setFont(sub_font)
             p.setPen(QColor(accent2.red(), accent2.green(), accent2.blue(), 185))
             p.drawText(
-                QRectF(card.left() + 12, cy + ring_r + 12, card.width() - 24, 18),
+                QRectF(card.left() + 12, cy + ring_r + 8 * scale, card.width() - 24, 18 * scale),
                 Qt.AlignmentFlag.AlignCenter,
                 "PS5 NATIVE RECOMP",
             )
@@ -764,77 +766,132 @@ class TiltCardWidget(QWidget):
         self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor, tr: dict[str, str]
     ) -> None:
         small = card.width() < 260.0
-        tray_h = 158.0 if (not self.compact and not small) else (142.0 if not small else 124.0)
-        tray = QRectF(card.left() + 10.0, card.bottom() - tray_h - 10.0, card.width() - 20.0, tray_h)
+        scale = card.width() / 320.0
+        tray_ratio = 0.50 if (not self.compact and not small) else (0.48 if not small else 0.45)
+        tray_h = max(144.0, card.height() * tray_ratio)
+        margin = max(8.0, 10.0 * scale)
+        tray = QRectF(card.left() + margin, card.bottom() - tray_h - margin, card.width() - 2.0 * margin, tray_h)
 
         # Frosted dark glass footer panel
         glass = QLinearGradient(tray.topLeft(), tray.bottomLeft())
-        glass.setColorAt(0.0, QColor(10, 14, 24, 218))
-        glass.setColorAt(1.0, QColor(6, 9, 16, 244))
-        p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+        glass.setColorAt(0.0, QColor(10, 14, 24, 224))
+        glass.setColorAt(1.0, QColor(6, 9, 16, 246))
+        p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
         p.setBrush(glass)
         p.drawRoundedRect(tray, 13.0, 13.0)
 
-        inner = tray.adjusted(13.0, 10.0, -13.0, -10.0)
+        ipad = max(10.0, 13.0 * scale)
+        inner = tray.adjusted(ipad, max(9.0, 11.0 * scale), -ipad, -max(9.0, 11.0 * scale))
 
-        # Series eyebrow
-        sfont = QFont("DejaVu Sans", 7 if small else 8, QFont.Weight.DemiBold)
-        p.setFont(sfont)
-        p.setPen(accent2.lighter(115))
-        p.drawText(
-            QRectF(inner.left(), inner.top(), inner.width(), 15.0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            QFontMetrics(sfont).elidedText(
-                self.port.series or "PlayStation 5 Port",
-                Qt.TextElideMode.ElideRight,
-                int(inner.width()),
-            ),
-        )
-
-        # Game Name (auto-sized so even long titles fit cleanly without clipping)
-        title_pt = 13 if (not self.compact and not small) else (10 if not small else 9)
+        # Game Name directly at top of tray (no genre eyebrow!)
+        title_pt = max(9, min(18, int(round(13.2 * scale))))
         if len(self.port.name) > 28:
             title_pt = max(9, title_pt - 1)
         tfont = QFont("DejaVu Sans", title_pt, QFont.Weight.Bold)
         p.setFont(tfont)
         p.setPen(QColor("#f5f8ff"))
-        name_h = 42.0 if not small else 34.0
-        name_rect = QRectF(inner.left(), inner.top() + 17.0, inner.width(), name_h)
+        tfm = QFontMetrics(tfont)
+        # Measure wrapped title height cleanly (1 or 2 lines)
+        bound = tfm.boundingRect(
+            0, 0, int(inner.width()), 90,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+            self.port.name,
+        )
+        name_h = min(float(bound.height()) + 2.0, float(tfm.lineSpacing() * 2 + 4))
+        name_rect = QRectF(inner.left(), inner.top(), inner.width(), name_h)
         p.drawText(
             name_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
             self.port.name,
         )
 
-        # Bottom CTA bar (computed from bottom up so pills never touch CTA)
-        cta_h = 34.0 if (not self.compact and not small) else (30.0 if not small else 26.0)
-        cta_rect = QRectF(inner.left(), inner.bottom() - cta_h, inner.width(), cta_h)
-        self._cta_btn_rect = cta_rect
-
-        # Spec pills (Resolution · FPS) cleanly positioned above CTA with breathing room
-        spec_h = 19.0
-        spec_y = cta_rect.top() - spec_h - 8.0
-        spec_font = QFont("DejaVu Sans", 7 if small else 8, QFont.Weight.Medium)
+        # Spec pills directly under Game Name (matching cloudiny.github.io)
+        spec_y = name_rect.bottom() + max(5.0, 6.0 * scale)
+        spec_h = max(18.0, min(24.0, 20.0 * scale))
+        spec_font = QFont("DejaVu Sans", max(7, min(10, int(round(7.8 * scale)))), QFont.Weight.DemiBold)
         p.setFont(spec_font)
         sfm = QFontMetrics(spec_font)
+        pills = [x for x in (self.port.resolution, self.port.fps) if x]
+        if "ffpkg" in self.port.badges and not small:
+            pills.append(".ffpkg UFS2")
         x_cur = inner.left()
-        for pill in [self.port.resolution, self.port.fps]:
-            if not pill:
-                continue
-            pw = min(inner.right() - x_cur, sfm.horizontalAdvance(pill) + 12.0)
-            if pw < 32:
+        for idx_p, pill in enumerate(pills):
+            needed_w = sfm.horizontalAdvance(pill) + 12.0 * scale
+            avail_w = inner.right() - x_cur
+            # Never draw a tiny truncated "...." extra pill; elide only the primary 2 pills if tight
+            if idx_p >= 2 and avail_w < needed_w:
+                break
+            pw = min(avail_w, needed_w)
+            if pw < 42:
                 break
             prect = QRectF(x_cur, spec_y, pw, spec_h)
-            p.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
-            p.setBrush(QColor(255, 255, 255, 16))
+            p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 110), 1.0))
+            p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 34))
             p.drawRoundedRect(prect, 6.0, 6.0)
-            p.setPen(QColor("#c7d5ec"))
+            p.setPen(QColor("#d8e6ff"))
             p.drawText(
                 prect,
                 Qt.AlignmentFlag.AlignCenter,
                 sfm.elidedText(pill, Qt.TextElideMode.ElideRight, int(pw - 8)),
             )
             x_cur += pw + 6.0
+
+        # Bottom CTA bar (computed from bottom up)
+        cta_h = max(28.0, min(44.0, 35.0 * scale))
+        cta_rect = QRectF(inner.left(), inner.bottom() - cta_h, inner.width(), cta_h)
+        self._cta_btn_rect = cta_rect
+
+        # Official description from cloudiny.github.io (+ bullet highlights on tall cards)
+        desc_top = spec_y + spec_h + max(6.0, 8.0 * scale)
+        desc_bottom = cta_rect.top() - max(7.0, 9.0 * scale)
+        avail_h = desc_bottom - desc_top
+        if avail_h > 24.0:
+            desc_text = self.port.summary_en or self.port.summary_es
+            dfont = QFont("DejaVu Sans", max(7, min(10, int(round(8.2 * scale)))), QFont.Weight.Normal)
+            p.setFont(dfont)
+            dfm = QFontMetrics(dfont)
+            lh = max(12, dfm.lineSpacing())
+            p.setPen(QColor("#b6c6df"))
+
+            # If we have generous height (maximized / large card), reserve room for highlights below summary
+            show_highlights = (not small) and (not self.compact) and avail_h >= 125.0 and bool(self.port.highlights_en)
+            if show_highlights:
+                max_sum_lines = max(2, min(4, int((avail_h * 0.54) // lh)))
+                sum_h = float(max_sum_lines * lh)
+                sum_rect = QRectF(inner.left(), desc_top, inner.width(), sum_h)
+                p.drawText(
+                    sum_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                    desc_text,
+                )
+                # Render top highlights with gold dots just like cloudiny.github.io
+                hy = sum_rect.bottom() + 6.0
+                hfont = QFont("DejaVu Sans", max(7, min(9, int(round(7.6 * scale)))), QFont.Weight.Normal)
+                p.setFont(hfont)
+                hfm = QFontMetrics(hfont)
+                row_h = float(hfm.lineSpacing() + 3)
+                for hl in self.port.highlights_en[:4]:
+                    if hy + row_h > desc_bottom:
+                        break
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(accent2)
+                    p.drawEllipse(QPointF(inner.left() + 4.0, hy + hfm.ascent() * 0.65), 2.3, 2.3)
+                    p.setPen(QColor("#d2def2"))
+                    line = hfm.elidedText(hl, Qt.TextElideMode.ElideRight, int(inner.width() - 14.0))
+                    p.drawText(
+                        QRectF(inner.left() + 12.0, hy, inner.width() - 12.0, row_h),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                        line,
+                    )
+                    hy += row_h
+            else:
+                max_lines = max(1, int(avail_h // lh))
+                desc_rect = QRectF(inner.left(), desc_top, inner.width(), float(max_lines * lh))
+                p.drawText(
+                    desc_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                    desc_text,
+                )
 
         if self._busy_pct is not None:
             p.setPen(QPen(accent, 1.2))
@@ -1058,6 +1115,14 @@ class CarouselStage(QWidget):
         n = len(self._cards)
         cur = self._scroll_pos % n
 
+        # Responsive card sizing: fills small windows cleanly AND scales majestically on 1080p/1440p/4K!
+        base_h = max(480.0, min(820.0, h * 0.94))
+        base_w = base_h * 0.70
+        # Ensure at least center + 2 side cards fit gracefully across window width
+        if base_w * 2.75 > w:
+            base_w = max(310.0, w / 2.75)
+            base_h = base_w / 0.70
+
         positioned: list[tuple[float, float, int, TiltCardWidget]] = []
         for idx, card in enumerate(self._cards):
             rel = idx - cur
@@ -1072,13 +1137,14 @@ class CarouselStage(QWidget):
             if dist > 2.35:
                 card.hide()
                 continue
-            # Smoothly interpolate size, horizontal spacing & inward 3D cover-flow yaw
             t1 = min(1.0, dist)
             t2 = max(0.0, min(1.0, dist - 1.0))
-            cw = int(372 - 66 * t1 - 50 * t2)
-            ch = int(526 - 88 * t1 - 66 * t2)
-            dx = rel * (322.0 - 20.0 * t2)
-            dy = int(12.0 * t1 + 14.0 * t2)
+            scale_f = 1.0 - 0.17 * t1 - 0.15 * t2
+            cw = int(round(base_w * scale_f))
+            ch = int(round(base_h * scale_f))
+            spacing = base_w * (0.89 - 0.06 * t2)
+            dx = rel * spacing
+            dy = int(round((14.0 * t1 + 16.0 * t2) * (base_h / 540.0)))
             yaw = max(-24.0, min(24.0, -16.0 * rel))
             focused = (idx == self._index and dist < 0.35)
 
@@ -1241,24 +1307,13 @@ class PS5RecompHubWindow(QMainWindow):
 
         root.addWidget(self._stack, 1)
 
-        # ── Pagination Dots + Active Port Summary ────────────────────────────
+        # ── Pagination Dots ──────────────────────────────────────────────────
         dots_row = QHBoxLayout()
         dots_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
         dots_row.setSpacing(7)
         self._dots_layout = dots_row
         self._dots: list[QPushButton] = []
         root.addLayout(dots_row)
-
-        self._summary_label = QLabel()
-        self._summary_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._summary_label.setWordWrap(True)
-        self._summary_label.setMaximumWidth(840)
-        self._summary_label.setStyleSheet("color: #9cb0cf; font-size: 12px;")
-        sum_wrap = QHBoxLayout()
-        sum_wrap.addStretch(1)
-        sum_wrap.addWidget(self._summary_label)
-        sum_wrap.addStretch(1)
-        root.addLayout(sum_wrap)
 
         # ── Bottom Status & Legend Bar ───────────────────────────────────────
         bottom = QHBoxLayout()
@@ -1365,7 +1420,6 @@ class PS5RecompHubWindow(QMainWindow):
         self._stack.setCurrentIndex(1 if is_grid else 0)
         for dot in self._dots:
             dot.setVisible(not is_grid)
-        self._summary_label.setVisible(not is_grid)
         self._apply_translations()
 
     def _toggle_view_mode(self) -> None:
@@ -1393,13 +1447,22 @@ class PS5RecompHubWindow(QMainWindow):
         for card in self._grid_cards:
             card.deleteLater()
         self._grid_cards.clear()
-        cols = 4
+        avail_w = max(900, self.width() - 80)
+        cols = max(3, min(5, avail_w // 310))
+        card_w = max(276, min(360, (avail_w - (cols + 1) * 18) // cols))
+        card_h = int(round(card_w / 0.68))
         for idx, port in enumerate(self._filtered_ports):
             card = TiltCardWidget(port, lang=self.lang, compact=True, parent=self._grid_container)
+            card.setFixedSize(card_w, card_h)
             card.launch_requested.connect(self._launch_port)
             card.clicked.connect(lambda p: self._launch_port(p))
             self._grid_layout.addWidget(card, idx // cols, idx % cols, Qt.AlignmentFlag.AlignCenter)
             self._grid_cards.append(card)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._view_mode == "grid" and self._filtered_ports:
+            self._rebuild_grid()
 
     def _rebuild_dots(self) -> None:
         for dot in self._dots:
@@ -1437,14 +1500,11 @@ class PS5RecompHubWindow(QMainWindow):
     def _update_active_summary(self) -> None:
         port = self._carousel.active_port()
         if port is None:
-            self._summary_label.setText("")
             return
         self._target_accent = _color(port.accent, "#1a75ff")
         self._target_accent2 = _color(port.accent2, "#f5c542")
         if not self._bg_timer.isActive():
             self._bg_timer.start()
-        txt = port.summary_en or port.summary_es
-        self._summary_label.setText(txt)
 
     def _tick_ambient_bg(self) -> None:
         # Smoothly blend window backdrop glow towards active card's palette, then stop timer
