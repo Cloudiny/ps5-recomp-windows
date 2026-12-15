@@ -80,13 +80,29 @@ def _default_output_root() -> Path:
 def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) -> Any:
     """Monkey-patch an already-imported port's `builder.wsl_backend` to use PS5RecompHub-v2."""
     import builder
-    from builder import ftp_deploy, wsl_backend
-    from builder.build_cancel import CANCELLED_PREFIX, BuildCancelled
+    from builder import wsl_backend
 
     # Redirect default output folder to a clean user-visible folder (not deep inside AppData).
     out_root = _default_output_root()
     title_id = getattr(builder, "TITLE_ID", "PPSA00000")
-    ftp_deploy.DEFAULT_TITLE_DIR = out_root / f"{title_id}-vulkan"
+    try:
+        from builder import ftp_deploy
+
+        ftp_deploy.DEFAULT_TITLE_DIR = out_root / f"{title_id}-vulkan"
+    except Exception:
+        pass
+
+    try:
+        from builder import build_cancel
+
+        cancelled_prefix = getattr(build_cancel, "CANCELLED_PREFIX", None)
+        build_cancelled_cls = getattr(build_cancel, "BuildCancelled", RuntimeError)
+    except Exception:
+        cancelled_prefix = None
+        build_cancelled_cls = RuntimeError
+
+    if not cancelled_prefix:
+        cancelled_prefix = getattr(wsl_backend, "CANCELLED_PREFIX", "__PS5_CANCELLED__ ")
 
     # Point backend constants to the shared universal distro.
     wsl_backend.DISTRO = DISTRO
@@ -94,14 +110,13 @@ def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) 
     wsl_backend.MARKER = MARKER
     wsl_backend.MARKER_PATH = MARKER_PATH
 
-    orig_validate = wsl_backend.validate_host_path
+    orig_validate = getattr(wsl_backend, "validate_host_path", lambda path, **kw: None)
     orig_live_progress = getattr(wsl_backend, "_live_progress", lambda line, pct: (pct, line))
 
     def _validate(path: str | Path, *, allowed_distro: str = DISTRO) -> None:
         return orig_validate(path, allowed_distro=DISTRO)
 
     def _ensure_distro(progress=None) -> str:
-        ensure_universal_distro(progress)
         ensure_shared_sdk(progress)
         return DISTRO
 
@@ -159,8 +174,8 @@ def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) 
         except OSError as exc:
             raise RuntimeError(f"Unable to start PS5RecompHub WSL worker: {exc}") from exc
 
-        result_prefix = wsl_backend.RESULT
-        progress_prefix = wsl_backend.PROGRESS
+        result_prefix = getattr(wsl_backend, "RESULT", "RESULT ")
+        progress_prefix = getattr(wsl_backend, "PROGRESS", "PROGRESS ")
 
         with proc:
             assert proc.stdin is not None and proc.stdout is not None
@@ -173,8 +188,8 @@ def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) 
                 line = raw.decode("utf-8", errors="replace").rstrip()
                 if line.startswith(result_prefix):
                     result = json.loads(line[len(result_prefix) :])
-                elif line.startswith(CANCELLED_PREFIX):
-                    cancelled = json.loads(line[len(CANCELLED_PREFIX) :])
+                elif cancelled_prefix and line.startswith(cancelled_prefix):
+                    cancelled = json.loads(line[len(cancelled_prefix) :])
                 elif line.startswith(progress_prefix):
                     next_pct, message = json.loads(line[len(progress_prefix) :])
                     pct = max(pct, int(next_pct))
@@ -186,7 +201,7 @@ def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) 
                     tail.append(raw)
 
         if cancelled is not None:
-            raise BuildCancelled(cancelled)
+            raise build_cancelled_cls(cancelled)
         if proc.returncode:
             detail = "\n".join(decode_wsl(item) for item in tail)
             raise RuntimeError(detail or f"Universal WSL worker failed (exit {proc.returncode}).")
@@ -208,6 +223,11 @@ def launch_extracted_appimage(
     win_root = str(extracted.windows_project_root.resolve())
     if win_root not in sys.path:
         sys.path.insert(0, win_root)
+    scripts_dir = extracted.windows_project_root / "scripts"
+    if scripts_dir.is_dir():
+        s = str(scripts_dir.resolve())
+        if s not in sys.path:
+            sys.path.append(s)
 
     os.environ["PS5_UNIVERSAL_WSL_DISTRO"] = DISTRO
     os.environ["PS5_UNIVERSAL_WSL_USER"] = WSL_USER
@@ -225,9 +245,17 @@ def launch_extracted_appimage(
         print(json.dumps(res, indent=2), flush=True)
         return 0
 
-    from builder.gui import launch_gui
+    import inspect
+    from builder import gui as port_gui
 
-    return int(launch_gui(gui_args or []))
+    for fn_name in ("launch_gui", "run_gui", "main"):
+        fn = getattr(port_gui, fn_name, None)
+        if callable(fn):
+            sig = inspect.signature(fn)
+            if len(sig.parameters) == 0:
+                return int(fn() or 0)
+            return int(fn(gui_args or []) or 0)
+    raise RuntimeError(f"No GUI entry function (launch_gui/run_gui/main) found in {port_gui.__file__}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -264,4 +292,28 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        from hub import data_home
+
+        tb = traceback.format_exc()
+        log_path = data_home() / "last-launch-error.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(tb, encoding="utf-8")
+        except OSError:
+            pass
+        if sys.platform == "win32":
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                f"Failed to launch port builder:\n\n{tb[-1200:]}\n\nLog: {log_path}",
+                "PS5RecompHub Launch Error",
+                0x10,
+            )
+        raise

@@ -35,7 +35,7 @@ ProgressCb = Callable[[int, str], None]
 _WSL_UNC_RE = re.compile(r"^[\\/]{2}(wsl\$|wsl\.localhost)[\\/]([^\\/]+)", re.IGNORECASE)
 
 # Files/folders mirrored from WSL2 ext4 extracted AppImage to the Windows GUI mirror.
-_WIN_GUI_COPY_DIRS = ("builder", "ps5", "docs")
+_WIN_GUI_COPY_DIRS = ("builder", "scripts", "ps5", "docs")
 _WIN_GUI_COPY_FILES = (
     "port_config.json",
     "LICENSE",
@@ -43,6 +43,7 @@ _WIN_GUI_COPY_FILES = (
     "CREDITS.md",
     "README.md",
 )
+_EXTRACT_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -445,7 +446,11 @@ def extract_appimage_windows(
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             linux_root = str(meta.get("linux_project_root", ""))
-            if linux_root and meta.get("appimage_sha256") == digest:
+            if (
+                linux_root
+                and meta.get("appimage_sha256") == digest
+                and int(meta.get("schema_version", 1)) >= _EXTRACT_SCHEMA_VERSION
+            ):
                 probe = _wsl(
                     "-d",
                     distro,
@@ -551,7 +556,13 @@ for dname in copy_dirs:
         continue
     sdir = linux_project / dname
     if sdir.is_dir():
-        shutil.copytree(sdir, win_stage / dname, symlinks=False, copy_function=shutil.copyfile)
+        shutil.copytree(
+            sdir,
+            win_stage / dname,
+            symlinks=False,
+            copy_function=shutil.copyfile,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.o", "*.a", "*.so"),
+        )
 
 for fname in copy_files:
     if not fname:
@@ -560,11 +571,7 @@ for fname in copy_files:
     if sfile.is_file():
         shutil.copyfile(sfile, win_stage / fname)
 
-# Copy scripts/setup_ps5_sdk.py if present so Windows GUI helper imports never fail
-setup_sdk = linux_project / "scripts" / "setup_ps5_sdk.py"
-if setup_sdk.is_file():
-    (win_stage / "scripts").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(setup_sdk, win_stage / "scripts" / "setup_ps5_sdk.py")
+if (win_stage / "scripts").is_dir() and not (win_stage / "scripts" / "__init__.py").exists():
     (win_stage / "scripts" / "__init__.py").write_text("", encoding="ascii")
 
 # Also copy top-level AppImage icon if present
@@ -613,6 +620,7 @@ print(json.dumps({
     )
     info = json.loads(raw_out.splitlines()[-1])
     meta = {
+        "schema_version": _EXTRACT_SCHEMA_VERSION,
         "cache_id": cache_id,
         "appimage_sha256": digest,
         "slug": info["slug"],
