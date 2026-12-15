@@ -89,10 +89,10 @@ def _write_core_zip(
 
 
 def test_version_abi_and_dynamic_user_agents() -> None:
-    assert hub.__version__ == "0.2.0"
+    assert hub.__version__ == "0.2.1"
     assert hub.RUNTIME_ABI_VERSION == 2
-    assert "PS5RecompHub/0.2.0" in catalog.USER_AGENT
-    assert "PS5RecompHub/0.2.0" in wsl_runtime.USER_AGENT
+    assert f"PS5RecompHub/{hub.__version__}" in catalog.USER_AGENT
+    assert f"PS5RecompHub/{hub.__version__}" in wsl_runtime.USER_AGENT
 
 
 def test_parse_semver_and_is_newer_version() -> None:
@@ -181,7 +181,7 @@ def test_check_for_hub_update_linux_appimage_writable(
     assert info.tag == "v0.2.1"
     assert info.asset_name == "PS5RecompHub-v0.2.1-linux-x64.AppImage"
     assert info.sha256_url is not None and info.sha256_url.endswith(".AppImage.sha256")
-    assert any("PS5RecompHub/0.2.0" in ua for _, ua in srv.requests)
+    assert any(f"PS5RecompHub/{hub.__version__}" in ua for _, ua in srv.requests)
 
 
 def test_check_for_hub_update_linux_without_appimage_falls_back_to_manual(

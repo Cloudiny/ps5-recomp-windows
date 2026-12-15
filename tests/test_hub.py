@@ -933,3 +933,44 @@ def test_prefs_save_and_load_thread_safe_and_atomic(
         assert final.get(f"k_{i}") == 14
     leftover_tmps = list(catalog.prefs_path().parent.glob("*.tmp"))
     assert leftover_tmps == []
+
+
+def test_ensure_wsl_7zip_skips_when_already_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    import hub.wsl_runtime as wrt
+
+    calls: list[tuple] = []
+
+    def fake_wsl(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args=["wsl.exe", *args], returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(wrt, "_wsl", fake_wsl)
+    assert wrt.ensure_wsl_7zip("PS5RecompHub-v2") is True
+    assert len(calls) == 1
+
+
+def test_ensure_wsl_7zip_installs_when_missing_and_tolerates_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import hub.wsl_runtime as wrt
+
+    calls: list[tuple] = []
+
+    def fake_wsl_install(*args, **kwargs):
+        calls.append(args)
+        rc = 1 if len(calls) == 1 else 0
+        return subprocess.CompletedProcess(args=["wsl.exe", *args], returncode=rc, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(wrt, "_wsl", fake_wsl_install)
+    assert wrt.ensure_wsl_7zip("PS5RecompHub-v2") is True
+    assert len(calls) == 2
+    assert "root" in calls[1]
+    assert any("p7zip-full" in str(a) for a in calls[1])
+
+    def fake_wsl_offline(*args, **kwargs):
+        return subprocess.CompletedProcess(args=["wsl.exe", *args], returncode=1, stdout=b"", stderr=b"offline")
+
+    monkeypatch.setattr(wrt, "_wsl", fake_wsl_offline)
+    assert wrt.ensure_wsl_7zip("PS5RecompHub-v2") is False

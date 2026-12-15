@@ -493,6 +493,52 @@ def ensure_shared_sdk(progress: ProgressCb | None = None, base_root: Path | None
     return SHARED_SDK_LINUX_DIR
 
 
+def ensure_wsl_7zip(distro: str = DISTRO, progress: ProgressCb | None = None) -> bool:
+    """Ensure `7z` (`p7zip-full`) is available inside PS5RecompHub-v2 (best-effort, offline-safe)."""
+    probe = _wsl(
+        "-d",
+        distro,
+        "-u",
+        WSL_USER,
+        "--cd",
+        "/",
+        "--exec",
+        "/bin/sh",
+        "-c",
+        "command -v 7z >/dev/null 2>&1 || command -v 7za >/dev/null 2>&1 || command -v 7zz >/dev/null 2>&1",
+        timeout=20,
+    )
+    if probe.returncode == 0:
+        return True
+
+    if progress:
+        progress(32, "[WSL2] Installing p7zip-full for .7z mod & dump support...")
+    try:
+        install = _wsl(
+            "-d",
+            distro,
+            "-u",
+            "root",
+            "--cd",
+            "/",
+            "--exec",
+            "/bin/sh",
+            "-c",
+            "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends p7zip-full",
+            timeout=180,
+        )
+        if install.returncode == 0:
+            if progress:
+                progress(34, "[WSL2] p7zip-full installed.")
+            return True
+    except RuntimeError:
+        pass
+    if progress:
+        progress(34, "[WSL2] Optional p7zip-full skipped (offline or apt unavailable).")
+    return False
+
+
 def _slug_from_name(path: Path) -> str:
     stem = path.name
     for suffix in (".AppImage", ".appimage"):
@@ -522,6 +568,7 @@ def extract_appimage_windows(
 
     distro = ensure_universal_distro(progress, base_root=base_root)
     ensure_shared_sdk(progress, base_root=base_root)
+    ensure_wsl_7zip(distro, progress=progress)
 
     digest = file_sha256(appimage_path)
     short = digest[:12]
