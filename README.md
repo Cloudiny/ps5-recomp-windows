@@ -2,7 +2,7 @@
 
 **One hub. Every Cloudiny PS5 Static Recompilation.**
 
-![PS5RecompHub 3D Carousel](assets/hub-preview.jpg)
+![PS5RecompHub 3D Carousel](assets/hub-preview-v0.2.0.jpg)
 
 `PS5RecompHub` replaces per-game `~750 MB` Windows builder ZIPs with a single, universal desktop launcher for **Windows 10/11** and **Linux** that auto-syncs with **[cloudiny.github.io](https://cloudiny.github.io)** and runs **any port's lightweight `~15–26 MB` Linux `.AppImage`**.
 
