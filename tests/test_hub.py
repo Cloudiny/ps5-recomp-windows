@@ -529,7 +529,8 @@ def test_tilt_card_zero_corner_clipping_and_zero_paint_disk_io(
         card = gui.TiltCardWidget(port, compact=compact)
         card.setFixedSize(QSize(w, h))
         rect = card._card_rect()
-        glow_bounds = rect.adjusted(-18.0, -18.0, 18.0, 18.0)
+        glow_expand = 26.0
+        glow_bounds = rect.adjusted(-glow_expand, -glow_expand, glow_expand, glow_expand)
         corners = (
             glow_bounds.topLeft(),
             glow_bounds.topRight(),
@@ -611,11 +612,35 @@ def test_carousel_editorial_strip_stars_and_video_controls(
         assert win._strip_video_btn.isVisible() is True
         assert win._strip_repo_btn.isVisible() is True
 
+        # Clicking inside the focused card's 16:9 gameplay tile emits video_requested -> _open_gameplay_video
+        fefw_card = win._carousel.card_for_port("fefw")
+        assert fefw_card is not None
+        assert not fefw_card._video_tile_rect.isNull()
+        # Unfocused side card with youtube_id (e.g. xc3n2) also renders its 16:9 tile
+        xc3_card = win._carousel.card_for_port("xc3n2")
+        assert xc3_card is not None
+        assert not xc3_card._video_tile_rect.isNull()
+
+        from PyQt6.QtCore import QEvent, Qt
+        from PyQt6.QtGui import QMouseEvent
+        opened_videos: list[str] = []
+        monkeypatch.setattr(gui.webbrowser, "open", lambda url: opened_videos.append(url) or True)
+        monkeypatch.setattr(win, "_open_gameplay_video", lambda p: opened_videos.append(p.id))
+        tile_center = fefw_card._video_tile_rect.center()
+        ev_press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            tile_center,
+            fefw_card.mapToGlobal(tile_center.toPoint()).toPointF(),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        fefw_card.mousePressEvent(ev_press)
+        assert opened_videos == ["fefw"]
+
         # Deliver live stars and verify both card and _info_strip reflect ★ 27
         win._on_stars_loaded({"cloudiny/fefw-ps5-recomp": 27})
         app.processEvents()
-        fefw_card = win._carousel.card_for_port("fefw")
-        assert fefw_card is not None
         assert fefw_card._star_count == 27
         strip_texts_after = [lbl.text() for lbl in win._info_strip.findChildren(QLabel)]
         assert any("★ 27" in t for t in strip_texts_after)

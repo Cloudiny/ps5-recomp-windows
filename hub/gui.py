@@ -362,6 +362,7 @@ class TiltCardWidget(QWidget):
 
     clicked = pyqtSignal(object)
     launch_requested = pyqtSignal(object)
+    video_requested = pyqtSignal(object)
     cover_changed = pyqtSignal(str)
 
     MAX_TILT_DEG = 12.0
@@ -404,6 +405,8 @@ class TiltCardWidget(QWidget):
         self._fg_cache: QPixmap | None = None
         self._fg_cache_key: tuple[Any, ...] | None = None
         self._cover_btn_rect = QRectF()
+        self._video_tile_local_rect = QRectF()
+        self._video_tile_rect = QRectF()
         self._cta_local_rect = QRectF()
         self._cta_btn_rect = QRectF()
         self._cta_hovered = False
@@ -430,8 +433,8 @@ class TiltCardWidget(QWidget):
     def glow_pad(self) -> float:
         h = float(self.height())
         if self.compact:
-            return max(40.0, min(64.0, h * 0.105))
-        return max(64.0, min(92.0, h * 0.125))
+            return max(46.0, min(68.0, h * 0.115))
+        return max(66.0, min(94.0, h * 0.128))
 
     def _card_rect(self) -> QRectF:
         pad = self.glow_pad()
@@ -644,6 +647,10 @@ class TiltCardWidget(QWidget):
                 self._press_pos = None
                 self.launch_requested.emit(self.port)
                 return
+            if self._focused and not self.compact and not self._video_tile_rect.isNull() and self._video_tile_rect.contains(pos):
+                self._press_pos = None
+                self.video_requested.emit(self.port)
+                return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -825,6 +832,7 @@ class TiltCardWidget(QWidget):
 
         tr = STRINGS
         scale = w / 280.0
+        self._video_tile_local_rect = QRectF()
 
         # ── Top Bar: Title ID pill + Star count pill + Status badge ──────────
         top_y = 12.0
@@ -920,26 +928,36 @@ class TiltCardWidget(QWidget):
 
         text_left = tray.left() + 11.0
         text_w = max(40.0, cta_rect.left() - text_left - 8.0)
-        name_font = QFont("DejaVu Sans", 9 if self.compact else 10, QFont.Weight.Bold)
+        if self._cover_pixmap is None:
+            line1 = self.port.resolution or self.port.name
+            line2 = self.port.fps or "PS5 Static Recomp"
+            line1_color = QColor("#eef4ff")
+            line2_color = QColor("#9ab0cf")
+        else:
+            line1 = self.port.name
+            sub_parts = [x for x in (self.port.resolution, self.port.fps) if x]
+            line2 = " · ".join(sub_parts) if sub_parts else "PS5 Static Recomp"
+            line1_color = QColor("#f5f8ff")
+            line2_color = QColor("#9fb3d4")
+
+        name_font = QFont("DejaVu Sans", 8 if (self.compact or self._cover_pixmap is None) else 10, QFont.Weight.Bold)
         p.setFont(name_font)
         nfm = QFontMetrics(name_font)
-        p.setPen(QColor("#f5f8ff"))
+        p.setPen(line1_color)
         p.drawText(
             QRectF(text_left, tray.top() + 9.0, text_w, 20.0),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            nfm.elidedText(self.port.name, Qt.TextElideMode.ElideRight, int(text_w)),
+            nfm.elidedText(line1, Qt.TextElideMode.ElideRight, int(text_w)),
         )
 
-        sub_parts = [x for x in (self.port.resolution, self.port.fps) if x]
-        sub_txt = " · ".join(sub_parts) if sub_parts else self.port.series
         sub_font = QFont("DejaVu Sans", 7 if self.compact else 8, QFont.Weight.Normal)
         p.setFont(sub_font)
         sub_fm = QFontMetrics(sub_font)
-        p.setPen(QColor("#9fb3d4"))
+        p.setPen(line2_color)
         p.drawText(
             QRectF(text_left, tray.top() + 30.0, text_w, 18.0),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            sub_fm.elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(text_w)),
+            sub_fm.elidedText(line2, Qt.TextElideMode.ElideRight, int(text_w)),
         )
 
         # CTA pill button on right
@@ -974,8 +992,7 @@ class TiltCardWidget(QWidget):
             avail_h = max(60.0, center_bottom - center_top)
 
             has_video_tile = (
-                self._video_thumb_pixmap is not None
-                and not self._video_thumb_pixmap.isNull()
+                bool(self.port.youtube_id)
                 and not self.compact
                 and avail_h >= 155.0
             )
@@ -992,27 +1009,26 @@ class TiltCardWidget(QWidget):
                 title_area_h = min(avail_h, 150.0)
                 title_top = center_top + (avail_h - title_area_h) * 0.5
 
-            # Series / eyebrow in subtle gold
-            eyebrow_txt = (self.port.series or "PLAYSTATION 5 RECOMP").upper()
-            efont = QFont("DejaVu Sans", max(7, min(9, int(round(7.5 * scale)))), QFont.Weight.Bold)
-            efont.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.4)
-            p.setFont(efont)
-            p.setPen(accent2)
-            eyebrow_r = QRectF(16.0, title_top, float(w) - 32.0, 18.0)
-            p.drawText(
-                eyebrow_r,
-                Qt.AlignmentFlag.AlignCenter,
-                QFontMetrics(efont).elidedText(eyebrow_txt, Qt.TextElideMode.ElideRight, w - 34),
-            )
-
-            # Bold crisp game title
-            t_pt = max(11, min(18, int(round(13.5 * scale))))
+            # Bold crisp game title (centered cleanly without genre eyebrow)
+            t_pt = max(11, min(18, int(round(13.8 * scale))))
             if len(self.port.name) > 28:
                 t_pt = max(10, t_pt - 2)
             tfont = QFont("DejaVu Sans", t_pt, QFont.Weight.Black)
             p.setFont(tfont)
             p.setPen(QColor("#f8faff"))
-            title_box = QRectF(16.0, eyebrow_r.bottom() + 4.0, float(w) - 32.0, max(32.0, title_area_h - 38.0))
+            tfm = QFontMetrics(tfont)
+            max_title_w = float(w) - 32.0
+            bound = tfm.boundingRect(
+                0,
+                0,
+                int(max_title_w),
+                int(max(36.0, title_area_h - 18.0)),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                self.port.name,
+            )
+            block_h = float(bound.height()) + 16.0
+            title_y = title_top + max(0.0, (title_area_h - block_h) * 0.5)
+            title_box = QRectF(16.0, title_y, max_title_w, float(bound.height()) + 6.0)
             p.drawText(
                 title_box,
                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
@@ -1020,16 +1036,7 @@ class TiltCardWidget(QWidget):
             )
 
             # Delicate accent divider below title
-            tfm = QFontMetrics(tfont)
-            bound = tfm.boundingRect(
-                0,
-                0,
-                int(title_box.width()),
-                int(title_box.height()),
-                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-                self.port.name,
-            )
-            div_y = min(title_top + title_area_h - 6.0, title_box.top() + float(bound.height()) + 10.0)
+            div_y = title_box.bottom() + 6.0
             cx_d = float(w) * 0.5
             div_c = QColor(accent2)
             div_c.setAlpha(155)
@@ -1042,27 +1049,34 @@ class TiltCardWidget(QWidget):
             p.drawRect(QRectF(-3.0, -3.0, 6.0, 6.0))
             p.restore()
 
-            # Rounded 16:9 gameplay preview tile
-            if has_video_tile and self._video_thumb_pixmap is not None:
+            # Rounded 16:9 gameplay preview tile (shown on all cards with youtube_id)
+            if has_video_tile:
                 tile_r = QRectF(tile_x, tile_y, tile_w, tile_h)
+                self._video_tile_local_rect = tile_r
                 p.save()
                 tclip = QPainterPath()
                 tclip.addRoundedRect(tile_r, 10.0, 10.0)
                 p.setClipPath(tclip)
 
-                tpix = self._video_thumb_pixmap.scaled(
-                    max(1, int(round(tile_w * dpr))),
-                    max(1, int(round(tile_h * dpr))),
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                tx0 = max(0, (tpix.width() - int(round(tile_w * dpr))) // 2)
-                ty0 = max(0, (tpix.height() - int(round(tile_h * dpr))) // 2)
-                p.drawPixmap(
-                    tile_r,
-                    tpix,
-                    QRectF(float(tx0), float(ty0), tile_w * dpr, tile_h * dpr),
-                )
+                if self._video_thumb_pixmap is not None and not self._video_thumb_pixmap.isNull():
+                    tpix = self._video_thumb_pixmap.scaled(
+                        max(1, int(round(tile_w * dpr))),
+                        max(1, int(round(tile_h * dpr))),
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    tx0 = max(0, (tpix.width() - int(round(tile_w * dpr))) // 2)
+                    ty0 = max(0, (tpix.height() - int(round(tile_h * dpr))) // 2)
+                    p.drawPixmap(
+                        tile_r,
+                        tpix,
+                        QRectF(float(tx0), float(ty0), tile_w * dpr, tile_h * dpr),
+                    )
+                else:
+                    tgrad = QLinearGradient(tile_r.topLeft(), tile_r.bottomRight())
+                    tgrad.setColorAt(0.0, _blend(QColor("#0d1526"), accent, 0.34))
+                    tgrad.setColorAt(1.0, _blend(QColor("#070b14"), accent2, 0.18))
+                    p.fillRect(tile_r, tgrad)
 
                 tvig = QLinearGradient(tile_r.topLeft(), tile_r.bottomLeft())
                 tvig.setColorAt(0.0, QColor(6, 10, 18, 24))
@@ -1142,10 +1156,10 @@ class TiltCardWidget(QWidget):
         tf.translate(-cx, -cy)
         p.setTransform(tf)
 
-        # Layer 0: Colored 3D-tilting ambient outer glow (3 steps, max spread 18px)
+        # Layer 0: Soft 5-step feathered 3D-tilting ambient outer glow (max spread 26px)
         if self._focused or self._hovered:
             glow_boost = 1.25 if (self._focused and self._hovered) else (1.0 if self._focused else 0.65)
-            for spread, base_a in ((18.0, 22), (10.0, 44), (4.0, 78)):
+            for spread, base_a in ((26.0, 8), (19.0, 14), (13.0, 22), (7.5, 34), (3.5, 52)):
                 c_glow = _blend(accent, accent2, 0.35)
                 c_glow.setAlpha(int(min(255, base_a * glow_boost)))
                 p.setPen(Qt.PenStyle.NoPen)
@@ -1201,6 +1215,11 @@ class TiltCardWidget(QWidget):
 
         self._cta_btn_rect = self._cta_local_rect.translated(card.topLeft())
         self._cover_btn_rect = QRectF(card.right() - 42.0, card.top() + 12.0, 30.0, 30.0)
+        self._video_tile_rect = (
+            self._video_tile_local_rect.translated(card.topLeft())
+            if not self._video_tile_local_rect.isNull()
+            else QRectF()
+        )
 
         # Dynamic busy progress bar overlay (only when launching/downloading)
         if self._busy_pct is not None and not self._cta_local_rect.isNull():
@@ -1265,6 +1284,7 @@ class CarouselStage(QWidget):
 
     index_changed = pyqtSignal(int)
     launch_requested = pyqtSignal(object)
+    video_requested = pyqtSignal(object)
 
     def __init__(self, *, lang: str = "es", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1341,6 +1361,7 @@ class CarouselStage(QWidget):
             card = TiltCardWidget(port, lang=self.lang, compact=False, parent=self)
             card.clicked.connect(lambda _p, i=idx: self._on_card_clicked(i))
             card.launch_requested.connect(self.launch_requested.emit)
+            card.video_requested.connect(self.video_requested.emit)
             self._cards.append(card)
         self._layout_cards()
         self.index_changed.emit(self._index)
@@ -1456,15 +1477,15 @@ class CarouselStage(QWidget):
         n = len(self._cards)
         cur = self._scroll_pos % n
 
-        # True 2:3 box-art proportions with generous glow_pad so ±12° tilt + 18px glow never clips
-        est_pad = max(64.0, min(92.0, float(h) * 0.125))
+        # True 2:3 box-art proportions with generous glow_pad so ±12° tilt + 26px glow never clips
+        est_pad = max(66.0, min(94.0, float(h) * 0.128))
         inner_h = max(210.0, float(h) - 2.0 * est_pad - 4.0)
         inner_w = inner_h * (2.0 / 3.0)
         max_inner_w = max(150.0, (float(w) - 130.0) / 3.15)
         if inner_w > max_inner_w:
             inner_w = max_inner_w
             inner_h = inner_w * 1.5
-        pad = max(64.0, min(92.0, (inner_h + 2.0 * est_pad) * 0.125))
+        pad = max(66.0, min(94.0, (inner_h + 2.0 * est_pad) * 0.128))
         center_w = inner_w + 2.0 * pad
         center_h = inner_h + 2.0 * pad
         step_x = inner_w * 1.14
@@ -1760,6 +1781,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._carousel = CarouselStage(lang=self.lang, parent=self)
         self._carousel.index_changed.connect(self._on_carousel_index_changed)
         self._carousel.launch_requested.connect(self._launch_port)
+        self._carousel.video_requested.connect(lambda port: self._open_gameplay_video(port))
         self._stack.addWidget(self._carousel)
 
         self._grid_scroll = QScrollArea()
