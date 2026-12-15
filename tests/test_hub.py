@@ -151,7 +151,10 @@ def test_gui_renders_offscreen_3d_carousel_and_grid(tmp_path: Path) -> None:
         f"assert win.grab().save({str(tmp_path / 'grid.png')!r})\n"
         "win.close()\n"
     )
-    subprocess.run([sys.executable, "-c", script], check=True)
+    env = os.environ.copy()
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "cfg")
+    env["XDG_DATA_HOME"] = str(tmp_path / "data")
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
     assert (tmp_path / "carousel.png").stat().st_size > 15_000
     assert (tmp_path / "grid.png").stat().st_size > 15_000
 
@@ -503,5 +506,131 @@ def test_update_check_and_hub_update_worker_and_spawn_ps5_kit(
         app.processEvents()
         assert len(spawned) == 1
         assert spawned[0][1]["PS5_SDK_SRC"] == str(custom_kit)
+    finally:
+        win.close()
+
+
+def test_tilt_card_zero_corner_clipping_and_zero_paint_disk_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
+    from PyQt6.QtGui import QTransform
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+
+    assert gui.TiltCardWidget.MAX_TILT_DEG == 12.0
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    entries, _ = load_catalog(prefer_live=False)
+    port = next(p for p in entries if p.title_id == "PPSA99206")
+
+    for compact, w, h in ((False, 420, 620), (True, 300, 440)):
+        card = gui.TiltCardWidget(port, compact=compact)
+        card.setFixedSize(QSize(w, h))
+        rect = card._card_rect()
+        glow_bounds = rect.adjusted(-18.0, -18.0, 18.0, 18.0)
+        corners = (
+            glow_bounds.topLeft(),
+            glow_bounds.topRight(),
+            glow_bounds.bottomLeft(),
+            glow_bounds.bottomRight(),
+        )
+        cx, cy = rect.center().x(), rect.center().y()
+        for yaw in (-12.0, 12.0):
+            for pitch in (-12.0, 12.0):
+                xf = QTransform()
+                xf.translate(cx, cy)
+                xf.scale(1.02, 1.02)
+                xf.rotate(yaw, Qt.Axis.YAxis)
+                xf.rotate(pitch, Qt.Axis.XAxis)
+                xf.translate(-cx, -cy)
+                for corner in corners:
+                    pt: QPointF = xf.map(corner)
+                    assert 0.0 <= pt.x() <= float(w), (
+                        f"x={pt.x()} clipped for compact={compact} ({w}x{h}) yaw={yaw} pitch={pitch}"
+                    )
+                    assert 0.0 <= pt.y() <= float(h), (
+                        f"y={pt.y()} clipped for compact={compact} ({w}x{h}) yaw={yaw} pitch={pitch}"
+                    )
+        card.close()
+
+    # Construct card normally, then forbid disk I/O during paintEvent
+    card = gui.TiltCardWidget(port, compact=False)
+    card.setFixedSize(QSize(420, 620))
+    card.show()
+    app.processEvents()
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("disk I/O in paintEvent")
+
+    monkeypatch.setattr(gui, "cached_appimage_for", boom)
+    monkeypatch.setattr(gui, "get_custom_cover", boom)
+
+    for yaw, pitch in ((0.0, 0.0), (-12.0, 12.0), (12.0, -12.0)):
+        card._cur_yaw = yaw
+        card._cur_pitch = pitch
+        card._cur_scale = 1.02
+        pm = card.grab()
+        assert not pm.isNull()
+
+    assert card._art_cache is not None
+    assert card._fg_cache is not None
+    card.close()
+
+
+def test_carousel_editorial_strip_stars_and_video_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    from PyQt6.QtWidgets import QApplication, QLabel
+    import hub.gui as gui
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        win.resize(1360, 860)
+        win.show()
+        app.processEvents()
+
+        # Focus Fire Emblem: Fortune's Weave (PPSA99206, has youtube_id & repo)
+        fefw_idx = next(i for i, p in enumerate(win._filtered_ports) if p.title_id == "PPSA99206")
+        win._carousel.set_index(fefw_idx, animate=False)
+        app.processEvents()
+
+        assert win._info_strip.isVisible() is True
+        strip_texts = [lbl.text() for lbl in win._info_strip.findChildren(QLabel)]
+        fefw_port = win._filtered_ports[fefw_idx]
+        assert any(fefw_port.summary_en[:40] in t for t in strip_texts)
+        assert any(fefw_port.resolution in t for t in strip_texts)
+        assert any(fefw_port.highlights_en[0][:30] in t for t in strip_texts)
+        assert win._video_preview.isVisible() is True
+        assert win._strip_video_btn.isVisible() is True
+        assert win._strip_repo_btn.isVisible() is True
+
+        # Deliver live stars and verify both card and _info_strip reflect ★ 27
+        win._on_stars_loaded({"cloudiny/fefw-ps5-recomp": 27})
+        app.processEvents()
+        fefw_card = win._carousel.card_for_port("fefw")
+        assert fefw_card is not None
+        assert fefw_card._star_count == 27
+        strip_texts_after = [lbl.text() for lbl in win._info_strip.findChildren(QLabel)]
+        assert any("★ 27" in t for t in strip_texts_after)
+
+        # Focus Bayonetta 2 (no youtube_id, has repo) -> video widgets hidden, Repository ↗ visible
+        bayo2_idx = next(i for i, p in enumerate(win._filtered_ports) if p.id == "bayo2")
+        win._carousel.set_index(bayo2_idx, animate=False)
+        app.processEvents()
+        assert win._video_preview.isVisible() is False
+        assert win._strip_video_btn.isVisible() is False
+        assert win._strip_repo_btn.isVisible() is True
+
+        # Toggling to grid view hides _info_strip
+        win._toggle_view_mode()
+        app.processEvents()
+        assert win._info_strip.isVisible() is False
     finally:
         win.close()

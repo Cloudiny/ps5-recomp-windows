@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import subprocess
 import sys
@@ -26,22 +25,24 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QBrush,
     QColor,
-    QCursor,
     QFont,
     QFontMetrics,
     QIcon,
     QKeyEvent,
     QLinearGradient,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QPolygonF,
     QRadialGradient,
     QTransform,
     QWheelEvent,
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -49,8 +50,8 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -63,7 +64,10 @@ from hub import APP_NAME, APP_TITLE, DISTRO, HUB_URL, __version__, data_home, hu
 from hub.catalog import (
     PortEntry,
     cached_appimage_for,
+    cached_repo_stars,
     download_appimage,
+    fetch_repo_stars,
+    fetch_youtube_thumb,
     filter_ports,
     get_custom_cover,
     load_catalog,
@@ -71,6 +75,7 @@ from hub.catalog import (
     resolve_latest_appimage,
     save_prefs,
     set_custom_cover,
+    youtube_thumb_cache_path,
 )
 from hub.updater import (
     HubUpdateInfo,
@@ -174,6 +179,37 @@ class StatusProbeThread(QThread):
 
     def run(self) -> None:
         self.probed.emit(probe_runtime_status())
+
+
+class StarsLoaderThread(QThread):
+    loaded = pyqtSignal(dict)
+
+    def run(self) -> None:
+        try:
+            self.loaded.emit(fetch_repo_stars(timeout=6.0))
+        except Exception:
+            self.loaded.emit({})
+
+
+class ThumbsLoaderThread(QThread):
+    thumb_ready = pyqtSignal(str, object)
+
+    def __init__(self, ports: list[PortEntry], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._ports = list(ports)
+
+    def run(self) -> None:
+        for port in self._ports:
+            if self.isInterruptionRequested():
+                return
+            if not port.youtube_id:
+                continue
+            try:
+                path = fetch_youtube_thumb(port.youtube_id, timeout=6.0)
+                if path is not None:
+                    self.thumb_ready.emit(port.id, path)
+            except Exception:
+                continue
 
 
 class UpdateCheckThread(QThread):
@@ -322,13 +358,13 @@ class LaunchPortWorker(QThread):
 
 
 class TiltCardWidget(QWidget):
-    """3D-tilt Collector's Steelbook Card with cached artwork, 2-layer parallax, glare & sheen."""
+    """3D-tilt 2:3 Collector's Steelbook Card with 2-layer HiDPI cache, parallax, glare & sheen."""
 
     clicked = pyqtSignal(object)
     launch_requested = pyqtSignal(object)
     cover_changed = pyqtSignal(str)
 
-    MAX_TILT_DEG = 16.0
+    MAX_TILT_DEG = 12.0
 
     def __init__(
         self,
@@ -359,28 +395,52 @@ class TiltCardWidget(QWidget):
         self._hovered = False
         self._busy_pct: int | None = None
         self._busy_text = ""
+        self._cached_tag: str | None = None
+        self._star_count: int | None = None
         self._cover_pixmap: QPixmap | None = None
+        self._video_thumb_pixmap: QPixmap | None = None
         self._art_cache: QPixmap | None = None
-        self._art_cache_size = QSize()
+        self._art_cache_key: tuple[Any, ...] | None = None
+        self._fg_cache: QPixmap | None = None
+        self._fg_cache_key: tuple[Any, ...] | None = None
         self._cover_btn_rect = QRectF()
+        self._cta_local_rect = QRectF()
         self._cta_btn_rect = QRectF()
         self._cta_hovered = False
         self._cover_hovered = False
+        self._press_pos: QPointF | None = None
+        self._drag_swiped = False
 
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         if compact:
-            self.setFixedSize(284, 412)
+            self.setFixedSize(300, 440)
         else:
-            self.setFixedSize(372, 526)
+            self.setFixedSize(420, 620)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._on_anim_tick)
 
+        self.refresh_cached_state()
         self._reload_cover()
+
+    def glow_pad(self) -> float:
+        h = float(self.height())
+        if self.compact:
+            return max(40.0, min(64.0, h * 0.105))
+        return max(64.0, min(92.0, h * 0.125))
+
+    def _card_rect(self) -> QRectF:
+        pad = self.glow_pad()
+        return QRectF(
+            pad,
+            pad,
+            max(80.0, float(self.width()) - 2.0 * pad),
+            max(120.0, float(self.height()) - 2.0 * pad),
+        )
 
     def _ensure_anim(self) -> None:
         if not self._anim_timer.isActive():
@@ -391,6 +451,31 @@ class TiltCardWidget(QWidget):
         self._sheen_active = True
         self._ensure_anim()
 
+    def refresh_cached_state(self) -> None:
+        cached = cached_appimage_for(self.port.id)
+        new_tag = cached[0] if cached else None
+        if new_tag != self._cached_tag:
+            self._cached_tag = new_tag
+            self._fg_cache = None
+            self.update()
+
+    def set_star_count(self, stars: int | None) -> None:
+        if stars != self._star_count:
+            self._star_count = stars
+            self._fg_cache = None
+            self.update()
+
+    def set_video_thumb(self, path: Path | None) -> None:
+        pm: QPixmap | None = None
+        if path is not None and path.is_file():
+            loaded = QPixmap(str(path))
+            if not loaded.isNull():
+                pm = loaded
+        self._video_thumb_pixmap = pm
+        self._art_cache = None
+        self._fg_cache = None
+        self.update()
+
     def _reload_cover(self) -> None:
         p = get_custom_cover(self.port.id)
         if p is not None:
@@ -399,10 +484,29 @@ class TiltCardWidget(QWidget):
         else:
             self._cover_pixmap = None
         self._art_cache = None
+        self._fg_cache = None
         self.update()
+
+    def _pick_custom_cover(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Custom Cover Art",
+            str(Path.home()),
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if path:
+            set_custom_cover(self.port.id, Path(path))
+            self._reload_cover()
+            self.cover_changed.emit(self.port.id)
+
+    def _reset_custom_cover(self) -> None:
+        set_custom_cover(self.port.id, None)
+        self._reload_cover()
+        self.cover_changed.emit(self.port.id)
 
     def set_lang(self, lang: str) -> None:
         self.lang = "en"
+        self._fg_cache = None
         self.update()
 
     def set_carousel_pose(self, *, focused: bool, base_yaw: float, size: QSize) -> None:
@@ -415,9 +519,13 @@ class TiltCardWidget(QWidget):
             self._hover_yaw = 0.0
             self._hover_pitch = 0.0
             self._tgt_glare_alpha = 0.0
-            self._tgt_scale = 1.0
-        elif not was_focused:
-            self.trigger_sheen()
+            self._tgt_scale = 0.98 if self._hovered else 1.0
+        else:
+            self._tgt_scale = 1.02 if self._hovered else 1.0
+            if not was_focused:
+                self.trigger_sheen()
+        if was_focused != focused:
+            self._fg_cache = None
         self._ensure_anim()
         self.update()
 
@@ -461,21 +569,29 @@ class TiltCardWidget(QWidget):
         self.update()
         return True
 
-    def _card_rect(self) -> QRectF:
-        pad = 32.0 if not self.compact else 20.0
-        return QRectF(pad, pad, max(80.0, self.width() - 2.0 * pad), max(120.0, self.height() - 2.0 * pad))
-
     def enterEvent(self, event) -> None:
         self._hovered = True
         if self._focused or self.compact:
             self._tgt_glare_alpha = 1.0
-            self._tgt_scale = 1.03
+            self._tgt_scale = 1.02
             self.trigger_sheen()
-            self._ensure_anim()
+        else:
+            self._tgt_scale = 0.98
+        self._ensure_anim()
         super().enterEvent(event)
 
-    def mouseMoveEvent(self, event) -> None:
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
+        if (event.buttons() & Qt.MouseButton.LeftButton) and self._press_pos is not None:
+            dx = pos.x() - self._press_pos.x()
+            if abs(dx) > 48.0:
+                self._drag_swiped = True
+                self._press_pos = None
+                stage = self.parentWidget()
+                if isinstance(stage, CarouselStage):
+                    stage.step(-1 if dx > 0 else 1)
+                    return
+
         r = self._card_rect()
         nx = max(-1.0, min(1.0, (pos.x() - r.center().x()) / max(1.0, r.width() * 0.5)))
         ny = max(-1.0, min(1.0, (pos.y() - r.center().y()) / max(1.0, r.height() * 0.5)))
@@ -483,15 +599,23 @@ class TiltCardWidget(QWidget):
         self._mouse_ny = ny
         self._hovered = True
         if self._focused or self.compact:
-            max_yaw = self.MAX_TILT_DEG if not self.compact else 13.0
-            max_pitch = (self.MAX_TILT_DEG * 0.85) if not self.compact else 10.5
-            self._hover_yaw = nx * max_yaw
-            self._hover_pitch = -ny * max_pitch
+            self._hover_yaw = nx * self.MAX_TILT_DEG
+            self._hover_pitch = -ny * self.MAX_TILT_DEG
             self._tgt_glare_alpha = 1.0
-            self._tgt_scale = 1.03
-            self._ensure_anim()
-        self._cta_hovered = self._cta_btn_rect.contains(pos)
-        self._cover_hovered = self._cover_btn_rect.contains(pos)
+            self._tgt_scale = 1.02
+        else:
+            self._tgt_scale = 0.98
+        self._ensure_anim()
+
+        new_cta = self._cta_btn_rect.contains(pos)
+        new_cov = self._cover_btn_rect.contains(pos)
+        if new_cta != self._cta_hovered:
+            self._cta_hovered = new_cta
+            self._fg_cache = None
+            self.update()
+        if new_cov != self._cover_hovered:
+            self._cover_hovered = new_cov
+            self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
@@ -500,76 +624,496 @@ class TiltCardWidget(QWidget):
         self._hover_pitch = 0.0
         self._tgt_glare_alpha = 0.0
         self._tgt_scale = 1.0
-        self._cta_hovered = False
+        if self._cta_hovered:
+            self._cta_hovered = False
+            self._fg_cache = None
         self._cover_hovered = False
         self._ensure_anim()
         super().leaveEvent(event)
 
-    def mousePressEvent(self, event) -> None:
+    def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
-        if event.button() == Qt.MouseButton.RightButton and self._cover_btn_rect.contains(pos):
-            set_custom_cover(self.port.id, None)
-            self._reload_cover()
-            self.cover_changed.emit(self.port.id)
-            return
         if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = pos
+            self._drag_swiped = False
             if (self._focused or self.compact) and self._cover_btn_rect.contains(pos):
-                path, _ = QFileDialog.getOpenFileName(
-                    self,
-                    "Select Custom Cover Art",
-                    str(Path.home()),
-                    "Images (*.png *.jpg *.jpeg *.webp)",
-                )
-                if path:
-                    set_custom_cover(self.port.id, Path(path))
-                    self._reload_cover()
-                    self.cover_changed.emit(self.port.id)
+                self._press_pos = None
+                self._pick_custom_cover()
                 return
             if (self._focused or self.compact) and self._cta_btn_rect.contains(pos):
+                self._press_pos = None
                 self.launch_requested.emit(self.port)
                 return
-            self.clicked.emit(self.port)
         super().mousePressEvent(event)
 
-    def mouseDoubleClickEvent(self, event) -> None:
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            was_swiped = self._drag_swiped
+            self._press_pos = None
+            self._drag_swiped = False
+            if not was_swiped and self._card_rect().contains(event.position()):
+                self.clicked.emit(self.port)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and (self._focused or self.compact):
             self.launch_requested.emit(self.port)
         super().mouseDoubleClickEvent(event)
 
-    def _ensure_art_cache(self, accent: QColor, accent2: QColor) -> QPixmap:
-        if self._art_cache is not None:
+    def contextMenuEvent(self, event) -> None:
+        menu = QMenu(self)
+        act_change = menu.addAction("Change cover image...")
+        act_reset = menu.addAction("Reset cover image") if self._cover_pixmap is not None else None
+        chosen = menu.exec(event.globalPos())
+        if chosen is act_change:
+            self._pick_custom_cover()
+        elif act_reset is not None and chosen is act_reset:
+            self._reset_custom_cover()
+
+    def _ensure_art_cache(
+        self, card_rect: QRectF, dpr: float, accent: QColor, accent2: QColor
+    ) -> QPixmap:
+        w = max(80, int(round(card_rect.width())))
+        h = max(120, int(round(card_rect.height())))
+        key = (
+            w,
+            h,
+            round(dpr, 2),
+            self._cover_pixmap is not None,
+            self._video_thumb_pixmap is not None,
+            self.port.id,
+        )
+        if self._art_cache is not None and self._art_cache_key == key:
             return self._art_cache
-        target = QSize(344, 496)
-        pm = QPixmap(target)
+
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        pm = QPixmap(pw, ph)
+        pm.setDevicePixelRatio(dpr)
         pm.fill(QColor("#070b14"))
+
         pt = QPainter(pm)
         pt.setRenderHints(
             QPainter.RenderHint.Antialiasing
             | QPainter.RenderHint.SmoothPixmapTransform
             | QPainter.RenderHint.TextAntialiasing
         )
-        full = QRectF(0, 0, target.width(), target.height())
+        full = QRectF(0.0, 0.0, float(w), float(h))
+
         if self._cover_pixmap is not None:
             scaled = self._cover_pixmap.scaled(
-                target.width(),
-                target.height(),
+                pw,
+                ph,
                 Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            sx = max(0, (scaled.width() - target.width()) // 2)
-            sy = max(0, (scaled.height() - target.height()) // 2)
-            pt.drawPixmap(QPointF(0, 0), scaled, QRectF(sx, sy, target.width(), target.height()))
-            vig = QLinearGradient(0, 0, 0, target.height())
-            vig.setColorAt(0.0, QColor(5, 8, 16, 130))
-            vig.setColorAt(0.28, QColor(5, 8, 16, 12))
-            vig.setColorAt(0.62, QColor(5, 8, 16, 48))
-            vig.setColorAt(1.0, QColor(5, 8, 16, 225))
+            sx = max(0, (scaled.width() - pw) // 2)
+            sy = max(0, (scaled.height() - ph) // 2)
+            pt.drawPixmap(full, scaled, QRectF(float(sx), float(sy), float(pw), float(ph)))
+            vig = QLinearGradient(0.0, 0.0, 0.0, float(h))
+            vig.setColorAt(0.0, QColor(8, 10, 14, 72))
+            vig.setColorAt(0.24, QColor(8, 10, 14, 0))
+            vig.setColorAt(0.74, QColor(8, 10, 14, 24))
+            vig.setColorAt(1.0, QColor(6, 8, 12, 212))
             pt.fillRect(full, vig)
         else:
-            self._paint_steelbook_bg(pt, full, accent, accent2)
+            base = QLinearGradient(0.0, 0.0, w * 0.4, float(h))
+            base.setColorAt(0.0, _blend(QColor("#0c1324"), accent, 0.28))
+            base.setColorAt(0.48, QColor("#080d18"))
+            base.setColorAt(1.0, _blend(QColor("#060911"), accent2, 0.16))
+            pt.fillRect(full, base)
+
+            # Atmospheric darkened hero glow from cached gameplay capture (seamless alpha fade)
+            if self._video_thumb_pixmap is not None and not self._video_thumb_pixmap.isNull():
+                hero_h = int(round(ph * 0.64))
+                hero = self._video_thumb_pixmap.scaled(
+                    pw,
+                    hero_h,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                hx = max(0, (hero.width() - pw) // 2)
+                hy = max(0, (hero.height() - hero_h) // 2)
+                masked = QPixmap(pw, hero_h)
+                masked.setDevicePixelRatio(dpr)
+                masked.fill(Qt.GlobalColor.transparent)
+                mp = QPainter(masked)
+                mp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                mp.drawPixmap(
+                    QRectF(0.0, 0.0, float(w), h * 0.64),
+                    hero,
+                    QRectF(float(hx), float(hy), float(pw), float(hero_h)),
+                )
+                mp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                alpha_mask = QLinearGradient(0.0, 0.0, 0.0, h * 0.64)
+                alpha_mask.setColorAt(0.0, QColor(0, 0, 0, 72))
+                alpha_mask.setColorAt(0.55, QColor(0, 0, 0, 34))
+                alpha_mask.setColorAt(1.0, QColor(0, 0, 0, 0))
+                mp.fillRect(QRectF(0.0, 0.0, float(w), h * 0.64), alpha_mask)
+                mp.end()
+                pt.drawPixmap(QPointF(0.0, 0.0), masked)
+
+            # Soft upper-center accent radial bloom
+            halo = QRadialGradient(QPointF(w * 0.50, h * 0.34), max(w, h) * 0.56)
+            c_acc = QColor(accent)
+            c_acc.setAlpha(72)
+            c_acc2 = QColor(accent2)
+            c_acc2.setAlpha(26)
+            halo.setColorAt(0.0, c_acc)
+            halo.setColorAt(0.50, c_acc2)
+            halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+            pt.fillRect(full, halo)
+
+            # Subtle architectural inner hairline frame
+            frame_c = QColor(accent)
+            frame_c.setAlpha(52)
+            pt.setPen(QPen(frame_c, 1.0))
+            pt.setBrush(Qt.BrushStyle.NoBrush)
+            pt.drawRoundedRect(QRectF(14.0, 14.0, w - 28.0, h - 28.0), 12.0, 12.0)
+
+            # Minimal fine diamond accent
+            cx_d = w * 0.50
+            cy_d = h * (0.20 if (self._video_thumb_pixmap is not None and not self.compact) else 0.29)
+            line_c = QColor(accent2)
+            line_c.setAlpha(74)
+            pt.setPen(QPen(line_c, 1.0))
+            pt.drawLine(QPointF(cx_d - 44.0, cy_d), QPointF(cx_d - 10.0, cy_d))
+            pt.drawLine(QPointF(cx_d + 10.0, cy_d), QPointF(cx_d + 44.0, cy_d))
+            pt.save()
+            pt.translate(cx_d, cy_d)
+            pt.rotate(45.0)
+            pt.drawRect(QRectF(-4.0, -4.0, 8.0, 8.0))
+            pt.restore()
+
         pt.end()
         self._art_cache = pm
-        self._art_cache_size = target
+        self._art_cache_key = key
+        return pm
+
+    def _ensure_fg_cache(
+        self, card_rect: QRectF, dpr: float, accent: QColor, accent2: QColor
+    ) -> QPixmap:
+        w = max(80, int(round(card_rect.width())))
+        h = max(120, int(round(card_rect.height())))
+        key = (
+            w,
+            h,
+            round(dpr, 2),
+            self._focused,
+            self._cta_hovered,
+            self._cached_tag,
+            self._star_count,
+            self._cover_pixmap is not None,
+            self._video_thumb_pixmap is not None,
+            self.compact,
+        )
+        if self._fg_cache is not None and self._fg_cache_key == key:
+            return self._fg_cache
+
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        pm = QPixmap(pw, ph)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        p = QPainter(pm)
+        p.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+            | QPainter.RenderHint.TextAntialiasing
+        )
+
+        tr = STRINGS
+        scale = w / 280.0
+
+        # ── Top Bar: Title ID pill + Star count pill + Status badge ──────────
+        top_y = 12.0
+        tid = self.port.title_id or "PS5"
+        pill_font = QFont("DejaVu Sans Mono", 8 if self.compact else 9, QFont.Weight.Bold)
+        p.setFont(pill_font)
+        fm = QFontMetrics(pill_font)
+        pill_w = fm.horizontalAdvance(tid) + 28.0
+        pill_h = 24.0
+        pill_rect = QRectF(12.0, top_y, pill_w, pill_h)
+
+        p.setPen(QPen(QColor(255, 255, 255, 48), 1.0))
+        p.setBrush(QColor(8, 12, 22, 215))
+        p.drawRoundedRect(pill_rect, 12.0, 12.0)
+
+        dot_c = QColor("#38d39f") if not self.port.release_soon else QColor("#f5c542")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(dot_c)
+        p.drawEllipse(QPointF(pill_rect.left() + 11.0, pill_rect.center().y()), 3.5, 3.5)
+
+        p.setPen(QColor("#f3f6fc"))
+        p.drawText(
+            pill_rect.adjusted(18.0, 0.0, -6.0, 0.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            tid,
+        )
+
+        # Gold ★ GitHub stars pill beside Title ID (leaves space for hover cover button)
+        if self._star_count is not None:
+            star_txt = f"★ {self._star_count}"
+            sfont = QFont("DejaVu Sans", 8, QFont.Weight.Bold)
+            p.setFont(sfont)
+            sfm = QFontMetrics(sfont)
+            sw = sfm.horizontalAdvance(star_txt) + 16.0
+            sx = pill_rect.right() + 6.0
+            if sx + sw <= w - 46.0:
+                srect = QRectF(sx, top_y, sw, pill_h)
+                p.setPen(QPen(QColor(245, 197, 66, 155), 1.0))
+                p.setBrush(QColor(245, 197, 66, 36))
+                p.drawRoundedRect(srect, 12.0, 12.0)
+                p.setPen(QColor("#fde68a"))
+                p.drawText(srect, Qt.AlignmentFlag.AlignCenter, star_txt)
+
+        # Status badge below Title ID
+        if self._cached_tag:
+            badge_txt = f"✓ {self._cached_tag}"
+            bg = QColor(20, 110, 80, 218)
+            bd = QColor(74, 222, 128, 175)
+            fg = QColor("#d9fff0")
+        elif self.port.release_soon:
+            badge_txt = tr["release_soon"].upper()
+            bg = QColor(120, 86, 20, 212)
+            bd = QColor(245, 197, 66, 160)
+            fg = QColor("#ffe7a8")
+        else:
+            badge_txt = tr["playable"]
+            bg = QColor(14, 76, 54, 210)
+            bd = QColor(74, 222, 128, 165)
+            fg = QColor("#a7f3d0")
+
+        bfont = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
+        p.setFont(bfont)
+        bfm = QFontMetrics(bfont)
+        bw = min(float(w - 28), bfm.horizontalAdvance(badge_txt) + 16.0)
+        brect = QRectF(12.0, pill_rect.bottom() + 6.0, bw, 19.0)
+        p.setPen(QPen(bd, 1.0))
+        p.setBrush(bg)
+        p.drawRoundedRect(brect, 9.5, 9.5)
+        p.setPen(fg)
+        p.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+
+        # ── Bottom Compact Floating Frosted Glass Footer Bar (~58-72px) ───────
+        footer_h = max(56.0, min(72.0, float(h) * 0.16))
+        margin = 10.0 if not self.compact else 8.0
+        tray = QRectF(margin, float(h) - footer_h - margin, float(w) - 2.0 * margin, footer_h)
+
+        glass = QLinearGradient(tray.topLeft(), tray.bottomLeft())
+        glass.setColorAt(0.0, QColor(10, 14, 24, 218))
+        glass.setColorAt(1.0, QColor(6, 9, 16, 240))
+        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        p.setBrush(glass)
+        p.drawRoundedRect(tray, 12.0, 12.0)
+
+        cta_w = min(tray.width() * 0.41, 108.0 if not self.compact else 88.0)
+        cta_h = min(34.0, tray.height() - 18.0)
+        cta_rect = QRectF(
+            tray.right() - 10.0 - cta_w,
+            tray.center().y() - cta_h * 0.5,
+            cta_w,
+            cta_h,
+        )
+        self._cta_local_rect = cta_rect
+
+        text_left = tray.left() + 11.0
+        text_w = max(40.0, cta_rect.left() - text_left - 8.0)
+        name_font = QFont("DejaVu Sans", 9 if self.compact else 10, QFont.Weight.Bold)
+        p.setFont(name_font)
+        nfm = QFontMetrics(name_font)
+        p.setPen(QColor("#f5f8ff"))
+        p.drawText(
+            QRectF(text_left, tray.top() + 9.0, text_w, 20.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            nfm.elidedText(self.port.name, Qt.TextElideMode.ElideRight, int(text_w)),
+        )
+
+        sub_parts = [x for x in (self.port.resolution, self.port.fps) if x]
+        sub_txt = " · ".join(sub_parts) if sub_parts else self.port.series
+        sub_font = QFont("DejaVu Sans", 7 if self.compact else 8, QFont.Weight.Normal)
+        p.setFont(sub_font)
+        sub_fm = QFontMetrics(sub_font)
+        p.setPen(QColor("#9fb3d4"))
+        p.drawText(
+            QRectF(text_left, tray.top() + 30.0, text_w, 18.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            sub_fm.elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(text_w)),
+        )
+
+        # CTA pill button on right
+        if self.port.release_soon or not self.port.repo:
+            p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+            p.setBrush(QColor(255, 255, 255, 18))
+            p.drawRoundedRect(cta_rect, 9.0, 9.0)
+            cfont = QFont("DejaVu Sans", 8, QFont.Weight.DemiBold)
+            p.setFont(cfont)
+            p.setPen(QColor("#8c9bb8"))
+            p.drawText(cta_rect, Qt.AlignmentFlag.AlignCenter, tr["release_soon"])
+        else:
+            grad = QLinearGradient(cta_rect.topLeft(), cta_rect.topRight())
+            if self._cta_hovered:
+                grad.setColorAt(0.0, accent.lighter(118))
+                grad.setColorAt(1.0, accent2.lighter(112))
+            else:
+                grad.setColorAt(0.0, accent)
+                grad.setColorAt(1.0, _blend(accent, accent2, 0.5))
+            p.setPen(QPen(QColor(255, 255, 255, 76 if self._cta_hovered else 42), 1.0))
+            p.setBrush(grad)
+            p.drawRoundedRect(cta_rect, 9.0, 9.0)
+            cfont = QFont("DejaVu Sans", 8 if self.compact else 9, QFont.Weight.Bold)
+            p.setFont(cfont)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(cta_rect, Qt.AlignmentFlag.AlignCenter, tr["launch"])
+
+        # ── Center Editorial Title & Optional 16:9 Gameplay Preview Tile ─────
+        if self._cover_pixmap is None:
+            center_top = brect.bottom() + 8.0
+            center_bottom = tray.top() - 10.0
+            avail_h = max(60.0, center_bottom - center_top)
+
+            has_video_tile = (
+                self._video_thumb_pixmap is not None
+                and not self._video_thumb_pixmap.isNull()
+                and not self.compact
+                and avail_h >= 155.0
+            )
+            if has_video_tile:
+                tile_w = float(w) - 28.0
+                tile_h = min(tile_w * 9.0 / 16.0, avail_h * 0.48)
+                tile_w = tile_h * 16.0 / 9.0
+                tile_x = (float(w) - tile_w) * 0.5
+                tile_y = center_bottom - tile_h - 2.0
+                title_area_h = max(56.0, tile_y - center_top - 8.0)
+                title_top = center_top + 4.0
+            else:
+                tile_w = tile_h = tile_x = tile_y = 0.0
+                title_area_h = min(avail_h, 150.0)
+                title_top = center_top + (avail_h - title_area_h) * 0.5
+
+            # Series / eyebrow in subtle gold
+            eyebrow_txt = (self.port.series or "PLAYSTATION 5 RECOMP").upper()
+            efont = QFont("DejaVu Sans", max(7, min(9, int(round(7.5 * scale)))), QFont.Weight.Bold)
+            efont.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.4)
+            p.setFont(efont)
+            p.setPen(accent2)
+            eyebrow_r = QRectF(16.0, title_top, float(w) - 32.0, 18.0)
+            p.drawText(
+                eyebrow_r,
+                Qt.AlignmentFlag.AlignCenter,
+                QFontMetrics(efont).elidedText(eyebrow_txt, Qt.TextElideMode.ElideRight, w - 34),
+            )
+
+            # Bold crisp game title
+            t_pt = max(11, min(18, int(round(13.5 * scale))))
+            if len(self.port.name) > 28:
+                t_pt = max(10, t_pt - 2)
+            tfont = QFont("DejaVu Sans", t_pt, QFont.Weight.Black)
+            p.setFont(tfont)
+            p.setPen(QColor("#f8faff"))
+            title_box = QRectF(16.0, eyebrow_r.bottom() + 4.0, float(w) - 32.0, max(32.0, title_area_h - 38.0))
+            p.drawText(
+                title_box,
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                self.port.name,
+            )
+
+            # Delicate accent divider below title
+            tfm = QFontMetrics(tfont)
+            bound = tfm.boundingRect(
+                0,
+                0,
+                int(title_box.width()),
+                int(title_box.height()),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                self.port.name,
+            )
+            div_y = min(title_top + title_area_h - 6.0, title_box.top() + float(bound.height()) + 10.0)
+            cx_d = float(w) * 0.5
+            div_c = QColor(accent2)
+            div_c.setAlpha(155)
+            p.setPen(QPen(div_c, 1.0))
+            p.drawLine(QPointF(cx_d - 38.0, div_y), QPointF(cx_d - 8.0, div_y))
+            p.drawLine(QPointF(cx_d + 8.0, div_y), QPointF(cx_d + 38.0, div_y))
+            p.save()
+            p.translate(cx_d, div_y)
+            p.rotate(45.0)
+            p.drawRect(QRectF(-3.0, -3.0, 6.0, 6.0))
+            p.restore()
+
+            # Rounded 16:9 gameplay preview tile
+            if has_video_tile and self._video_thumb_pixmap is not None:
+                tile_r = QRectF(tile_x, tile_y, tile_w, tile_h)
+                p.save()
+                tclip = QPainterPath()
+                tclip.addRoundedRect(tile_r, 10.0, 10.0)
+                p.setClipPath(tclip)
+
+                tpix = self._video_thumb_pixmap.scaled(
+                    max(1, int(round(tile_w * dpr))),
+                    max(1, int(round(tile_h * dpr))),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                tx0 = max(0, (tpix.width() - int(round(tile_w * dpr))) // 2)
+                ty0 = max(0, (tpix.height() - int(round(tile_h * dpr))) // 2)
+                p.drawPixmap(
+                    tile_r,
+                    tpix,
+                    QRectF(float(tx0), float(ty0), tile_w * dpr, tile_h * dpr),
+                )
+
+                tvig = QLinearGradient(tile_r.topLeft(), tile_r.bottomLeft())
+                tvig.setColorAt(0.0, QColor(6, 10, 18, 24))
+                tvig.setColorAt(1.0, QColor(6, 10, 18, 165))
+                p.fillRect(tile_r, tvig)
+
+                # Centered ▶ circle
+                play_rad = 15.0
+                play_c = tile_r.center()
+                p.setPen(QPen(QColor(255, 255, 255, 195), 1.4))
+                p.setBrush(QColor(10, 14, 24, 190))
+                p.drawEllipse(play_c, play_rad, play_rad)
+                tri = QPolygonF(
+                    [
+                        QPointF(play_c.x() - 4.0, play_c.y() - 6.0),
+                        QPointF(play_c.x() + 7.0, play_c.y()),
+                        QPointF(play_c.x() - 4.0, play_c.y() + 6.0),
+                    ]
+                )
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#ffffff"))
+                p.drawPolygon(tri)
+
+                # Bottom-left PS5 Hardware Capture pill
+                cap_txt = "PS5 Hardware Capture"
+                cap_font = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
+                p.setFont(cap_font)
+                cap_fm = QFontMetrics(cap_font)
+                cap_w = cap_fm.horizontalAdvance(cap_txt) + 20.0
+                cap_r = QRectF(tile_r.left() + 7.0, tile_r.bottom() - 23.0, cap_w, 16.0)
+                p.setPen(QPen(QColor(255, 255, 255, 48), 0.8))
+                p.setBrush(QColor(8, 12, 22, 215))
+                p.drawRoundedRect(cap_r, 8.0, 8.0)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#ef4444"))
+                p.drawEllipse(QPointF(cap_r.left() + 8.0, cap_r.center().y()), 2.6, 2.6)
+                p.setPen(QColor("#e8f0ff"))
+                p.drawText(
+                    cap_r.adjusted(13.0, 0.0, -4.0, 0.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    cap_txt,
+                )
+                p.restore()
+
+                p.setPen(QPen(QColor(255, 255, 255, 68), 1.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(tile_r, 10.0, 10.0)
+
+        p.end()
+        self._fg_cache = pm
+        self._fg_cache_key = key
         return pm
 
     def paintEvent(self, event) -> None:
@@ -581,11 +1125,12 @@ class TiltCardWidget(QWidget):
         )
 
         card = self._card_rect()
-        radius = 18.0 if not self.compact else 14.0
+        radius = 16.0 if not self.compact else 13.0
         accent = _color(self.port.accent, "#1a75ff")
         accent2 = _color(self.port.accent2, "#f5c542")
+        dpr = max(1.0, float(self.devicePixelRatioF()))
 
-        # 3D perspective transform around card center (strong ±16° yaw/pitch + hover pop!)
+        # 3D perspective transform around card center (±12° yaw/pitch + 1.02x hover pop)
         tf = QTransform()
         cx, cy = card.center().x(), card.center().y()
         tf.translate(cx, cy)
@@ -597,7 +1142,7 @@ class TiltCardWidget(QWidget):
         tf.translate(-cx, -cy)
         p.setTransform(tf)
 
-        # Layer 0: Colored 3D-tilting ambient outer glow
+        # Layer 0: Colored 3D-tilting ambient outer glow (3 steps, max spread 18px)
         if self._focused or self._hovered:
             glow_boost = 1.25 if (self._focused and self._hovered) else (1.0 if self._focused else 0.65)
             for spread, base_a in ((18.0, 22), (10.0, 44), (4.0, 78)):
@@ -605,19 +1150,22 @@ class TiltCardWidget(QWidget):
                 c_glow.setAlpha(int(min(255, base_a * glow_boost)))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(c_glow)
-                p.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread), radius + spread * 0.4, radius + spread * 0.4)
+                p.drawRoundedRect(
+                    card.adjusted(-spread, -spread, spread, spread),
+                    radius + spread * 0.4,
+                    radius + spread * 0.4,
+                )
 
-        # Clip to rounded steelbook card
         clip = QPainterPath()
         clip.addRoundedRect(card, radius, radius)
         p.save()
         p.setClipPath(clip)
 
-        # Layer 1: Cached steelbook/cover artwork with reverse parallax shift (deep layer)
-        art_pm = self._ensure_art_cache(accent, accent2)
-        bg_dx = -self._cur_yaw * 0.45
-        bg_dy = self._cur_pitch * 0.45
-        art_dest = card.adjusted(-12.0 + bg_dx, -12.0 + bg_dy, 12.0 + bg_dx, 12.0 + bg_dy)
+        # Layer 1: Blit cached art backdrop with reverse parallax (-yaw*0.38, +pitch*0.38)
+        art_pm = self._ensure_art_cache(card, dpr, accent, accent2)
+        bg_dx = -self._cur_yaw * 0.38
+        bg_dy = self._cur_pitch * 0.38
+        art_dest = card.adjusted(-10.0 + bg_dx, -10.0 + bg_dy, 10.0 + bg_dx, 10.0 + bg_dy)
         p.drawPixmap(art_dest, art_pm, QRectF(art_pm.rect()))
 
         # Layer 2: Interactive radial specular glare (Overlay) + focus sheen beam
@@ -626,7 +1174,10 @@ class TiltCardWidget(QWidget):
             gy = cy + self._mouse_ny * (card.height() * 0.48)
             glare = QRadialGradient(QPointF(gx, gy), max(card.width(), card.height()) * 0.62)
             glare.setColorAt(0.0, QColor(255, 252, 240, int(115 * self._glare_alpha)))
-            glare.setColorAt(0.40, QColor(accent2.red(), accent2.green(), accent2.blue(), int(46 * self._glare_alpha)))
+            glare.setColorAt(
+                0.40,
+                QColor(accent2.red(), accent2.green(), accent2.blue(), int(46 * self._glare_alpha)),
+            )
             glare.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.save()
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Overlay)
@@ -641,337 +1192,24 @@ class TiltCardWidget(QWidget):
             beam.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(card, beam)
 
-        # Layer 3: Floating 3D Parallax Foreground (translateZ illusion — crest, badges & tray!)
-        active_tilt = (self._focused or self.compact) and (abs(self._hover_yaw) > 0.01 or abs(self._hover_pitch) > 0.01 or self._hovered)
-        par_x = (self._cur_yaw - self._base_yaw) * 0.95 if active_tilt else 0.0
-        par_y = -self._cur_pitch * 0.95 if active_tilt else 0.0
-        p.save()
-        p.translate(par_x, par_y)
+        # Layer 3: Blit cached foreground HUD with forward parallax (+yaw*1.0, -pitch*1.0)
+        fg_pm = self._ensure_fg_cache(card, dpr, accent, accent2)
+        par_x = self._cur_yaw * 1.0
+        par_y = -self._cur_pitch * 1.0
+        fg_dest = card.translated(par_x, par_y)
+        p.drawPixmap(fg_dest, fg_pm, QRectF(fg_pm.rect()))
 
-        if self._cover_pixmap is None:
-            self._paint_floating_crest(p, card, accent, accent2)
+        self._cta_btn_rect = self._cta_local_rect.translated(card.topLeft())
+        self._cover_btn_rect = QRectF(card.right() - 42.0, card.top() + 12.0, 30.0, 30.0)
 
-        tr = STRINGS
-        self._paint_top_bar(p, card, accent, accent2, tr)
-        self._paint_footer_tray(p, card, accent, accent2, tr)
-        p.restore()
-
-        # Dim unfocused side cards subtly for crisp cover-flow depth
-        if not self._focused and not self.compact:
-            p.fillRect(card, QColor(6, 10, 18, 86))
-
-        p.restore()
-
-        # Crisp luminous metallic border around card
-        border_grad = QLinearGradient(card.topLeft(), card.bottomRight())
-        if self._focused or self._hovered:
-            border_grad.setColorAt(0.0, accent2)
-            border_grad.setColorAt(0.5, accent)
-            border_grad.setColorAt(1.0, accent2.lighter(118))
-            pen_w = 2.4 if self._focused else 1.8
-        else:
-            border_grad.setColorAt(0.0, QColor(255, 255, 255, 55))
-            border_grad.setColorAt(1.0, QColor(255, 255, 255, 22))
-            pen_w = 1.2
-        p.setPen(QPen(QBrush(border_grad), pen_w))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(card, radius, radius)
-
-        p.end()
-
-    def _paint_steelbook_bg(self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor) -> None:
-        """Static deep steelbook gradient + spotlight + pinstripes (rendered once into QPixmap cache)."""
-        base = QLinearGradient(card.topLeft(), card.bottomRight())
-        base.setColorAt(0.0, _blend(QColor("#0a1020"), accent, 0.26))
-        base.setColorAt(0.55, QColor("#090e1a"))
-        base.setColorAt(1.0, _blend(QColor("#060911"), accent2, 0.18))
-        p.fillRect(card, base)
-
-        halo = QRadialGradient(
-            QPointF(card.center().x(), card.top() + card.height() * 0.34),
-            card.width() * 0.72,
-        )
-        c1 = QColor(accent)
-        c1.setAlpha(128)
-        c2 = QColor(accent2)
-        c2.setAlpha(48)
-        halo.setColorAt(0.0, c1)
-        halo.setColorAt(0.52, c2)
-        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(card, halo)
-
-        p.setPen(QPen(QColor(255, 255, 255, 11), 1.0))
-        step = 18
-        for x in range(int(card.left() - card.height()), int(card.right() + card.height()), step):
-            p.drawLine(QPointF(x, card.top()), QPointF(x + card.height() * 0.4, card.bottom()))
-
-    def _paint_floating_crest(self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor) -> None:
-        """Floating collector emblem rendered in the upper artwork area (scales with card size)."""
-        small = card.width() < 260.0
-        scale = card.width() / 320.0
-        cx = card.center().x()
-        cy = card.top() + card.height() * (0.27 if not small else 0.28)
-        ring_r = card.width() * (0.24 if not small else 0.22)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for mul, alpha, dash in ((1.30, 28, True), (1.0, 74, False), (0.76, 44, False)):
-            pen = QPen(QColor(accent2.red(), accent2.green(), accent2.blue(), alpha), max(1.0, 1.2 * scale))
-            if dash:
-                pen.setStyle(Qt.PenStyle.DashLine)
-            p.setPen(pen)
-            r = ring_r * mul
-            p.drawEllipse(QPointF(cx, cy), r, r)
-
-        p.save()
-        p.translate(cx, cy)
-        p.rotate(45)
-        d = ring_r * 0.72
-        p.setPen(QPen(QColor(255, 255, 255, 48), max(1.0, 1.0 * scale)))
-        p.drawRect(QRectF(-d, -d, 2 * d, 2 * d))
-        p.restore()
-
-        mono = _monogram(self.port)
-        base_pt = int(round(27 * scale))
-        if len(mono) >= 4:
-            base_pt = int(round(base_pt * 0.86))
-        m_size = max(15, min(42, base_pt))
-        mfont = QFont("DejaVu Sans", m_size, QFont.Weight.Black)
-        mfont.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.2 * scale)
-        p.setFont(mfont)
-        p.setPen(QColor(245, 248, 255, 238))
-        p.drawText(
-            QRectF(card.left() + 12, cy - ring_r * 0.65, card.width() - 24, ring_r * 1.3),
-            Qt.AlignmentFlag.AlignCenter,
-            mono,
-        )
-
-        if not self.compact and not small:
-            sub_font = QFont("DejaVu Sans", max(7, min(10, int(round(7.2 * scale)))), QFont.Weight.DemiBold)
-            sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.0 * scale)
-            p.setFont(sub_font)
-            p.setPen(QColor(accent2.red(), accent2.green(), accent2.blue(), 185))
-            p.drawText(
-                QRectF(card.left() + 12, cy + ring_r + 8 * scale, card.width() - 24, 18 * scale),
-                Qt.AlignmentFlag.AlignCenter,
-                "PS5 NATIVE RECOMP",
-            )
-
-    def _paint_top_bar(
-        self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor, tr: dict[str, str]
-    ) -> None:
-        top_y = card.top() + 14.0
-        # Title ID pill (e.g. ● PPSA99206)
-        tid = self.port.title_id or "PS5"
-        pill_font = QFont("DejaVu Sans Mono", 9 if not self.compact else 8, QFont.Weight.Bold)
-        p.setFont(pill_font)
-        fm = QFontMetrics(pill_font)
-        text_w = fm.horizontalAdvance(tid)
-        pill_w = text_w + 30.0
-        pill_h = 26.0
-        pill_rect = QRectF(card.left() + 14.0, top_y, pill_w, pill_h)
-
-        p.setPen(QPen(QColor(255, 255, 255, 48), 1.0))
-        p.setBrush(QColor(8, 12, 22, 210))
-        p.drawRoundedRect(pill_rect, 13.0, 13.0)
-
-        # Glowing status dot inside Title ID pill
-        dot_c = QColor("#38d39f") if not self.port.release_soon else QColor("#f5c542")
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(dot_c)
-        p.drawEllipse(QPointF(pill_rect.left() + 12.0, pill_rect.center().y()), 3.8, 3.8)
-
-        p.setPen(QColor("#f3f6fc"))
-        p.drawText(
-            pill_rect.adjusted(20.0, 0.0, -6.0, 0.0),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            tid,
-        )
-
-        # Top-right custom cover button (like hyrule_din_hub's cover icon!)
-        btn_size = 28.0
-        btn_rect = QRectF(card.right() - 14.0 - btn_size, top_y - 1.0, btn_size, btn_size)
-        self._cover_btn_rect = btn_rect
-        p.setPen(QPen(QColor(255, 255, 255, 90 if self._cover_hovered else 44), 1.0))
-        p.setBrush(QColor(20, 28, 44, 230 if self._cover_hovered else 185))
-        p.drawRoundedRect(btn_rect, 8.0, 8.0)
-
-        # Minimal crisp picture icon drawn vectorially
-        ic = btn_rect.adjusted(7.0, 8.0, -7.0, -8.0)
-        p.setPen(QPen(QColor("#dbe7ff"), 1.3))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(ic, 2.0, 2.0)
-        p.drawLine(
-            QPointF(ic.left() + 2, ic.bottom() - 2),
-            QPointF(ic.left() + ic.width() * 0.42, ic.top() + ic.height() * 0.45),
-        )
-        p.drawLine(
-            QPointF(ic.left() + ic.width() * 0.42, ic.top() + ic.height() * 0.45),
-            QPointF(ic.right() - 2, ic.bottom() - 2),
-        )
-
-        # Status badge just below Title ID if cached or WIP
-        cached = cached_appimage_for(self.port.id)
-        badge_txt = (
-            f"✓ {cached[0]}"
-            if cached
-            else (tr["release_soon"] if self.port.release_soon else tr["playable"])
-        )
-        bfont = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
-        p.setFont(bfont)
-        bfm = QFontMetrics(bfont)
-        bw = bfm.horizontalAdvance(badge_txt) + 16.0
-        brect = QRectF(card.left() + 14.0, pill_rect.bottom() + 6.0, bw, 20.0)
-        if cached:
-            bg = QColor(24, 118, 88, 210)
-            fg = QColor("#d9fff0")
-        elif self.port.release_soon:
-            bg = QColor(120, 86, 20, 205)
-            fg = QColor("#ffe7a8")
-        else:
-            bg = QColor(accent.red(), accent.green(), accent.blue(), 175)
-            fg = QColor("#f5f9ff")
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(brect, 10.0, 10.0)
-        p.setPen(fg)
-        p.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
-
-    def _paint_footer_tray(
-        self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor, tr: dict[str, str]
-    ) -> None:
-        small = card.width() < 260.0
-        scale = card.width() / 320.0
-        tray_ratio = 0.50 if (not self.compact and not small) else (0.48 if not small else 0.45)
-        tray_h = max(144.0, card.height() * tray_ratio)
-        margin = max(8.0, 10.0 * scale)
-        tray = QRectF(card.left() + margin, card.bottom() - tray_h - margin, card.width() - 2.0 * margin, tray_h)
-
-        # Frosted dark glass footer panel
-        glass = QLinearGradient(tray.topLeft(), tray.bottomLeft())
-        glass.setColorAt(0.0, QColor(10, 14, 24, 224))
-        glass.setColorAt(1.0, QColor(6, 9, 16, 246))
-        p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-        p.setBrush(glass)
-        p.drawRoundedRect(tray, 13.0, 13.0)
-
-        ipad = max(10.0, 13.0 * scale)
-        inner = tray.adjusted(ipad, max(9.0, 11.0 * scale), -ipad, -max(9.0, 11.0 * scale))
-
-        # Game Name directly at top of tray (no genre eyebrow!)
-        title_pt = max(9, min(18, int(round(13.2 * scale))))
-        if len(self.port.name) > 28:
-            title_pt = max(9, title_pt - 1)
-        tfont = QFont("DejaVu Sans", title_pt, QFont.Weight.Bold)
-        p.setFont(tfont)
-        p.setPen(QColor("#f5f8ff"))
-        tfm = QFontMetrics(tfont)
-        # Measure wrapped title height cleanly (1 or 2 lines)
-        bound = tfm.boundingRect(
-            0, 0, int(inner.width()), 90,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-            self.port.name,
-        )
-        name_h = min(float(bound.height()) + 2.0, float(tfm.lineSpacing() * 2 + 4))
-        name_rect = QRectF(inner.left(), inner.top(), inner.width(), name_h)
-        p.drawText(
-            name_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-            self.port.name,
-        )
-
-        # Spec pills directly under Game Name (matching cloudiny.github.io)
-        spec_y = name_rect.bottom() + max(5.0, 6.0 * scale)
-        spec_h = max(18.0, min(24.0, 20.0 * scale))
-        spec_font = QFont("DejaVu Sans", max(7, min(10, int(round(7.8 * scale)))), QFont.Weight.DemiBold)
-        p.setFont(spec_font)
-        sfm = QFontMetrics(spec_font)
-        pills = [x for x in (self.port.resolution, self.port.fps) if x]
-        if "ffpkg" in self.port.badges and not small:
-            pills.append(".ffpkg UFS2")
-        x_cur = inner.left()
-        for idx_p, pill in enumerate(pills):
-            needed_w = sfm.horizontalAdvance(pill) + 12.0 * scale
-            avail_w = inner.right() - x_cur
-            # Never draw a tiny truncated "...." extra pill; elide only the primary 2 pills if tight
-            if idx_p >= 2 and avail_w < needed_w:
-                break
-            pw = min(avail_w, needed_w)
-            if pw < 42:
-                break
-            prect = QRectF(x_cur, spec_y, pw, spec_h)
-            p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 110), 1.0))
-            p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 34))
-            p.drawRoundedRect(prect, 6.0, 6.0)
-            p.setPen(QColor("#d8e6ff"))
-            p.drawText(
-                prect,
-                Qt.AlignmentFlag.AlignCenter,
-                sfm.elidedText(pill, Qt.TextElideMode.ElideRight, int(pw - 8)),
-            )
-            x_cur += pw + 6.0
-
-        # Bottom CTA bar (computed from bottom up)
-        cta_h = max(28.0, min(44.0, 35.0 * scale))
-        cta_rect = QRectF(inner.left(), inner.bottom() - cta_h, inner.width(), cta_h)
-        self._cta_btn_rect = cta_rect
-
-        # Official description from cloudiny.github.io (+ bullet highlights on tall cards)
-        desc_top = spec_y + spec_h + max(6.0, 8.0 * scale)
-        desc_bottom = cta_rect.top() - max(7.0, 9.0 * scale)
-        avail_h = desc_bottom - desc_top
-        if avail_h > 24.0:
-            desc_text = self.port.summary_en or self.port.summary_es
-            dfont = QFont("DejaVu Sans", max(7, min(10, int(round(8.2 * scale)))), QFont.Weight.Normal)
-            p.setFont(dfont)
-            dfm = QFontMetrics(dfont)
-            lh = max(12, dfm.lineSpacing())
-            p.setPen(QColor("#b6c6df"))
-
-            # If we have generous height (maximized / large card), reserve room for highlights below summary
-            show_highlights = (not small) and (not self.compact) and avail_h >= 125.0 and bool(self.port.highlights_en)
-            if show_highlights:
-                max_sum_lines = max(2, min(4, int((avail_h * 0.54) // lh)))
-                sum_h = float(max_sum_lines * lh)
-                sum_rect = QRectF(inner.left(), desc_top, inner.width(), sum_h)
-                p.drawText(
-                    sum_rect,
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-                    desc_text,
-                )
-                # Render top highlights with gold dots just like cloudiny.github.io
-                hy = sum_rect.bottom() + 6.0
-                hfont = QFont("DejaVu Sans", max(7, min(9, int(round(7.6 * scale)))), QFont.Weight.Normal)
-                p.setFont(hfont)
-                hfm = QFontMetrics(hfont)
-                row_h = float(hfm.lineSpacing() + 3)
-                for hl in self.port.highlights_en[:4]:
-                    if hy + row_h > desc_bottom:
-                        break
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(accent2)
-                    p.drawEllipse(QPointF(inner.left() + 4.0, hy + hfm.ascent() * 0.65), 2.3, 2.3)
-                    p.setPen(QColor("#d2def2"))
-                    line = hfm.elidedText(hl, Qt.TextElideMode.ElideRight, int(inner.width() - 14.0))
-                    p.drawText(
-                        QRectF(inner.left() + 12.0, hy, inner.width() - 12.0, row_h),
-                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                        line,
-                    )
-                    hy += row_h
-            else:
-                max_lines = max(1, int(avail_h // lh))
-                desc_rect = QRectF(inner.left(), desc_top, inner.width(), float(max_lines * lh))
-                p.drawText(
-                    desc_rect,
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-                    desc_text,
-                )
-
-        if self._busy_pct is not None:
+        # Dynamic busy progress bar overlay (only when launching/downloading)
+        if self._busy_pct is not None and not self._cta_local_rect.isNull():
+            cta_r = self._cta_local_rect.translated(card.left() + par_x, card.top() + par_y)
             p.setPen(QPen(accent, 1.2))
-            p.setBrush(QColor(12, 18, 30, 240))
-            p.drawRoundedRect(cta_rect, 9.0, 9.0)
-            fill_w = max(8.0, cta_rect.width() * max(0, min(100, self._busy_pct)) / 100.0)
-            fill_rect = QRectF(cta_rect.left(), cta_rect.top(), fill_w, cta_rect.height())
+            p.setBrush(QColor(12, 18, 30, 242))
+            p.drawRoundedRect(cta_r, 9.0, 9.0)
+            fill_w = max(8.0, cta_r.width() * max(0, min(100, self._busy_pct)) / 100.0)
+            fill_rect = QRectF(cta_r.left(), cta_r.top(), fill_w, cta_r.height())
             fg = QLinearGradient(fill_rect.topLeft(), fill_rect.topRight())
             fg.setColorAt(0.0, accent)
             fg.setColorAt(1.0, accent2)
@@ -983,39 +1221,47 @@ class TiltCardWidget(QWidget):
             p.setPen(QColor("#ffffff"))
             label = self._busy_text or f"{self._busy_pct}%"
             p.drawText(
-                cta_rect.adjusted(8, 0, -8, 0),
+                cta_r.adjusted(6.0, 0.0, -6.0, 0.0),
                 Qt.AlignmentFlag.AlignCenter,
-                QFontMetrics(bfont).elidedText(label, Qt.TextElideMode.ElideRight, int(cta_rect.width() - 16)),
+                QFontMetrics(bfont).elidedText(label, Qt.TextElideMode.ElideRight, int(cta_r.width() - 12)),
             )
-            return
 
-        if self.port.release_soon or not self.port.repo:
-            p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-            p.setBrush(QColor(255, 255, 255, 16))
-            p.drawRoundedRect(cta_rect, 9.0, 9.0)
-            cfont = QFont("DejaVu Sans", 9, QFont.Weight.DemiBold)
-            p.setFont(cfont)
-            p.setPen(QColor("#8c9bb8"))
-            p.drawText(cta_rect, Qt.AlignmentFlag.AlignCenter, tr["release_soon"])
-        else:
-            grad = QLinearGradient(cta_rect.topLeft(), cta_rect.topRight())
-            if self._cta_hovered:
-                grad.setColorAt(0.0, accent.lighter(118))
-                grad.setColorAt(1.0, accent2.lighter(112))
-            else:
-                grad.setColorAt(0.0, accent)
-                grad.setColorAt(1.0, _blend(accent, accent2, 0.55))
-            p.setPen(QPen(QColor(255, 255, 255, 70 if self._cta_hovered else 35), 1.0))
-            p.setBrush(grad)
-            p.drawRoundedRect(cta_rect, 9.0, 9.0)
-            cfont = QFont("DejaVu Sans", 10 if not self.compact else 9, QFont.Weight.Bold)
-            p.setFont(cfont)
+        # Hover-only top-right custom cover button
+        if self._hovered and (self._focused or self.compact):
+            cb_r = self._cover_btn_rect.translated(par_x, par_y)
+            p.setBrush(QColor(12, 16, 26, 225 if self._cover_hovered else 200))
+            p.setPen(QPen(accent2 if self._cover_hovered else QColor(255, 255, 255, 110), 1.1))
+            p.drawRoundedRect(cb_r, 8.0, 8.0)
             p.setPen(QColor("#ffffff"))
-            p.drawText(cta_rect, Qt.AlignmentFlag.AlignCenter, tr["launch"])
+            p.setFont(QFont("DejaVu Sans", 11))
+            p.drawText(cb_r, Qt.AlignmentFlag.AlignCenter, "🖼")
+
+        # Subtle side-card dimming when unfocused
+        if not self._focused and not self.compact:
+            p.fillRect(card, QColor(6, 10, 18, 86))
+
+        p.restore()
+
+        # Crisp luminous metallic border around card
+        border_grad = QLinearGradient(card.topLeft(), card.bottomRight())
+        if self._focused or self._hovered:
+            border_grad.setColorAt(0.0, accent2)
+            border_grad.setColorAt(0.5, accent)
+            border_grad.setColorAt(1.0, accent2.lighter(118))
+            pen_w = 2.2 if self._focused else 1.6
+        else:
+            border_grad.setColorAt(0.0, QColor(255, 255, 255, 55))
+            border_grad.setColorAt(1.0, QColor(255, 255, 255, 22))
+            pen_w = 1.2
+        p.setPen(QPen(QBrush(border_grad), pen_w))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(card, radius, radius)
+
+        p.end()
 
 
 class CarouselStage(QWidget):
-    """3D Cover-Flow Carousel Stage hosting active + flanking TiltCardWidgets."""
+    """3D Cover-Flow Carousel Stage hosting active + flanking 2:3 TiltCardWidgets."""
 
     index_changed = pyqtSignal(int)
     launch_requested = pyqtSignal(object)
@@ -1026,7 +1272,9 @@ class CarouselStage(QWidget):
         self._ports: list[PortEntry] = []
         self._cards: list[TiltCardWidget] = []
         self._index = 0
-        self.setMinimumHeight(520)
+        self._drag_start_x: float | None = None
+        self._drag_moved = False
+        self.setMinimumHeight(340)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._prev_btn = QPushButton("‹", self)
@@ -1062,7 +1310,7 @@ class CarouselStage(QWidget):
 
         self._scroll_pos = 0.0
         self._slide_anim = QVariantAnimation(self)
-        self._slide_anim.setDuration(240)
+        self._slide_anim.setDuration(300)
         self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._slide_anim.valueChanged.connect(self._on_slide_value)
 
@@ -1120,7 +1368,6 @@ class CarouselStage(QWidget):
         target_mod = idx % n
         if target_mod == self._index:
             return
-        # Shortest circular delta for smooth continuous sliding
         delta = target_mod - (self._scroll_pos % n)
         if delta > n / 2.0:
             delta -= n
@@ -1143,6 +1390,8 @@ class CarouselStage(QWidget):
             self.set_index(self._index + delta, animate=True)
 
     def _on_card_clicked(self, idx: int) -> None:
+        if self._drag_moved:
+            return
         if idx != self._index:
             self.set_index(idx, animate=True)
 
@@ -1162,6 +1411,25 @@ class CarouselStage(QWidget):
         elif delta > 0:
             self.step(-1)
         event.accept()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_x = event.position().x()
+            self._drag_moved = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_start_x is not None:
+            dx = event.position().x() - self._drag_start_x
+            if abs(dx) > 48.0:
+                self._drag_moved = True
+                self._drag_start_x = None
+                self.step(-1 if dx > 0 else 1)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_start_x = None
+        super().mouseReleaseEvent(event)
 
     def _layout_cards(self) -> None:
         w, h = self.width(), self.height()
@@ -1188,13 +1456,18 @@ class CarouselStage(QWidget):
         n = len(self._cards)
         cur = self._scroll_pos % n
 
-        # Responsive card sizing: fills small windows cleanly AND scales majestically on 1080p/1440p/4K!
-        base_h = max(480.0, min(820.0, h * 0.94))
-        base_w = base_h * 0.70
-        # Ensure at least center + 2 side cards fit gracefully across window width
-        if base_w * 2.75 > w:
-            base_w = max(310.0, w / 2.75)
-            base_h = base_w / 0.70
+        # True 2:3 box-art proportions with generous glow_pad so ±12° tilt + 18px glow never clips
+        est_pad = max(64.0, min(92.0, float(h) * 0.125))
+        inner_h = max(210.0, float(h) - 2.0 * est_pad - 4.0)
+        inner_w = inner_h * (2.0 / 3.0)
+        max_inner_w = max(150.0, (float(w) - 130.0) / 3.15)
+        if inner_w > max_inner_w:
+            inner_w = max_inner_w
+            inner_h = inner_w * 1.5
+        pad = max(64.0, min(92.0, (inner_h + 2.0 * est_pad) * 0.125))
+        center_w = inner_w + 2.0 * pad
+        center_h = inner_h + 2.0 * pad
+        step_x = inner_w * 1.14
 
         positioned: list[tuple[float, float, int, TiltCardWidget]] = []
         for idx, card in enumerate(self._cards):
@@ -1207,27 +1480,147 @@ class CarouselStage(QWidget):
             positioned.append((abs(rel), rel, idx, card))
 
         for dist, rel, idx, card in sorted(positioned, key=lambda item: -item[0]):
-            if dist > 2.35:
+            if dist > 1.45:
                 card.hide()
                 continue
-            t1 = min(1.0, dist)
-            t2 = max(0.0, min(1.0, dist - 1.0))
-            scale_f = 1.0 - 0.17 * t1 - 0.15 * t2
-            cw = int(round(base_w * scale_f))
-            ch = int(round(base_h * scale_f))
-            spacing = base_w * (0.89 - 0.06 * t2)
-            dx = rel * spacing
-            dy = int(round((14.0 * t1 + 16.0 * t2) * (base_h / 540.0)))
-            yaw = max(-24.0, min(24.0, -16.0 * rel))
+            scale_f = max(0.84, 1.0 - 0.13 * min(dist, 1.4))
+            cw = int(round(center_w * scale_f))
+            ch = int(round(center_h * scale_f))
+            dx = rel * step_x
+            dy = int(round(min(dist, 1.0) * 14.0))
             focused = (idx == self._index and dist < 0.35)
 
-            card.set_carousel_pose(focused=focused, base_yaw=yaw, size=QSize(cw, ch))
+            card.set_carousel_pose(focused=focused, base_yaw=0.0, size=QSize(cw, ch))
             card.move(int(cx + dx - cw * 0.5), int(cy + dy - ch * 0.5))
             card.show()
             card.raise_()
 
         self._prev_btn.raise_()
         self._next_btn.raise_()
+
+
+class VideoPreviewWidget(QWidget):
+    """Clickable 16:9 YouTube gameplay capture preview card with play circle & live badge."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._thumb: QPixmap | None = None
+        self._accent = QColor("#1a75ff")
+        self._accent2 = QColor("#f5c542")
+        self._hovered = False
+        self.setFixedSize(208, 117)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_preview(self, port: PortEntry | None, thumb_path: Path | None) -> None:
+        if port is not None:
+            self._accent = _color(port.accent, "#1a75ff")
+            self._accent2 = _color(port.accent2, "#f5c542")
+        pm: QPixmap | None = None
+        if thumb_path is not None and thumb_path.is_file():
+            loaded = QPixmap(str(thumb_path))
+            if not loaded.isNull():
+                pm = loaded
+        self._thumb = pm
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+            | QPainter.RenderHint.TextAntialiasing
+        )
+        r = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(r, 10.0, 10.0)
+        p.save()
+        p.setClipPath(clip)
+
+        if self._thumb is not None and not self._thumb.isNull():
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            tw = max(1, int(round(r.width() * dpr)))
+            th = max(1, int(round(r.height() * dpr)))
+            scaled = self._thumb.scaled(
+                tw,
+                th,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - tw) // 2)
+            sy = max(0, (scaled.height() - th) // 2)
+            p.drawPixmap(r, scaled, QRectF(float(sx), float(sy), float(tw), float(th)))
+        else:
+            grad = QLinearGradient(r.topLeft(), r.bottomRight())
+            grad.setColorAt(0.0, _blend(QColor("#0d1526"), self._accent, 0.35))
+            grad.setColorAt(1.0, _blend(QColor("#070b14"), self._accent2, 0.18))
+            p.fillRect(r, grad)
+
+        vig = QLinearGradient(r.topLeft(), r.bottomLeft())
+        vig.setColorAt(0.0, QColor(6, 10, 18, 35))
+        vig.setColorAt(1.0, QColor(6, 10, 18, 175))
+        p.fillRect(r, vig)
+
+        # Centered glowing ▶ circle
+        play_rad = 19.0 if self._hovered else 17.0
+        play_c = QPointF(r.center().x(), r.center().y() - 5.0)
+        ring_c = QColor(self._accent2 if self._hovered else QColor(255, 255, 255, 210))
+        p.setPen(QPen(ring_c, 1.6))
+        p.setBrush(QColor(12, 16, 28, 220 if self._hovered else 190))
+        p.drawEllipse(play_c, play_rad, play_rad)
+        tri = QPolygonF(
+            [
+                QPointF(play_c.x() - 4.5, play_c.y() - 7.0),
+                QPointF(play_c.x() + 8.0, play_c.y()),
+                QPointF(play_c.x() - 4.5, play_c.y() + 7.0),
+            ]
+        )
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        p.drawPolygon(tri)
+
+        # Bottom-left dark PS5 Hardware Capture pill
+        cap_txt = "PS5 Hardware Capture"
+        cap_font = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
+        p.setFont(cap_font)
+        cap_fm = QFontMetrics(cap_font)
+        cap_w = cap_fm.horizontalAdvance(cap_txt) + 20.0
+        cap_r = QRectF(r.left() + 7.0, r.bottom() - 22.0, cap_w, 16.0)
+        p.setPen(QPen(QColor(255, 255, 255, 50), 0.8))
+        p.setBrush(QColor(8, 12, 22, 220))
+        p.drawRoundedRect(cap_r, 8.0, 8.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#ef4444"))
+        p.drawEllipse(QPointF(cap_r.left() + 8.0, cap_r.center().y()), 2.5, 2.5)
+        p.setPen(QColor("#eef4ff"))
+        p.drawText(
+            cap_r.adjusted(13.0, 0.0, -4.0, 0.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            cap_txt,
+        )
+        p.restore()
+
+        p.setPen(QPen(QColor(245, 197, 66, 175) if self._hovered else QColor(255, 255, 255, 52), 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 10.0, 10.0)
+        p.end()
 
 
 class PS5RecompHubWindow(QMainWindow):
@@ -1249,6 +1642,10 @@ class PS5RecompHubWindow(QMainWindow):
         self._runtime_status: RuntimeStatus | None = None
         self._update_info: HubUpdateInfo | None = None
         self._update_check: UpdateCheckThread | None = None
+        self._stars_loader: StarsLoaderThread | None = None
+        self._thumbs_loader: ThumbsLoaderThread | None = None
+        self._stars_by_repo: dict[str, int] = cached_repo_stars()
+        self._thumbs_by_port: dict[str, Path] = {}
         self._offline_preview = offline_preview
         self._child_procs: list[subprocess.Popen] = []
 
@@ -1262,8 +1659,8 @@ class PS5RecompHubWindow(QMainWindow):
         self.setCentralWidget(central)
 
         root = QVBoxLayout(central)
-        root.setContentsMargins(24, 18, 24, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(24, 14, 24, 12)
+        root.setSpacing(8)
 
         # ── Top Frosted Header Bar ───────────────────────────────────────────
         top = QHBoxLayout()
@@ -1341,7 +1738,7 @@ class PS5RecompHubWindow(QMainWindow):
 
         # ── Hero Eyebrow + Headline ──────────────────────────────────────────
         hero_hdr = QVBoxLayout()
-        hero_hdr.setSpacing(2)
+        hero_hdr.setSpacing(1)
         self._eyebrow = QLabel()
         self._eyebrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._eyebrow.setStyleSheet(
@@ -1350,7 +1747,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._headline = QLabel()
         self._headline.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._headline.setStyleSheet(
-            "color: #f6f8ff; font-size: 26px; font-weight: 700; letter-spacing: 0.4px;"
+            "color: #f6f8ff; font-size: 24px; font-weight: 700; letter-spacing: 0.4px;"
         )
         hero_hdr.addWidget(self._eyebrow)
         hero_hdr.addWidget(self._headline)
@@ -1393,6 +1790,150 @@ class PS5RecompHubWindow(QMainWindow):
         self._stack.addWidget(self._grid_scroll)
 
         root.addWidget(self._stack, 1)
+
+        # ── Editorial Showcase Strip (Carousel Mode Only) ────────────────────
+        self._info_strip = QFrame(self)
+        self._info_strip.setObjectName("EditorialInfoStrip")
+        self._info_strip.setStyleSheet(
+            """
+            QFrame#EditorialInfoStrip {
+                background: rgba(11, 16, 28, 224);
+                border: 1px solid rgba(255, 255, 255, 34);
+                border-radius: 16px;
+            }
+            """
+        )
+        strip_lay = QHBoxLayout(self._info_strip)
+        strip_lay.setContentsMargins(14, 11, 14, 11)
+        strip_lay.setSpacing(16)
+
+        # Zone 1: Clickable 16:9 YouTube Gameplay Preview
+        self._video_preview = VideoPreviewWidget(self._info_strip)
+        self._video_preview.clicked.connect(self._open_active_video)
+        strip_lay.addWidget(self._video_preview, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Zone 2: Title + Stars + Spec Pills + Summary
+        center_col = QVBoxLayout()
+        center_col.setSpacing(5)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        title_row.setContentsMargins(0, 0, 0, 0)
+
+        self._strip_title = QLabel()
+        self._strip_title.setStyleSheet("color: #f6f8ff; font-size: 15px; font-weight: 800;")
+        title_row.addWidget(self._strip_title)
+
+        self._strip_stars_lbl = QLabel()
+        self._strip_stars_lbl.setStyleSheet(
+            "background: rgba(245, 197, 66, 36); color: #fde68a;"
+            "border: 1px solid rgba(245, 197, 66, 155); border-radius: 9px;"
+            "padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
+        self._strip_stars_lbl.hide()
+        title_row.addWidget(self._strip_stars_lbl)
+        title_row.addStretch(1)
+        center_col.addLayout(title_row)
+
+        specs_row = QHBoxLayout()
+        specs_row.setSpacing(6)
+        specs_row.setContentsMargins(0, 0, 0, 0)
+        spec_css = (
+            "background: rgba(45, 108, 223, 38); color: #d8e6ff;"
+            "border: 1px solid rgba(90, 145, 255, 105); border-radius: 8px;"
+            "padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+        )
+        self._strip_res_pill = QLabel()
+        self._strip_res_pill.setStyleSheet(spec_css)
+        self._strip_fps_pill = QLabel()
+        self._strip_fps_pill.setStyleSheet(spec_css)
+        self._strip_pkg_pill = QLabel(".ffpkg UFS2")
+        self._strip_pkg_pill.setStyleSheet(spec_css)
+        specs_row.addWidget(self._strip_res_pill)
+        specs_row.addWidget(self._strip_fps_pill)
+        specs_row.addWidget(self._strip_pkg_pill)
+        specs_row.addStretch(1)
+        center_col.addLayout(specs_row)
+
+        self._strip_summary = QLabel()
+        self._strip_summary.setWordWrap(True)
+        self._strip_summary.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._strip_summary.setStyleSheet("color: #b7c8e3; font-size: 12px;")
+        center_col.addWidget(self._strip_summary, 1)
+        strip_lay.addLayout(center_col, 3)
+
+        # Zone 3: Gold-dot Highlights + Video / Repository Action Buttons
+        right_col = QVBoxLayout()
+        right_col.setSpacing(3)
+        self._strip_hl_rows: list[tuple[QWidget, QLabel]] = []
+        for _ in range(4):
+            hl_row_w = QWidget(self._info_strip)
+            hl_row_lay = QHBoxLayout(hl_row_w)
+            hl_row_lay.setContentsMargins(0, 0, 0, 0)
+            hl_row_lay.setSpacing(6)
+            dot_lbl = QLabel("●")
+            dot_lbl.setStyleSheet("color: #f5c542; font-size: 9px;")
+            dot_lbl.setFixedWidth(10)
+            txt_lbl = QLabel()
+            txt_lbl.setStyleSheet("color: #d6e2f5; font-size: 11px;")
+            hl_row_lay.addWidget(dot_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            hl_row_lay.addWidget(txt_lbl, 1)
+            right_col.addWidget(hl_row_w)
+            self._strip_hl_rows.append((hl_row_w, txt_lbl))
+
+        right_col.addStretch(1)
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(8)
+        actions_row.addStretch(1)
+
+        self._strip_video_btn = QPushButton("▶ PS5 Gameplay")
+        self._strip_video_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._strip_video_btn.setStyleSheet(
+            """
+            QPushButton {
+                background: rgba(220, 38, 38, 48);
+                color: #fecaca;
+                border: 1px solid rgba(239, 68, 68, 165);
+                border-radius: 12px;
+                padding: 5px 12px;
+                font-size: 11.5px;
+                font-weight: 700;
+            }
+            QPushButton:hover {
+                background: rgba(220, 38, 38, 92);
+                color: #ffffff;
+                border-color: #f87171;
+            }
+            """
+        )
+        self._strip_video_btn.clicked.connect(self._open_active_video)
+        actions_row.addWidget(self._strip_video_btn)
+
+        self._strip_repo_btn = QPushButton("Repository ↗")
+        self._strip_repo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._strip_repo_btn.setStyleSheet(
+            """
+            QPushButton {
+                background: rgba(255, 255, 255, 16);
+                color: #dce7fa;
+                border: 1px solid rgba(255, 255, 255, 42);
+                border-radius: 12px;
+                padding: 5px 12px;
+                font-size: 11.5px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background: rgba(255, 255, 255, 32);
+                border-color: rgba(245, 197, 66, 160);
+                color: #ffffff;
+            }
+            """
+        )
+        self._strip_repo_btn.clicked.connect(self._open_active_repo)
+        actions_row.addWidget(self._strip_repo_btn)
+        right_col.addLayout(actions_row)
+        strip_lay.addLayout(right_col, 2)
+
+        root.addWidget(self._info_strip)
 
         # ── Pagination Dots ──────────────────────────────────────────────────
         dots_row = QHBoxLayout()
@@ -1448,6 +1989,10 @@ class PS5RecompHubWindow(QMainWindow):
             self._update_check = UpdateCheckThread(self)
             self._update_check.found.connect(self._on_update_found)
             self._update_check.start()
+
+            self._stars_loader = StarsLoaderThread(self)
+            self._stars_loader.loaded.connect(self._on_stars_loaded)
+            self._stars_loader.start()
         else:
             self._on_runtime_probed(
                 RuntimeStatus(
@@ -1533,6 +2078,7 @@ class PS5RecompHubWindow(QMainWindow):
     def _apply_view_mode(self) -> None:
         is_grid = self._view_mode == "grid"
         self._stack.setCurrentIndex(1 if is_grid else 0)
+        self._info_strip.setVisible(not is_grid)
         for dot in self._dots:
             dot.setVisible(not is_grid)
         self._apply_translations()
@@ -1542,6 +2088,48 @@ class PS5RecompHubWindow(QMainWindow):
         save_prefs(view_mode=self._view_mode)
         self._apply_view_mode()
 
+    def _load_cached_thumbs(self) -> None:
+        for port in self._all_ports:
+            if not port.youtube_id:
+                continue
+            p = youtube_thumb_cache_path(port.youtube_id)
+            if p is not None and p.is_file():
+                self._thumbs_by_port[port.id] = p
+
+    def _sync_card_metadata(self, card: TiltCardWidget) -> None:
+        stars = self._stars_by_repo.get(card.port.repo.lower()) if card.port.repo else None
+        card.set_star_count(stars)
+        thumb = self._thumbs_by_port.get(card.port.id)
+        if thumb is not None:
+            card.set_video_thumb(thumb)
+
+    def _sync_all_cards_metadata(self) -> None:
+        for card in self._carousel._cards:
+            self._sync_card_metadata(card)
+        for card in self._grid_cards:
+            self._sync_card_metadata(card)
+
+    def _on_stars_loaded(self, stars: dict[str, int]) -> None:
+        if not stars:
+            return
+        self._stars_by_repo.update({str(k).lower(): int(v) for k, v in stars.items()})
+        self._sync_all_cards_metadata()
+        self._update_active_summary()
+
+    def _on_thumb_ready(self, port_id: str, path: object) -> None:
+        if not isinstance(path, Path):
+            return
+        self._thumbs_by_port[port_id] = path
+        c = self._carousel.card_for_port(port_id)
+        if c is not None:
+            c.set_video_thumb(path)
+        for gc in self._grid_cards:
+            if gc.port.id == port_id:
+                gc.set_video_thumb(path)
+        active = self._carousel.active_port()
+        if active is not None and active.id == port_id:
+            self._update_active_summary()
+
     def _on_live_catalog(self, entries: list[PortEntry], is_live: bool) -> None:
         if entries and is_live:
             active = self._carousel.active_port()
@@ -1549,12 +2137,21 @@ class PS5RecompHubWindow(QMainWindow):
 
     def _set_catalog(self, entries: list[PortEntry], keep_id: str | None = None) -> None:
         self._all_ports = list(entries)
+        self._load_cached_thumbs()
         self._apply_filter(keep_id=keep_id)
+        if not self._offline_preview:
+            if self._thumbs_loader is not None and self._thumbs_loader.isRunning():
+                self._thumbs_loader.requestInterruption()
+                self._thumbs_loader.wait(500)
+            self._thumbs_loader = ThumbsLoaderThread(self._all_ports, self)
+            self._thumbs_loader.thumb_ready.connect(self._on_thumb_ready)
+            self._thumbs_loader.start()
 
     def _apply_filter(self, _text: str = "", *, keep_id: str | None = None) -> None:
         self._filtered_ports = filter_ports(self._all_ports, self._search.text())
         self._carousel.set_ports(self._filtered_ports, keep_id=keep_id)
         self._rebuild_grid()
+        self._sync_all_cards_metadata()
         self._rebuild_dots()
         self._update_active_summary()
 
@@ -1571,6 +2168,7 @@ class PS5RecompHubWindow(QMainWindow):
             card.setFixedSize(card_w, card_h)
             card.launch_requested.connect(self._launch_port)
             card.clicked.connect(lambda p: self._launch_port(p))
+            self._sync_card_metadata(card)
             self._grid_layout.addWidget(card, idx // cols, idx % cols, Qt.AlignmentFlag.AlignCenter)
             self._grid_cards.append(card)
 
@@ -1615,11 +2213,99 @@ class PS5RecompHubWindow(QMainWindow):
     def _update_active_summary(self) -> None:
         port = self._carousel.active_port()
         if port is None:
+            self._video_preview.setVisible(False)
+            self._strip_title.setText(STRINGS["no_matches"])
+            self._strip_stars_lbl.setVisible(False)
+            self._strip_res_pill.setVisible(False)
+            self._strip_fps_pill.setVisible(False)
+            self._strip_pkg_pill.setVisible(False)
+            self._strip_summary.setText("")
+            for row_w, _ in self._strip_hl_rows:
+                row_w.setVisible(False)
+            self._strip_video_btn.setVisible(False)
+            self._strip_repo_btn.setVisible(False)
             return
+
         self._target_accent = _color(port.accent, "#1a75ff")
         self._target_accent2 = _color(port.accent2, "#f5c542")
         if not self._bg_timer.isActive():
             self._bg_timer.start()
+
+        has_yt = bool(port.youtube_id)
+        self._video_preview.set_preview(port, self._thumbs_by_port.get(port.id))
+        self._video_preview.setVisible(has_yt)
+        self._strip_video_btn.setVisible(has_yt)
+        self._strip_repo_btn.setVisible(bool(port.repo))
+
+        self._strip_title.setText(port.name)
+        stars = self._stars_by_repo.get(port.repo.lower()) if port.repo else None
+        if stars is not None:
+            self._strip_stars_lbl.setText(f"★ {stars}")
+            self._strip_stars_lbl.setVisible(True)
+        else:
+            self._strip_stars_lbl.setVisible(False)
+
+        self._strip_res_pill.setText(port.resolution)
+        self._strip_res_pill.setVisible(bool(port.resolution))
+        self._strip_fps_pill.setText(port.fps)
+        self._strip_fps_pill.setVisible(bool(port.fps))
+        self._strip_pkg_pill.setVisible("ffpkg" in port.badges)
+        self._strip_summary.setText(port.summary_en or port.summary_es)
+
+        highlights = port.highlights_en or port.highlights_es
+        for idx, (row_w, txt_lbl) in enumerate(self._strip_hl_rows):
+            if idx < len(highlights):
+                txt_lbl.setText(highlights[idx])
+                txt_lbl.setToolTip(highlights[idx])
+                row_w.setVisible(True)
+            else:
+                row_w.setVisible(False)
+
+    def _open_active_video(self) -> None:
+        port = self._carousel.active_port()
+        if port is not None:
+            self._open_gameplay_video(port)
+
+    def _open_active_repo(self) -> None:
+        port = self._carousel.active_port()
+        if port is not None and port.repo:
+            webbrowser.open(f"https://github.com/{port.repo}")
+
+    def _open_gameplay_video(self, port: PortEntry) -> None:
+        yt_id = (port.youtube_id or "").strip()
+        if not yt_id:
+            return
+        watch_url = f"https://www.youtube.com/watch?v={yt_id}"
+        try:
+            from PyQt6.QtCore import QUrl
+            from PyQt6.QtWebEngineWidgets import QWebEngineView
+        except ImportError:
+            webbrowser.open(watch_url)
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{port.name} — PS5 Hardware Capture")
+        dlg.resize(920, 560)
+        dlg.setStyleSheet("QDialog { background: #070b14; color: #f5f8ff; }")
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        lbl = QLabel(f"{port.name} ({port.title_id}) — PS5 Gameplay")
+        lbl.setStyleSheet("color: #f5f8ff; font-size: 13px; font-weight: 700;")
+        open_yt = QPushButton("Open in YouTube ↗")
+        open_yt.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_yt.setStyleSheet(self._pill_btn_css())
+        open_yt.clicked.connect(lambda: webbrowser.open(watch_url))
+        hdr.addWidget(lbl, 1)
+        hdr.addWidget(open_yt)
+        lay.addLayout(hdr)
+
+        view = QWebEngineView(dlg)
+        view.setUrl(QUrl(f"https://www.youtube.com/embed/{yt_id}?autoplay=1&rel=0"))
+        lay.addWidget(view, 1)
+        dlg.exec()
 
     def _tick_ambient_bg(self) -> None:
         # Smoothly blend window backdrop glow towards active card's palette, then stop timer
@@ -1792,11 +2478,26 @@ class PS5RecompHubWindow(QMainWindow):
 
         proc = subprocess.Popen(cmd, env=env, shell=False)
         self._child_procs.append(proc)
+        if port_id:
+            c = self._carousel.card_for_port(port_id)
+            if c is not None:
+                c.refresh_cached_state()
+            for gc in self._grid_cards:
+                if gc.port.id == port_id:
+                    gc.refresh_cached_state()
         self._status_label.setText(f"Launched {Path(info['appimage']).name} ({info.get('tag', '')})")
         # Refresh WSL badge after successful first-time provisioning
         self._status_probe = StatusProbeThread(self)
         self._status_probe.probed.connect(self._on_runtime_probed)
         self._status_probe.start()
+
+    def closeEvent(self, event) -> None:
+        for attr in ("_thumbs_loader", "_stars_loader", "_cat_loader", "_update_check", "_status_probe"):
+            thr = getattr(self, attr, None)
+            if isinstance(thr, QThread) and thr.isRunning():
+                thr.requestInterruption()
+                thr.wait(400)
+        super().closeEvent(event)
 
     def _on_launch_error(self, port_id: str | None, err: str) -> None:
         self._set_port_busy(port_id, None)
