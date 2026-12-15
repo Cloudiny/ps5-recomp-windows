@@ -1,0 +1,60 @@
+# ps5-recomp-windows — Universal Windows 10/11 Runner for Cloudiny PS5 Static Recompilations.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Universal Windows Hub & Shared WSL2 Runner for Linux PS5 Builder AppImages."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+__version__ = "0.1.0"
+
+APP_NAME = "PS5RecompHub"
+APP_TITLE = "Cloudiny PS5 Recomp Hub"
+GITHUB_OWNER = "Cloudiny"
+GITHUB_REPO = "Cloudiny/ps5-recomp-windows"
+CATALOG_URL = "https://cloudiny.github.io/data/ports.json"
+HUB_URL = "https://cloudiny.github.io"
+
+DISTRO = "PS5RecompHub-v2"
+WSL_USER = "ps5builder"
+MARKER = "ps5recomp-hub-v2"
+MARKER_PATH = "/etc/ps5recomp-hub-v2"
+ROOTFS_NAME = "wsl-rootfs.tar"
+SDK_ARCHIVE_NAME = "ps5-kit-v1.tar.zst"
+SDK_ARCHIVE = SDK_ARCHIVE_NAME
+SDK_ARCHIVE_SHA256 = "57f1c2a98b915eae28435387452bb91979a6b14847ffc9cc42a94903a4596081"
+SDK_DIGEST = SDK_ARCHIVE_SHA256
+SDK_SHARED_URL = "https://github.com/Cloudiny/ps5-kit/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst"
+SHARED_SDK_LINUX_DIR = f"/home/{WSL_USER}/.cache/ps5-kit-v1"
+
+HUB_ROOT = Path(__file__).resolve().parent.parent
+
+
+def hub_root() -> Path:
+    """Return the root folder containing the Hub package (or extracted release folder)."""
+    env_root = os.environ.get("PS5_RECOMP_HUB_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    return HUB_ROOT
+
+
+def data_home() -> Path:
+    """Return writable per-user app data folder (%LOCALAPPDATA%\\PS5RecompHub on Windows)."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / APP_NAME
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / APP_NAME
+    return Path.home() / ".local" / "share" / APP_NAME
+
+
+def config_home() -> Path:
+    """Return writable per-user config folder."""
+    if os.name == "nt":
+        return data_home()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / APP_NAME
+    return Path.home() / ".config" / APP_NAME

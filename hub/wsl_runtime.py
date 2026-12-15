@@ -1,0 +1,632 @@
+# ps5-recomp-windows — Shared private WSL2 distro, ps5-kit-v1 & AppImage extractor.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Provision PS5RecompHub-v2 once, unpack shared ps5-kit-v1 once, and extract any Linux AppImage."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from hub import (
+    APP_NAME,
+    DISTRO,
+    MARKER,
+    MARKER_PATH,
+    ROOTFS_NAME,
+    SDK_ARCHIVE,
+    SDK_DIGEST,
+    SHARED_SDK_LINUX_DIR,
+    WSL_USER,
+    data_home,
+    hub_root,
+)
+
+ProgressCb = Callable[[int, str], None]
+
+_WSL_UNC_RE = re.compile(r"^[\\/]{2}(wsl\$|wsl\.localhost)[\\/]([^\\/]+)", re.IGNORECASE)
+
+# Files/folders mirrored from WSL2 ext4 extracted AppImage to the Windows GUI mirror.
+_WIN_GUI_COPY_DIRS = ("builder", "ps5", "docs")
+_WIN_GUI_COPY_FILES = (
+    "port_config.json",
+    "LICENSE",
+    "NOTICE",
+    "CREDITS.md",
+    "README.md",
+)
+
+
+@dataclass(frozen=True)
+class ExtractedAppImage:
+    """Paths for an extracted Linux .AppImage ready to launch via PS5RecompHub."""
+
+    cache_id: str
+    appimage_sha256: str
+    slug: str
+    linux_project_root: str
+    windows_project_root: Path
+    port_config: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RuntimeStatus:
+    """Live Windows/WSL2 readiness summary for the Hub status pill."""
+
+    is_windows: bool
+    wsl_installed: bool
+    distro_ready: bool
+    sdk_ready: bool
+    rootfs_bundled: bool
+    sdk_bundled: bool
+    detail: str
+
+
+def decode_wsl(raw: bytes) -> str:
+    """WSL diagnostics can be UTF-16LE; Linux worker output is UTF-8."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace").replace("\x00", "").lstrip("\ufeff").strip()
+    if raw and raw.count(b"\x00") > len(raw) / 5:
+        odd = raw[1::2].count(0)
+        even = raw[::2].count(0)
+        return (
+            raw.decode("utf-16-le" if odd >= even else "utf-16-be", errors="replace")
+            .replace("\x00", "")
+            .lstrip("\ufeff")
+            .strip()
+        )
+    return raw.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def resolve_bundled_rootfs(base_root: Path | None = None) -> tuple[Path, Path]:
+    root = base_root or hub_root()
+    for candidate in (root, root / "project", root / "wsl", root / "project" / "wsl", root.parent, root.parent / "wsl"):
+        img = candidate / ROOTFS_NAME
+        chk = candidate / f"{ROOTFS_NAME}.sha256"
+        if img.is_file() and chk.is_file():
+            return img, chk
+    return root / "project" / ROOTFS_NAME, root / "project" / f"{ROOTFS_NAME}.sha256"
+
+
+def resolve_bundled_sdk(base_root: Path | None = None) -> tuple[Path, Path]:
+    root = base_root or hub_root()
+    for candidate in (root, root / "project", root / "wsl", root / "sdk", root.parent, root.parent / "wsl"):
+        arc = candidate / SDK_ARCHIVE
+        chk = candidate / f"{SDK_ARCHIVE}.sha256"
+        if arc.is_file():
+            return arc, chk
+    return root / "project" / SDK_ARCHIVE, root / "project" / f"{SDK_ARCHIVE}.sha256"
+
+
+def _wsl(*args: Any, timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            ["wsl.exe", *map(str, args)],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "WSL2 is not installed. Run `wsl --install --no-distribution` in an elevated PowerShell, "
+            f"reboot Windows if prompted, and reopen {APP_NAME}."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "WSL2 did not respond in time. Verify Windows virtualization is enabled; "
+            "no personal WSL distributions were modified."
+        ) from exc
+
+
+def _checked(*args: Any, timeout: int = 120) -> str:
+    proc = _wsl(*args, timeout=timeout)
+    if proc.returncode:
+        out = decode_wsl(proc.stdout)
+        err = decode_wsl(proc.stderr)
+        detail = "\n".join(part for part in (out, err) if part)
+        raise RuntimeError(f"WSL2 command failed (rc={proc.returncode}): {detail}")
+    return decode_wsl(proc.stdout)
+
+
+def wsl_storage_dir() -> Path:
+    env_home = os.environ.get("PS5_RECOMP_HUB_WSL_HOME", "").strip()
+    if env_home:
+        return Path(env_home)
+    return data_home() / "wsl"
+
+
+@contextmanager
+def _setup_lock(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    lock_file = root / "setup.lock"
+    if sys.platform == "win32":
+        import msvcrt
+
+        with lock_file.open("a+b") as f:
+            f.seek(0, 2)
+            if f.tell() == 0:
+                f.write(b"0")
+                f.flush()
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Another {APP_NAME} instance is initializing WSL2. Wait for it to finish."
+                ) from exc
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        with lock_file.open("a+b") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def list_wsl_distros() -> set[str]:
+    proc = _wsl("--list", "--quiet", timeout=30)
+    if proc.returncode != 0:
+        return set()
+    return {
+        line.strip().lstrip("\ufeff").casefold()
+        for line in decode_wsl(proc.stdout).splitlines()
+        if line.strip()
+    }
+
+
+def probe_runtime_status(base_root: Path | None = None) -> RuntimeStatus:
+    """Fast non-destructive probe used by the Hub UI header badge."""
+    rootfs_img, rootfs_chk = resolve_bundled_rootfs(base_root)
+    sdk_arc, _ = resolve_bundled_sdk(base_root)
+    rootfs_bundled = rootfs_img.is_file() and rootfs_chk.is_file()
+    sdk_bundled = sdk_arc.is_file()
+
+    if sys.platform != "win32":
+        return RuntimeStatus(
+            is_windows=False,
+            wsl_installed=False,
+            distro_ready=False,
+            sdk_ready=False,
+            rootfs_bundled=rootfs_bundled,
+            sdk_bundled=sdk_bundled,
+            detail="Linux preview mode (AppImages run natively on Linux)",
+        )
+
+    try:
+        names = list_wsl_distros()
+    except RuntimeError as exc:
+        return RuntimeStatus(
+            is_windows=True,
+            wsl_installed=False,
+            distro_ready=False,
+            sdk_ready=False,
+            rootfs_bundled=rootfs_bundled,
+            sdk_bundled=sdk_bundled,
+            detail=str(exc),
+        )
+
+    if DISTRO.casefold() not in names:
+        detail = (
+            "WSL2 ready · First launch will import offline runtime"
+            if rootfs_bundled
+            else "Missing bundled wsl-rootfs.tar"
+        )
+        return RuntimeStatus(
+            is_windows=True,
+            wsl_installed=True,
+            distro_ready=False,
+            sdk_ready=False,
+            rootfs_bundled=rootfs_bundled,
+            sdk_bundled=sdk_bundled,
+            detail=detail,
+        )
+
+    marker_proc = _wsl("-d", DISTRO, "-u", WSL_USER, "--cd", "/", "--exec", "/bin/cat", MARKER_PATH, timeout=30)
+    distro_ready = marker_proc.returncode == 0 and decode_wsl(marker_proc.stdout).strip() == MARKER
+
+    sdk_proc = _wsl(
+        "-d",
+        DISTRO,
+        "-u",
+        WSL_USER,
+        "--cd",
+        "/",
+        "--exec",
+        "/bin/sh",
+        "-c",
+        f"test -x {SHARED_SDK_LINUX_DIR}/tools/bin/clang && echo ok",
+        timeout=30,
+    )
+    sdk_ready = sdk_proc.returncode == 0 and "ok" in decode_wsl(sdk_proc.stdout)
+
+    if distro_ready and sdk_ready:
+        detail = f"{DISTRO} + ps5-kit-v1 ready"
+    elif distro_ready:
+        detail = f"{DISTRO} ready · ps5-kit will unpack on first launch"
+    else:
+        detail = f"Existing {DISTRO} marker mismatch"
+
+    return RuntimeStatus(
+        is_windows=True,
+        wsl_installed=True,
+        distro_ready=distro_ready,
+        sdk_ready=sdk_ready,
+        rootfs_bundled=rootfs_bundled,
+        sdk_bundled=sdk_bundled,
+        detail=detail,
+    )
+
+
+def ensure_universal_distro(progress: ProgressCb | None = None, base_root: Path | None = None) -> str:
+    """Import or verify the single shared PS5RecompHub-v2 WSL2 distro."""
+    root = wsl_storage_dir()
+    with _setup_lock(root):
+        names = list_wsl_distros()
+        if DISTRO.casefold() not in names:
+            image, checksum = resolve_bundled_rootfs(base_root)
+            if not image.is_file() or not checksum.is_file():
+                raise RuntimeError(
+                    "The offline WSL2 filesystem (wsl-rootfs.tar) is missing. "
+                    "Extract the complete PS5RecompHub release ZIP."
+                )
+            expected = checksum.read_text(encoding="ascii").split()[0].lower()
+            if progress:
+                progress(5, "[WSL2] Verifying bundled offline Linux runtime (SHA-256)...")
+            if file_sha256(image) != expected:
+                raise RuntimeError(
+                    "Bundled wsl-rootfs.tar SHA-256 mismatch. Re-extract a clean PS5RecompHub ZIP."
+                )
+            dest = root / DISTRO
+            if dest.exists() and any(dest.iterdir()):
+                raise RuntimeError(
+                    f"WSL2 install directory is not empty: {dest}. "
+                    "Inspect or remove it before retrying; no files were deleted automatically."
+                )
+            dest.mkdir(parents=True, exist_ok=True)
+            if progress:
+                progress(12, f"[WSL2] Importing shared {DISTRO} runtime (one-time setup)...")
+            _checked("--import", DISTRO, dest, image, "--version", "2", timeout=1800)
+
+        marker = _checked("-d", DISTRO, "-u", WSL_USER, "--cd", "/", "--exec", "/bin/cat", MARKER_PATH)
+        if marker != MARKER:
+            raise RuntimeError(
+                f"Existing WSL distro {DISTRO} does not match {APP_NAME}'s marker ({MARKER}). "
+                "It was left untouched."
+            )
+        if progress:
+            progress(20, f"[WSL2] {DISTRO} ready.")
+    return DISTRO
+
+
+def ensure_shared_sdk(progress: ProgressCb | None = None, base_root: Path | None = None) -> str:
+    """Ensure ps5-kit-v1 is unpacked once inside PS5RecompHub-v2 at /home/ps5builder/.cache/ps5-kit-v1."""
+    distro = ensure_universal_distro(progress, base_root=base_root)
+    check_script = (
+        f"test -x {SHARED_SDK_LINUX_DIR}/tools/bin/clang "
+        f"&& test -f {SHARED_SDK_LINUX_DIR}/ps5-sdk/libc.prx "
+        f"&& test -f {SHARED_SDK_LINUX_DIR}/.ps5-kit-digest "
+        f"&& cat {SHARED_SDK_LINUX_DIR}/.ps5-kit-digest"
+    )
+    probe = _wsl("-d", distro, "-u", WSL_USER, "--cd", "/", "--exec", "/bin/sh", "-c", check_script, timeout=30)
+    if probe.returncode == 0 and decode_wsl(probe.stdout).strip() == SDK_DIGEST:
+        if progress:
+            progress(28, "[SDK] Shared ps5-kit-v1 ready.")
+        return SHARED_SDK_LINUX_DIR
+
+    sdk_archive, _ = resolve_bundled_sdk(base_root)
+    if not sdk_archive.is_file():
+        raise RuntimeError(
+            f"Bundled {SDK_ARCHIVE} is missing. Extract the complete PS5RecompHub release ZIP."
+        )
+    if progress:
+        progress(22, "[SDK] Verifying bundled ps5-kit-v1.tar.zst (SHA-256)...")
+    if file_sha256(sdk_archive) != SDK_DIGEST:
+        raise RuntimeError(
+            f"Bundled {SDK_ARCHIVE} SHA-256 mismatch. Re-extract a clean PS5RecompHub ZIP."
+        )
+
+    if progress:
+        progress(25, "[SDK] Extracting shared ps5-kit-v1 inside WSL2 (one-time setup)...")
+    linux_arc = _checked(
+        "-d",
+        distro,
+        "-u",
+        WSL_USER,
+        "--cd",
+        "/",
+        "--exec",
+        "/usr/bin/wslpath",
+        "-u",
+        str(sdk_archive.resolve()),
+    )
+    unpack_py = (
+        "import os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "arc, target, digest = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
+        "target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "stage = target.parent / (target.name + '.staging')\n"
+        "if stage.exists(): shutil.rmtree(stage)\n"
+        "stage.mkdir(parents=True)\n"
+        "subprocess.run(['tar', '--use-compress-program=zstd', '-xf', str(arc), '-C', str(stage)], check=True)\n"
+        "# Normalize if tar extracted a top-level ps5-kit/ directory\n"
+        "if (stage / 'ps5-kit' / 'tools' / 'bin' / 'clang').is_file():\n"
+        "    src = stage / 'ps5-kit'\n"
+        "else:\n"
+        "    src = stage\n"
+        "if not (src / 'tools' / 'bin' / 'clang').is_file():\n"
+        "    raise RuntimeError('Extracted ps5-kit missing tools/bin/clang')\n"
+        "(src / '.ps5-kit-digest').write_text(digest + '\\n', encoding='ascii')\n"
+        "if target.exists(): shutil.rmtree(target)\n"
+        "src.rename(target)\n"
+        "if stage.exists(): shutil.rmtree(stage)\n"
+        "print(str(target))\n"
+    )
+    _checked(
+        "-d",
+        distro,
+        "-u",
+        WSL_USER,
+        "--cd",
+        "/",
+        "--exec",
+        "/usr/bin/python3",
+        "-c",
+        unpack_py,
+        linux_arc,
+        SHARED_SDK_LINUX_DIR,
+        SDK_DIGEST,
+        timeout=600,
+    )
+    if progress:
+        progress(30, "[SDK] Shared ps5-kit-v1 extracted and verified.")
+    return SHARED_SDK_LINUX_DIR
+
+
+def _slug_from_name(path: Path) -> str:
+    stem = path.name
+    for suffix in (".AppImage", ".appimage"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", stem).strip("-").lower()
+    return slug[:48] or "port"
+
+
+def extract_appimage_windows(
+    appimage_path: Path,
+    *,
+    progress: ProgressCb | None = None,
+    base_root: Path | None = None,
+) -> ExtractedAppImage:
+    """Extract a Linux .AppImage inside PS5RecompHub-v2 ext4 and mirror GUI files to Windows.
+
+    Native Linux ELF tools, symlinks, and executable bits live on ext4 inside WSL2
+    (`/home/ps5builder/.cache/ps5recomp-hub/apps/<id>/squashfs-root/usr/share/<slug>`),
+    while the lightweight Python GUI package (`builder/`, `port_config.json`, `ps5/`)
+    is mirrored to `%LOCALAPPDATA%\\PS5RecompHub\\apps\\<id>\\project\\` for instant
+    native Windows PyQt6 startup.
+    """
+    appimage_path = appimage_path.resolve()
+    if not appimage_path.is_file():
+        raise FileNotFoundError(f"AppImage not found: {appimage_path}")
+
+    distro = ensure_universal_distro(progress, base_root=base_root)
+    ensure_shared_sdk(progress, base_root=base_root)
+
+    digest = file_sha256(appimage_path)
+    short = digest[:12]
+    cache_id = f"{_slug_from_name(appimage_path)}-{short}"
+    win_cache_dir = data_home() / "apps" / cache_id
+    win_project = win_cache_dir / "project"
+    meta_file = win_cache_dir / "meta.json"
+
+    if meta_file.is_file() and (win_project / "builder" / "__init__.py").is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            linux_root = str(meta.get("linux_project_root", ""))
+            if linux_root and meta.get("appimage_sha256") == digest:
+                probe = _wsl(
+                    "-d",
+                    distro,
+                    "-u",
+                    WSL_USER,
+                    "--cd",
+                    "/",
+                    "--exec",
+                    "/bin/sh",
+                    "-c",
+                    f"test -f '{linux_root}/builder/__init__.py' && echo ok",
+                    timeout=30,
+                )
+                if probe.returncode == 0 and "ok" in decode_wsl(probe.stdout):
+                    if progress:
+                        progress(95, f"[AppImage] Cached extraction ready ({cache_id}).")
+                    return ExtractedAppImage(
+                        cache_id=cache_id,
+                        appimage_sha256=digest,
+                        slug=str(meta.get("slug", cache_id)),
+                        linux_project_root=linux_root,
+                        windows_project_root=win_project,
+                        port_config=dict(meta.get("port_config") or {}),
+                    )
+        except (OSError, ValueError):
+            pass
+
+    if progress:
+        progress(55, f"[AppImage] Extracting {appimage_path.name} inside WSL2...")
+
+    win_project.parent.mkdir(parents=True, exist_ok=True)
+    linux_appimage = _checked(
+        "-d", distro, "-u", WSL_USER, "--cd", "/", "--exec", "/usr/bin/wslpath", "-u", str(appimage_path)
+    )
+    linux_win_project = _checked(
+        "-d", distro, "-u", WSL_USER, "--cd", "/", "--exec", "/usr/bin/wslpath", "-u", str(win_project)
+    )
+
+    extract_py = r"""
+import json, os, shutil, stat, subprocess, sys
+from pathlib import Path
+
+src_img = Path(sys.argv[1])
+cache_id = sys.argv[2]
+win_project = Path(sys.argv[3])
+copy_dirs = sys.argv[4].split(",")
+copy_files = sys.argv[5].split(",")
+
+apps_base = Path.home() / ".cache" / "ps5recomp-hub" / "apps"
+apps_base.mkdir(parents=True, exist_ok=True)
+dest = apps_base / cache_id
+stage = apps_base / (cache_id + ".staging")
+if stage.exists():
+    shutil.rmtree(stage)
+stage.mkdir(parents=True)
+
+local_img = stage / "input.AppImage"
+shutil.copyfile(src_img, local_img)
+local_img.chmod(local_img.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+res = subprocess.run(
+    [str(local_img), "--appimage-extract"],
+    cwd=str(stage),
+    capture_output=True,
+    text=True,
+)
+if res.returncode != 0:
+    raise RuntimeError(f"--appimage-extract failed (rc={res.returncode}): {res.stdout}\n{res.stderr}")
+local_img.unlink(missing_ok=True)
+
+sq = stage / "squashfs-root"
+if not sq.is_dir():
+    raise RuntimeError("AppImage extraction produced no squashfs-root directory")
+
+# Locate the project root inside squashfs-root (contains builder/__init__.py)
+project_rel = None
+share = sq / "usr" / "share"
+if share.is_dir():
+    for child in sorted(share.iterdir()):
+        if (child / "builder" / "__init__.py").is_file():
+            project_rel = child.relative_to(stage)
+            break
+if project_rel is None:
+    for init_py in sorted(sq.rglob("builder/__init__.py")):
+        project_rel = init_py.parent.parent.relative_to(stage)
+        break
+if project_rel is None:
+    raise RuntimeError("No PS5 builder/ package found inside AppImage")
+
+if dest.exists():
+    shutil.rmtree(dest)
+stage.rename(dest)
+
+linux_project = dest / project_rel
+# Mirror lightweight Windows GUI files (dereferencing symlinks cleanly for NTFS)
+win_stage = win_project.parent / (win_project.name + ".staging")
+if win_stage.exists():
+    shutil.rmtree(win_stage)
+win_stage.mkdir(parents=True)
+
+for dname in copy_dirs:
+    if not dname:
+        continue
+    sdir = linux_project / dname
+    if sdir.is_dir():
+        shutil.copytree(sdir, win_stage / dname, symlinks=False, copy_function=shutil.copyfile)
+
+for fname in copy_files:
+    if not fname:
+        continue
+    sfile = linux_project / fname
+    if sfile.is_file():
+        shutil.copyfile(sfile, win_stage / fname)
+
+# Copy scripts/setup_ps5_sdk.py if present so Windows GUI helper imports never fail
+setup_sdk = linux_project / "scripts" / "setup_ps5_sdk.py"
+if setup_sdk.is_file():
+    (win_stage / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(setup_sdk, win_stage / "scripts" / "setup_ps5_sdk.py")
+    (win_stage / "scripts" / "__init__.py").write_text("", encoding="ascii")
+
+# Also copy top-level AppImage icon if present
+for icon in sorted((dest / "squashfs-root").glob("*.png")):
+    (win_stage / "builder" / "assets").mkdir(parents=True, exist_ok=True)
+    dst_icon = win_stage / "builder" / "assets" / "appimage-icon.png"
+    if not dst_icon.exists():
+        shutil.copyfile(icon, dst_icon)
+    break
+
+if win_project.exists():
+    shutil.rmtree(win_project)
+win_stage.rename(win_project)
+
+cfg = {}
+cfg_path = linux_project / "port_config.json"
+if cfg_path.is_file():
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+
+print(json.dumps({
+    "linux_project_root": str(linux_project),
+    "slug": str(cfg.get("slug") or linux_project.name),
+    "port_config": cfg,
+}))
+"""
+    raw_out = _checked(
+        "-d",
+        distro,
+        "-u",
+        WSL_USER,
+        "--cd",
+        "/",
+        "--exec",
+        "/usr/bin/python3",
+        "-c",
+        extract_py,
+        linux_appimage,
+        cache_id,
+        linux_win_project,
+        ",".join(_WIN_GUI_COPY_DIRS),
+        ",".join(_WIN_GUI_COPY_FILES),
+        timeout=300,
+    )
+    info = json.loads(raw_out.splitlines()[-1])
+    meta = {
+        "cache_id": cache_id,
+        "appimage_sha256": digest,
+        "slug": info["slug"],
+        "linux_project_root": info["linux_project_root"],
+        "port_config": info.get("port_config") or {},
+    }
+    meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if progress:
+        progress(95, f"[AppImage] Ready: {info['slug']}")
+    return ExtractedAppImage(
+        cache_id=cache_id,
+        appimage_sha256=digest,
+        slug=info["slug"],
+        linux_project_root=info["linux_project_root"],
+        windows_project_root=win_project,
+        port_config=info.get("port_config") or {},
+    )

@@ -1,0 +1,292 @@
+# ps5-recomp-windows — Catalog loader, GitHub Release AppImage resolver & verified downloader.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Fetch Cloudiny PS5 port catalog, resolve latest Linux .AppImage releases, and manage cache."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from hub import APP_NAME, CATALOG_URL, HUB_ROOT, config_home, data_home
+
+FALLBACK_CATALOG_PATH = HUB_ROOT / "hub" / "data" / "ports_fallback.json"
+USER_AGENT = f"{APP_NAME}/0.1.0 (+https://github.com/Cloudiny/ps5-recomp-windows)"
+
+
+@dataclass
+class PortEntry:
+    id: str
+    title_id: str
+    name: str
+    series: str
+    repo: str | None
+    status: str
+    resolution: str
+    fps: str
+    accent: str
+    accent2: str
+    summary_en: str = ""
+    summary_es: str = ""
+    highlights_en: list[str] = field(default_factory=list)
+    highlights_es: list[str] = field(default_factory=list)
+    youtube_id: str = ""
+    badges: list[str] = field(default_factory=list)
+    release_soon: bool = False
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PortEntry:
+        return cls(
+            id=str(raw.get("id", "")).strip(),
+            title_id=str(raw.get("title_id", "")).strip(),
+            name=str(raw.get("name", "")).strip(),
+            series=str(raw.get("series", "")).strip(),
+            repo=(str(raw["repo"]).strip() if raw.get("repo") else None),
+            status=str(raw.get("status", "playable")).strip().lower(),
+            resolution=str(raw.get("resolution", "")).strip(),
+            fps=str(raw.get("fps", "")).strip(),
+            accent=str(raw.get("accent", "#1a75ff")).strip(),
+            accent2=str(raw.get("accent2", "#f5c542")).strip(),
+            summary_en=str(raw.get("summary_en", "")).strip(),
+            summary_es=str(raw.get("summary_es", "")).strip(),
+            highlights_en=[str(x) for x in raw.get("highlights_en", [])],
+            highlights_es=[str(x) for x in raw.get("highlights_es", [])],
+            youtube_id=str(raw.get("youtube_id", "")).strip(),
+            badges=[str(x) for x in raw.get("badges", [])],
+            release_soon=bool(raw.get("release_soon", False)),
+        )
+
+
+@dataclass
+class ReleaseAsset:
+    tag: str
+    name: str
+    url: str
+    size: int
+    sha256_url: str | None = None
+
+
+def prefs_path() -> Path:
+    return config_home() / "prefs.json"
+
+
+def load_prefs() -> dict[str, Any]:
+    try:
+        p = prefs_path()
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_prefs(**updates: Any) -> None:
+    try:
+        p = prefs_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = load_prefs()
+        for k, v in updates.items():
+            if v is not None:
+                data[k] = v
+        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_custom_cover(port_id: str) -> Path | None:
+    covers = load_prefs().get("covers", {})
+    if isinstance(covers, dict):
+        raw = str(covers.get(port_id, "")).strip()
+        if raw:
+            p = Path(raw)
+            if p.is_file():
+                return p
+    return None
+
+
+def set_custom_cover(port_id: str, cover_path: Path | None) -> None:
+    data = load_prefs()
+    covers = dict(data.get("covers", {})) if isinstance(data.get("covers"), dict) else {}
+    if cover_path is None:
+        covers.pop(port_id, None)
+    else:
+        covers[port_id] = str(cover_path)
+    save_prefs(covers=covers)
+
+
+def appimage_cache_dir() -> Path:
+    d = data_home() / "appimages"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def cached_appimage_for(port_id: str) -> tuple[str, Path] | None:
+    """Return (tag, path) of the most recently cached .AppImage for a port, if present."""
+    installed = load_prefs().get("installed_appimages", {})
+    if isinstance(installed, dict) and port_id in installed:
+        entry = installed[port_id]
+        if isinstance(entry, dict):
+            p = Path(str(entry.get("path", "")))
+            if p.is_file():
+                return str(entry.get("tag", "")), p
+    return None
+
+
+def record_cached_appimage(port_id: str, tag: str, path: Path) -> None:
+    data = load_prefs()
+    installed = (
+        dict(data.get("installed_appimages", {}))
+        if isinstance(data.get("installed_appimages"), dict)
+        else {}
+    )
+    installed[port_id] = {"tag": tag, "path": str(path)}
+    save_prefs(installed_appimages=installed)
+
+
+def _http_get_json(url: str, *, timeout: float = 8.0) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def load_catalog(*, prefer_live: bool = True, timeout: float = 6.0) -> tuple[list[PortEntry], bool]:
+    """Load catalog entries from cloudiny.github.io (falling back to bundled offline JSON).
+
+    Returns ``(entries, is_live)``.
+    """
+    if prefer_live:
+        try:
+            raw = _http_get_json(CATALOG_URL, timeout=timeout)
+            if isinstance(raw, list) and raw:
+                return [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)], True
+        except Exception:
+            pass
+    if FALLBACK_CATALOG_PATH.is_file():
+        raw = json.loads(FALLBACK_CATALOG_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)], False
+    return [], False
+
+
+def filter_ports(entries: list[PortEntry], query: str) -> list[PortEntry]:
+    """Case-insensitive filter matching Title ID, game name, series, or slug."""
+    q = query.strip().lower()
+    if not q:
+        return list(entries)
+    out: list[PortEntry] = []
+    for e in entries:
+        hay = f"{e.title_id} {e.name} {e.series} {e.id}".lower()
+        if q in hay:
+            out.append(e)
+    return out
+
+
+def resolve_latest_appimage(repo: str, *, timeout: float = 10.0) -> ReleaseAsset:
+    """Resolve the latest Linux x64 `.AppImage` asset (and optional `.sha256`) from GitHub Releases."""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    data = _http_get_json(url, timeout=timeout)
+    tag = str(data.get("tag_name", "")).strip() or "latest"
+    assets = data.get("assets", [])
+    appimage_asset: dict[str, Any] | None = None
+    for a in assets:
+        name = str(a.get("name", ""))
+        if name.endswith(".AppImage"):
+            appimage_asset = a
+            break
+    if appimage_asset is None:
+        raise FileNotFoundError(
+            f"No Linux .AppImage asset found in latest release ({tag}) of https://github.com/{repo}"
+        )
+    name = str(appimage_asset["name"])
+    sha_name = f"{name}.sha256"
+    sha_url: str | None = None
+    for a in assets:
+        if str(a.get("name", "")) == sha_name:
+            sha_url = str(a["browser_download_url"])
+            break
+    return ReleaseAsset(
+        tag=tag,
+        name=name,
+        url=str(appimage_asset["browser_download_url"]),
+        size=int(appimage_asset.get("size", 0)),
+        sha256_url=sha_url,
+    )
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_appimage(
+    port_id: str,
+    asset: ReleaseAsset,
+    *,
+    progress_cb: Callable[[int, str], None] | None = None,
+    dest_dir: Path | None = None,
+) -> Path:
+    """Download a port's Linux `.AppImage` with SHA-256 verification and atomic publish."""
+    target_dir = dest_dir or (appimage_cache_dir() / port_id)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / asset.name
+
+    expected_sha: str | None = None
+    if asset.sha256_url:
+        try:
+            req = urllib.request.Request(asset.sha256_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw_sha = r.read().decode("ascii", errors="ignore").strip()
+                tok = raw_sha.split()[0].lower() if raw_sha else ""
+                if len(tok) == 64:
+                    expected_sha = tok
+        except Exception:
+            expected_sha = None
+
+    if dest.is_file() and (expected_sha is None or file_sha256(dest) == expected_sha):
+        if progress_cb:
+            progress_cb(100, f"Cached {asset.name} ({asset.tag})")
+        record_cached_appimage(port_id, asset.tag, dest)
+        return dest
+
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(asset.url, headers={"User-Agent": USER_AGENT})
+    downloaded = 0
+    total = asset.size
+    with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:
+        if total <= 0:
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit():
+                total = int(cl)
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            downloaded += len(chunk)
+            if progress_cb and total > 0:
+                pct = min(98, int(downloaded * 98 / total))
+                progress_cb(
+                    pct,
+                    f"Downloading {asset.name} ({downloaded / (1024**2):.1f}/{total / (1024**2):.1f} MB)...",
+                )
+    if expected_sha is not None:
+        got = file_sha256(tmp)
+        if got != expected_sha:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"SHA-256 mismatch for {asset.name}: expected {expected_sha[:12]}..., got {got[:12]}..."
+            )
+    tmp.replace(dest)
+    if progress_cb:
+        progress_cb(100, f"Verified {asset.name} ({asset.tag})")
+    record_cached_appimage(port_id, asset.tag, dest)
+    return dest

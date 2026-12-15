@@ -1,0 +1,1521 @@
+# ps5-recomp-windows — Premium 3D-Tilt Cover-Flow Carousel & Grid Hub GUI (Pure PyQt6).
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Cloudiny PS5RecompHub — 3D perspective carousel & grid launcher for PS5 Builder AppImages."""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QPointF,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QKeyEvent,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QTransform,
+    QWheelEvent,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from hub import APP_NAME, APP_TITLE, DISTRO, HUB_URL, __version__
+from hub.catalog import (
+    PortEntry,
+    cached_appimage_for,
+    download_appimage,
+    filter_ports,
+    get_custom_cover,
+    load_catalog,
+    load_prefs,
+    resolve_latest_appimage,
+    save_prefs,
+    set_custom_cover,
+)
+from hub.wsl_runtime import (
+    RuntimeStatus,
+    ensure_shared_sdk,
+    ensure_universal_distro,
+    extract_appimage_windows,
+    probe_runtime_status,
+)
+
+STRINGS: dict[str, str] = {
+    "eyebrow": "CLOUDINY · PLAYSTATION 5 STATIC RECOMPILATIONS",
+    "headline": "Choose Your Port",
+    "search_placeholder": "Search by Title ID or game (e.g. PPSA99206, Fire Emblem, Zelda)...",
+    "local_appimage": "+ Local .AppImage",
+    "view_carousel": "3D Carousel",
+    "view_grid": "Grid View",
+    "launch": "Launch →",
+    "launching": "Preparing...",
+    "release_soon": "Release Soon",
+    "playable": "PLAYABLE ON PS5",
+    "wip": "WIP · PS5",
+    "cached": "Cached",
+    "online": "GitHub Release",
+    "pick_cover_tip": "Pick local cover art (right-click to reset)",
+    "nav_hint": "← → Navigate  ·  Enter Launch  ·  Scroll Wheel  ·  G Toggle View",
+    "wsl_ready": "WSL2 + ps5-kit ready",
+    "wsl_pending": "WSL2 ready · One-time setup on launch",
+    "wsl_missing": "WSL2 not detected",
+    "linux_mode": "Native Linux mode",
+    "footer_ready": "One shared WSL2 + ps5-kit runtime for all ports (~15–26 MB Linux AppImage per game).",
+    "no_matches": "No ports match your search.",
+    "prepare_wsl_title": "Prepare Shared WSL2 Runtime",
+    "prepare_wsl_msg": "This imports the offline PS5RecompHub-v2 runtime and unpacks shared ps5-kit-v1 once. Continue?",
+    "error_title": "Could Not Launch Builder",
+}
+
+
+def _color(hex_str: str, fallback: str = "#1a75ff") -> QColor:
+    c = QColor(hex_str)
+    return c if c.isValid() else QColor(fallback)
+
+
+def _blend(a: QColor, b: QColor, t: float) -> QColor:
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        int(a.red() + (b.red() - a.red()) * t),
+        int(a.green() + (b.green() - a.green()) * t),
+        int(a.blue() + (b.blue() - a.blue()) * t),
+        int(a.alpha() + (b.alpha() - a.alpha()) * t),
+    )
+
+
+_KNOWN_MONOGRAMS: dict[str, str] = {
+    "fefw": "FEFW",
+    "xc3n2": "XC3",
+    "bayo2": "B2",
+    "bayo3": "B3",
+    "eow": "EOW",
+    "hwai": "HWAI",
+    "orbitals": "ORB",
+    "dkb": "DKB",
+    "totk": "TOTK",
+}
+
+
+def _monogram(port: PortEntry) -> str:
+    if port.id.lower() in _KNOWN_MONOGRAMS:
+        return _KNOWN_MONOGRAMS[port.id.lower()]
+    skip = {"the", "of", "and", "in", "to", "a", "an", "for", "edition"}
+    words = [w for w in port.name.replace(":", " ").replace("-", " ").split() if w.lower() not in skip]
+    if not words:
+        return "PS5"
+    if len(words) == 1:
+        return words[0][:3].upper()
+    return "".join(w[0].upper() for w in words[:4])
+
+
+class CatalogLoaderThread(QThread):
+    loaded = pyqtSignal(list, bool)
+
+    def run(self) -> None:
+        entries, is_live = load_catalog(prefer_live=True, timeout=5.0)
+        self.loaded.emit(entries, is_live)
+
+
+class StatusProbeThread(QThread):
+    probed = pyqtSignal(object)
+
+    def run(self) -> None:
+        self.probed.emit(probe_runtime_status())
+
+
+class PrepareRuntimeWorker(QThread):
+    progress = pyqtSignal(int, str)
+    finished_ok = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def run(self) -> None:
+        try:
+            ensure_universal_distro(lambda p, m: self.progress.emit(p, m))
+            ensure_shared_sdk(lambda p, m: self.progress.emit(p, m))
+            self.progress.emit(100, f"{DISTRO} + ps5-kit-v1 ready.")
+            self.finished_ok.emit(f"{DISTRO} + ps5-kit-v1 ready!")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class LaunchPortWorker(QThread):
+    progress = pyqtSignal(int, str)
+    ready_to_spawn = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, port: PortEntry | None, local_appimage: Path | None = None) -> None:
+        super().__init__()
+        self.port = port
+        self.local_appimage = local_appimage
+
+    def run(self) -> None:
+        try:
+            appimage_path: Path | None = self.local_appimage
+            tag_label = "local"
+
+            if appimage_path is None:
+                assert self.port is not None
+                if not self.port.repo:
+                    raise RuntimeError(
+                        f"{self.port.name} ({self.port.title_id}) has no public release repository yet."
+                    )
+                cached = cached_appimage_for(self.port.id)
+                self.progress.emit(6, f"Checking latest release for {self.port.repo}...")
+                try:
+                    asset = resolve_latest_appimage(self.port.repo, timeout=10.0)
+                    tag_label = asset.tag
+                    appimage_path = download_appimage(
+                        self.port.id,
+                        asset,
+                        progress_cb=lambda p, m: self.progress.emit(int(8 + p * 0.42), m),
+                    )
+                except Exception as net_exc:
+                    if cached is not None:
+                        tag_label, appimage_path = cached
+                        self.progress.emit(50, f"Offline fallback: using cached {appimage_path.name} ({tag_label})")
+                    else:
+                        raise RuntimeError(
+                            f"Could not fetch latest .AppImage from github.com/{self.port.repo}: {net_exc}"
+                        ) from net_exc
+
+            assert appimage_path is not None
+            if sys.platform == "win32":
+                extracted = extract_appimage_windows(
+                    appimage_path,
+                    progress=lambda p, m: self.progress.emit(max(52, p), m),
+                )
+                self.progress.emit(100, f"Launching {extracted.slug} builder...")
+                self.ready_to_spawn.emit(
+                    {
+                        "mode": "windows_bridge",
+                        "win_root": str(extracted.windows_project_root),
+                        "linux_root": extracted.linux_project_root,
+                        "appimage": str(appimage_path),
+                        "tag": tag_label,
+                    }
+                )
+            else:
+                os.chmod(appimage_path, appimage_path.stat().st_mode | 0o111)
+                self.progress.emit(100, f"Launching {appimage_path.name}...")
+                self.ready_to_spawn.emit(
+                    {
+                        "mode": "linux_direct",
+                        "appimage": str(appimage_path),
+                        "tag": tag_label,
+                    }
+                )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class TiltCardWidget(QWidget):
+    """3D-tilt Collector's Steelbook Card with specular glare, Title ID badge & Launch CTA."""
+
+    clicked = pyqtSignal(object)
+    launch_requested = pyqtSignal(object)
+    cover_changed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        port: PortEntry,
+        *,
+        lang: str = "es",
+        compact: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.port = port
+        self.lang = lang
+        self.compact = compact
+        self._focused = True
+        self._base_yaw = 0.0
+        self._hover_yaw = 0.0
+        self._hover_pitch = 0.0
+        self._cur_yaw = 0.0
+        self._cur_pitch = 0.0
+        self._mouse_nx = 0.0
+        self._mouse_ny = 0.0
+        self._hovered = False
+        self._busy_pct: int | None = None
+        self._busy_text = ""
+        self._cover_pixmap: QPixmap | None = None
+        self._cover_btn_rect = QRectF()
+        self._cta_btn_rect = QRectF()
+        self._cta_hovered = False
+        self._cover_hovered = False
+
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        if compact:
+            self.setFixedSize(268, 392)
+        else:
+            self.setFixedSize(336, 486)
+
+        self._reload_cover()
+
+    def _reload_cover(self) -> None:
+        p = get_custom_cover(self.port.id)
+        if p is not None:
+            pm = QPixmap(str(p))
+            self._cover_pixmap = pm if not pm.isNull() else None
+        else:
+            self._cover_pixmap = None
+        self.update()
+
+    def set_lang(self, lang: str) -> None:
+        self.lang = lang
+        self.update()
+
+    def set_carousel_pose(self, *, focused: bool, base_yaw: float, size: QSize) -> None:
+        self._focused = focused
+        self._base_yaw = base_yaw
+        if self.size() != size:
+            self.setFixedSize(size)
+        if not focused:
+            self._hover_yaw = 0.0
+            self._hover_pitch = 0.0
+        self.update()
+
+    def set_busy(self, pct: int | None, text: str = "") -> None:
+        self._busy_pct = pct
+        self._busy_text = text
+        self.update()
+
+    def tick_animation(self) -> bool:
+        target_yaw = self._base_yaw + (self._hover_yaw if (self._focused or self.compact) else 0.0)
+        target_pitch = self._hover_pitch if (self._focused or self.compact) else 0.0
+        dy = target_yaw - self._cur_yaw
+        dp = target_pitch - self._cur_pitch
+        if abs(dy) < 0.04 and abs(dp) < 0.04:
+            self._cur_yaw = target_yaw
+            self._cur_pitch = target_pitch
+            return False
+        self._cur_yaw += dy * 0.18
+        self._cur_pitch += dp * 0.18
+        self.update()
+        return True
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position()
+        w, h = max(1, self.width()), max(1, self.height())
+        nx = max(-1.0, min(1.0, (pos.x() / w) * 2.0 - 1.0))
+        ny = max(-1.0, min(1.0, (pos.y() / h) * 2.0 - 1.0))
+        self._mouse_nx = nx
+        self._mouse_ny = ny
+        self._hovered = True
+        if self._focused or self.compact:
+            max_yaw = 9.5 if not self.compact else 8.0
+            max_pitch = 7.5 if not self.compact else 6.0
+            self._hover_yaw = nx * max_yaw
+            self._hover_pitch = -ny * max_pitch
+        self._cta_hovered = self._cta_btn_rect.contains(pos)
+        self._cover_hovered = self._cover_btn_rect.contains(pos)
+        self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._hover_yaw = 0.0
+        self._hover_pitch = 0.0
+        self._cta_hovered = False
+        self._cover_hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        pos = event.position()
+        if event.button() == Qt.MouseButton.RightButton and self._cover_btn_rect.contains(pos):
+            set_custom_cover(self.port.id, None)
+            self._reload_cover()
+            self.cover_changed.emit(self.port.id)
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            if (self._focused or self.compact) and self._cover_btn_rect.contains(pos):
+                path, _ = QFileDialog.getOpenFileName(
+                    self,
+                    "Select Custom Cover Art",
+                    str(Path.home()),
+                    "Images (*.png *.jpg *.jpeg *.webp)",
+                )
+                if path:
+                    set_custom_cover(self.port.id, Path(path))
+                    self._reload_cover()
+                    self.cover_changed.emit(self.port.id)
+                return
+            if (self._focused or self.compact) and self._cta_btn_rect.contains(pos):
+                self.launch_requested.emit(self.port)
+                return
+            self.clicked.emit(self.port)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and (self._focused or self.compact):
+            self.launch_requested.emit(self.port)
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+            | QPainter.RenderHint.TextAntialiasing
+        )
+
+        w, h = float(self.width()), float(self.height())
+        pad = 16.0 if not self.compact else 12.0
+        card = QRectF(pad, pad, w - 2 * pad, h - 2 * pad)
+        radius = 18.0 if not self.compact else 14.0
+
+        accent = _color(self.port.accent, "#1a75ff")
+        accent2 = _color(self.port.accent2, "#f5c542")
+
+        # 3D perspective transform around card center (smooth yaw + pitch!)
+        tf = QTransform()
+        cx, cy = w * 0.5, h * 0.5
+        tf.translate(cx, cy)
+        tf.rotate(self._cur_yaw, Qt.Axis.YAxis)
+        tf.rotate(self._cur_pitch, Qt.Axis.XAxis)
+        tf.translate(-cx, -cy)
+        p.setTransform(tf)
+
+        # Ambient outer glow behind focused/hovered card
+        if self._focused or self._hovered:
+            glow_alpha = 95 if self._focused else 60
+            for spread, a_mul in ((12.0, 0.28), (6.0, 0.55), (2.5, 0.85)):
+                grect = card.adjusted(-spread, -spread, spread, spread)
+                glow_pen = QPen(_blend(accent, accent2, 0.35), 2.2)
+                c_glow = QColor(glow_pen.color())
+                c_glow.setAlpha(int(glow_alpha * a_mul))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(c_glow)
+                p.drawRoundedRect(grect, radius + spread * 0.5, radius + spread * 0.5)
+
+        # Clip to rounded steelbook card
+        clip = QPainterPath()
+        clip.addRoundedRect(card, radius, radius)
+        p.save()
+        p.setClipPath(clip)
+
+        # Background artwork: user custom cover OR procedural Collector's Steelbook
+        if self._cover_pixmap is not None:
+            scaled = self._cover_pixmap.scaled(
+                int(card.width()),
+                int(card.height()),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - int(card.width())) // 2)
+            sy = max(0, (scaled.height() - int(card.height())) // 2)
+            p.drawPixmap(card.topLeft(), scaled, QRectF(sx, sy, card.width(), card.height()))
+            # Subtle dark readability vignette at top & bottom
+            vig = QLinearGradient(card.left(), card.top(), card.left(), card.bottom())
+            vig.setColorAt(0.0, QColor(5, 8, 16, 155))
+            vig.setColorAt(0.28, QColor(5, 8, 16, 20))
+            vig.setColorAt(0.58, QColor(5, 8, 16, 55))
+            vig.setColorAt(1.0, QColor(5, 8, 16, 235))
+            p.fillRect(card, vig)
+        else:
+            self._paint_steelbook_art(p, card, accent, accent2)
+
+        # Dynamic diagonal specular sheen responding to 3D tilt
+        sheen_x = card.left() + card.width() * (0.35 + self._cur_yaw * 0.03)
+        sheen_y = card.top() + card.height() * (0.22 - self._cur_pitch * 0.03)
+        sheen = QRadialGradient(QPointF(sheen_x, sheen_y), card.width() * 0.85)
+        sheen_strength = 48 if (self._focused or self._hovered) else 18
+        sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_strength))
+        sheen.setColorAt(0.45, QColor(accent2.red(), accent2.green(), accent2.blue(), int(sheen_strength * 0.35)))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(card, sheen)
+
+        # Top badges: Title ID pill (left) + Custom Cover icon button (right)
+        tr = STRINGS
+        self._paint_top_bar(p, card, accent, accent2, tr)
+
+        # Bottom frosted glass info & Launch CTA tray
+        self._paint_footer_tray(p, card, accent, accent2, tr)
+
+        # Dim unfocused side cards subtly for crisp cover-flow depth
+        if not self._focused and not self.compact:
+            p.fillRect(card, QColor(6, 10, 18, 88))
+
+        p.restore()
+
+        # Crisp luminous metallic border around card
+        border_grad = QLinearGradient(card.topLeft(), card.bottomRight())
+        if self._focused or self._hovered:
+            border_grad.setColorAt(0.0, accent2)
+            border_grad.setColorAt(0.5, accent)
+            border_grad.setColorAt(1.0, accent2.lighter(115))
+            pen_w = 2.4 if self._focused else 1.8
+        else:
+            border_grad.setColorAt(0.0, QColor(255, 255, 255, 55))
+            border_grad.setColorAt(1.0, QColor(255, 255, 255, 22))
+            pen_w = 1.2
+        p.setPen(QPen(QBrush(border_grad), pen_w))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(card, radius, radius)
+
+        p.end()
+
+    def _paint_steelbook_art(self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor) -> None:
+        # Deep obsidian steelbook base gradient
+        base = QLinearGradient(card.topLeft(), card.bottomRight())
+        base.setColorAt(0.0, _blend(QColor("#0a1020"), accent, 0.24))
+        base.setColorAt(0.55, QColor("#090e1a"))
+        base.setColorAt(1.0, _blend(QColor("#060911"), accent2, 0.16))
+        p.fillRect(card, base)
+
+        # Upper-center spotlight halo
+        halo = QRadialGradient(
+            QPointF(card.center().x(), card.top() + card.height() * 0.34),
+            card.width() * 0.72,
+        )
+        c1 = QColor(accent)
+        c1.setAlpha(120)
+        c2 = QColor(accent2)
+        c2.setAlpha(45)
+        halo.setColorAt(0.0, c1)
+        halo.setColorAt(0.52, c2)
+        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(card, halo)
+
+        # Subtle geometric architectural rings (collector's crest)
+        small = card.width() < 260.0
+        cx = card.center().x()
+        cy = card.top() + card.height() * (0.33 if not small else 0.31)
+        ring_r = card.width() * (0.28 if not small else 0.25)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for mul, alpha, dash in ((1.32, 26, True), (1.0, 68, False), (0.76, 40, False)):
+            pen = QPen(QColor(accent2.red(), accent2.green(), accent2.blue(), alpha), 1.3)
+            if dash:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            r = ring_r * mul
+            p.drawEllipse(QPointF(cx, cy), r, r)
+
+        # Rotated diamond frame inside crest
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(45)
+        d = ring_r * 0.72
+        p.setPen(QPen(QColor(255, 255, 255, 42), 1.1))
+        p.drawRect(QRectF(-d, -d, 2 * d, 2 * d))
+        p.restore()
+
+        # Stylized monogram in center of collector's crest
+        mono = _monogram(self.port)
+        m_size = 30 if (not self.compact and not small) else (22 if not small else 19)
+        if len(mono) >= 4:
+            m_size = max(16, m_size - 4)
+        mfont = QFont("DejaVu Sans", m_size, QFont.Weight.Black)
+        mfont.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.4)
+        p.setFont(mfont)
+        p.setPen(QColor(245, 248, 255, 232))
+        p.drawText(
+            QRectF(card.left() + 12, cy - 32, card.width() - 24, 64),
+            Qt.AlignmentFlag.AlignCenter,
+            mono,
+        )
+
+        # Subtle PS5 Native Recomp watermark strip below crest (full-size cards only)
+        if not self.compact and not small:
+            sub_font = QFont("DejaVu Sans", 7, QFont.Weight.DemiBold)
+            sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.2)
+            p.setFont(sub_font)
+            p.setPen(QColor(accent2.red(), accent2.green(), accent2.blue(), 175))
+            p.drawText(
+                QRectF(card.left() + 12, cy + ring_r + 12, card.width() - 24, 18),
+                Qt.AlignmentFlag.AlignCenter,
+                "PS5 NATIVE RECOMP",
+            )
+
+        # Delicate diagonal metallic pinstripe lines
+        p.setPen(QPen(QColor(255, 255, 255, 11), 1.0))
+        step = 18
+        for x in range(int(card.left() - card.height()), int(card.right() + card.height()), step):
+            p.drawLine(QPointF(x, card.top()), QPointF(x + card.height() * 0.4, card.bottom()))
+
+    def _paint_top_bar(
+        self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor, tr: dict[str, str]
+    ) -> None:
+        top_y = card.top() + 14.0
+        # Title ID pill (e.g. ● PPSA99206)
+        tid = self.port.title_id or "PS5"
+        pill_font = QFont("DejaVu Sans Mono", 9 if not self.compact else 8, QFont.Weight.Bold)
+        p.setFont(pill_font)
+        fm = QFontMetrics(pill_font)
+        text_w = fm.horizontalAdvance(tid)
+        pill_w = text_w + 30.0
+        pill_h = 26.0
+        pill_rect = QRectF(card.left() + 14.0, top_y, pill_w, pill_h)
+
+        p.setPen(QPen(QColor(255, 255, 255, 48), 1.0))
+        p.setBrush(QColor(8, 12, 22, 210))
+        p.drawRoundedRect(pill_rect, 13.0, 13.0)
+
+        # Glowing status dot inside Title ID pill
+        dot_c = QColor("#38d39f") if not self.port.release_soon else QColor("#f5c542")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(dot_c)
+        p.drawEllipse(QPointF(pill_rect.left() + 12.0, pill_rect.center().y()), 3.8, 3.8)
+
+        p.setPen(QColor("#f3f6fc"))
+        p.drawText(
+            pill_rect.adjusted(20.0, 0.0, -6.0, 0.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            tid,
+        )
+
+        # Top-right custom cover button (like hyrule_din_hub's cover icon!)
+        btn_size = 28.0
+        btn_rect = QRectF(card.right() - 14.0 - btn_size, top_y - 1.0, btn_size, btn_size)
+        self._cover_btn_rect = btn_rect
+        p.setPen(QPen(QColor(255, 255, 255, 90 if self._cover_hovered else 44), 1.0))
+        p.setBrush(QColor(20, 28, 44, 230 if self._cover_hovered else 185))
+        p.drawRoundedRect(btn_rect, 8.0, 8.0)
+
+        # Minimal crisp picture icon drawn vectorially
+        ic = btn_rect.adjusted(7.0, 8.0, -7.0, -8.0)
+        p.setPen(QPen(QColor("#dbe7ff"), 1.3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(ic, 2.0, 2.0)
+        p.drawLine(
+            QPointF(ic.left() + 2, ic.bottom() - 2),
+            QPointF(ic.left() + ic.width() * 0.42, ic.top() + ic.height() * 0.45),
+        )
+        p.drawLine(
+            QPointF(ic.left() + ic.width() * 0.42, ic.top() + ic.height() * 0.45),
+            QPointF(ic.right() - 2, ic.bottom() - 2),
+        )
+
+        # Status badge just below Title ID if cached or WIP
+        cached = cached_appimage_for(self.port.id)
+        badge_txt = (
+            f"✓ {cached[0]}"
+            if cached
+            else (tr["release_soon"] if self.port.release_soon else tr["playable"])
+        )
+        bfont = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
+        p.setFont(bfont)
+        bfm = QFontMetrics(bfont)
+        bw = bfm.horizontalAdvance(badge_txt) + 16.0
+        brect = QRectF(card.left() + 14.0, pill_rect.bottom() + 6.0, bw, 20.0)
+        if cached:
+            bg = QColor(24, 118, 88, 210)
+            fg = QColor("#d9fff0")
+        elif self.port.release_soon:
+            bg = QColor(120, 86, 20, 205)
+            fg = QColor("#ffe7a8")
+        else:
+            bg = QColor(accent.red(), accent.green(), accent.blue(), 175)
+            fg = QColor("#f5f9ff")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(brect, 10.0, 10.0)
+        p.setPen(fg)
+        p.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+
+    def _paint_footer_tray(
+        self, p: QPainter, card: QRectF, accent: QColor, accent2: QColor, tr: dict[str, str]
+    ) -> None:
+        small = card.width() < 260.0
+        tray_h = 158.0 if (not self.compact and not small) else (142.0 if not small else 124.0)
+        tray = QRectF(card.left() + 10.0, card.bottom() - tray_h - 10.0, card.width() - 20.0, tray_h)
+
+        # Frosted dark glass footer panel
+        glass = QLinearGradient(tray.topLeft(), tray.bottomLeft())
+        glass.setColorAt(0.0, QColor(10, 14, 24, 218))
+        glass.setColorAt(1.0, QColor(6, 9, 16, 244))
+        p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+        p.setBrush(glass)
+        p.drawRoundedRect(tray, 13.0, 13.0)
+
+        inner = tray.adjusted(13.0, 10.0, -13.0, -10.0)
+
+        # Series eyebrow
+        sfont = QFont("DejaVu Sans", 7 if small else 8, QFont.Weight.DemiBold)
+        p.setFont(sfont)
+        p.setPen(accent2.lighter(115))
+        p.drawText(
+            QRectF(inner.left(), inner.top(), inner.width(), 15.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            QFontMetrics(sfont).elidedText(
+                self.port.series or "PlayStation 5 Port",
+                Qt.TextElideMode.ElideRight,
+                int(inner.width()),
+            ),
+        )
+
+        # Game Name (auto-sized so even long titles fit cleanly without clipping)
+        title_pt = 13 if (not self.compact and not small) else (10 if not small else 9)
+        if len(self.port.name) > 28:
+            title_pt = max(9, title_pt - 1)
+        tfont = QFont("DejaVu Sans", title_pt, QFont.Weight.Bold)
+        p.setFont(tfont)
+        p.setPen(QColor("#f5f8ff"))
+        name_h = 42.0 if not small else 34.0
+        name_rect = QRectF(inner.left(), inner.top() + 17.0, inner.width(), name_h)
+        p.drawText(
+            name_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+            self.port.name,
+        )
+
+        # Bottom CTA bar (computed from bottom up so pills never touch CTA)
+        cta_h = 34.0 if (not self.compact and not small) else (30.0 if not small else 26.0)
+        cta_rect = QRectF(inner.left(), inner.bottom() - cta_h, inner.width(), cta_h)
+        self._cta_btn_rect = cta_rect
+
+        # Spec pills (Resolution · FPS) cleanly positioned above CTA with breathing room
+        spec_h = 19.0
+        spec_y = cta_rect.top() - spec_h - 8.0
+        spec_font = QFont("DejaVu Sans", 7 if small else 8, QFont.Weight.Medium)
+        p.setFont(spec_font)
+        sfm = QFontMetrics(spec_font)
+        x_cur = inner.left()
+        for pill in [self.port.resolution, self.port.fps]:
+            if not pill:
+                continue
+            pw = min(inner.right() - x_cur, sfm.horizontalAdvance(pill) + 12.0)
+            if pw < 32:
+                break
+            prect = QRectF(x_cur, spec_y, pw, spec_h)
+            p.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
+            p.setBrush(QColor(255, 255, 255, 16))
+            p.drawRoundedRect(prect, 6.0, 6.0)
+            p.setPen(QColor("#c7d5ec"))
+            p.drawText(
+                prect,
+                Qt.AlignmentFlag.AlignCenter,
+                sfm.elidedText(pill, Qt.TextElideMode.ElideRight, int(pw - 8)),
+            )
+            x_cur += pw + 6.0
+
+        if self._busy_pct is not None:
+            p.setPen(QPen(accent, 1.2))
+            p.setBrush(QColor(12, 18, 30, 240))
+            p.drawRoundedRect(cta_rect, 9.0, 9.0)
+            fill_w = max(8.0, cta_rect.width() * max(0, min(100, self._busy_pct)) / 100.0)
+            fill_rect = QRectF(cta_rect.left(), cta_rect.top(), fill_w, cta_rect.height())
+            fg = QLinearGradient(fill_rect.topLeft(), fill_rect.topRight())
+            fg.setColorAt(0.0, accent)
+            fg.setColorAt(1.0, accent2)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawRoundedRect(fill_rect, 9.0, 9.0)
+            bfont = QFont("DejaVu Sans", 8, QFont.Weight.Bold)
+            p.setFont(bfont)
+            p.setPen(QColor("#ffffff"))
+            label = self._busy_text or f"{self._busy_pct}%"
+            p.drawText(
+                cta_rect.adjusted(8, 0, -8, 0),
+                Qt.AlignmentFlag.AlignCenter,
+                QFontMetrics(bfont).elidedText(label, Qt.TextElideMode.ElideRight, int(cta_rect.width() - 16)),
+            )
+            return
+
+        if self.port.release_soon or not self.port.repo:
+            p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+            p.setBrush(QColor(255, 255, 255, 16))
+            p.drawRoundedRect(cta_rect, 9.0, 9.0)
+            cfont = QFont("DejaVu Sans", 9, QFont.Weight.DemiBold)
+            p.setFont(cfont)
+            p.setPen(QColor("#8c9bb8"))
+            p.drawText(cta_rect, Qt.AlignmentFlag.AlignCenter, tr["release_soon"])
+        else:
+            grad = QLinearGradient(cta_rect.topLeft(), cta_rect.topRight())
+            if self._cta_hovered:
+                grad.setColorAt(0.0, accent.lighter(118))
+                grad.setColorAt(1.0, accent2.lighter(112))
+            else:
+                grad.setColorAt(0.0, accent)
+                grad.setColorAt(1.0, _blend(accent, accent2, 0.55))
+            p.setPen(QPen(QColor(255, 255, 255, 70 if self._cta_hovered else 35), 1.0))
+            p.setBrush(grad)
+            p.drawRoundedRect(cta_rect, 9.0, 9.0)
+            cfont = QFont("DejaVu Sans", 10 if not self.compact else 9, QFont.Weight.Bold)
+            p.setFont(cfont)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(cta_rect, Qt.AlignmentFlag.AlignCenter, tr["launch"])
+
+
+class CarouselStage(QWidget):
+    """3D Cover-Flow Carousel Stage hosting active + flanking TiltCardWidgets."""
+
+    index_changed = pyqtSignal(int)
+    launch_requested = pyqtSignal(object)
+
+    def __init__(self, *, lang: str = "es", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.lang = lang
+        self._ports: list[PortEntry] = []
+        self._cards: list[TiltCardWidget] = []
+        self._index = 0
+        self.setMinimumHeight(520)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        self._prev_btn = QPushButton("‹", self)
+        self._next_btn = QPushButton("›", self)
+        for btn in (self._prev_btn, self._next_btn):
+            btn.setFixedSize(44, 44)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                """
+                QPushButton {
+                    background: rgba(14, 20, 34, 195);
+                    color: #e6eefc;
+                    border: 1px solid rgba(255, 255, 255, 42);
+                    border-radius: 22px;
+                    font-size: 22px;
+                    font-weight: 600;
+                    padding-bottom: 3px;
+                }
+                QPushButton:hover {
+                    background: rgba(34, 52, 86, 230);
+                    border-color: rgba(245, 197, 66, 170);
+                    color: #ffffff;
+                }
+                """
+            )
+        self._prev_btn.clicked.connect(lambda: self.step(-1))
+        self._next_btn.clicked.connect(lambda: self.step(1))
+
+        self._empty_label = QLabel("", self)
+        self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_label.setStyleSheet("color: #8b9bb8; font-size: 15px;")
+        self._empty_label.hide()
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._tick)
+        self._anim_timer.start()
+
+    def set_lang(self, lang: str) -> None:
+        self.lang = "en"
+        for card in self._cards:
+            card.set_lang("en")
+        self._empty_label.setText(STRINGS["no_matches"])
+
+    def set_ports(self, ports: list[PortEntry], keep_id: str | None = None) -> None:
+        for card in self._cards:
+            card.deleteLater()
+        self._cards.clear()
+        self._ports = list(ports)
+        self._index = 0
+        if keep_id:
+            for i, item in enumerate(self._ports):
+                if item.id == keep_id:
+                    self._index = i
+                    break
+        for idx, port in enumerate(self._ports):
+            card = TiltCardWidget(port, lang=self.lang, compact=False, parent=self)
+            card.clicked.connect(lambda _p, i=idx: self._on_card_clicked(i))
+            card.launch_requested.connect(self.launch_requested.emit)
+            self._cards.append(card)
+        self._layout_cards()
+        self.index_changed.emit(self._index)
+
+    def active_port(self) -> PortEntry | None:
+        if 0 <= self._index < len(self._ports):
+            return self._ports[self._index]
+        return None
+
+    def active_card(self) -> TiltCardWidget | None:
+        if 0 <= self._index < len(self._cards):
+            return self._cards[self._index]
+        return None
+
+    def card_for_port(self, port_id: str) -> TiltCardWidget | None:
+        for c in self._cards:
+            if c.port.id == port_id:
+                return c
+        return None
+
+    def set_index(self, idx: int) -> None:
+        if not self._ports:
+            return
+        idx = idx % len(self._ports)
+        if idx != self._index:
+            self._index = idx
+            self._layout_cards()
+            self.index_changed.emit(self._index)
+
+    def step(self, delta: int) -> None:
+        if self._ports:
+            self.set_index(self._index + delta)
+
+    def _on_card_clicked(self, idx: int) -> None:
+        if idx != self._index:
+            self.set_index(idx)
+
+    def _tick(self) -> None:
+        for card in self._cards:
+            if card.isVisible():
+                card.tick_animation()
+
+    def resizeEvent(self, event) -> None:
+        self._layout_cards()
+        super().resizeEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta < 0:
+            self.step(1)
+        elif delta > 0:
+            self.step(-1)
+        event.accept()
+
+    def _layout_cards(self) -> None:
+        w, h = self.width(), self.height()
+        self._prev_btn.move(22, (h - self._prev_btn.height()) // 2)
+        self._next_btn.move(w - 22 - self._next_btn.width(), (h - self._next_btn.height()) // 2)
+        self._prev_btn.raise_()
+        self._next_btn.raise_()
+
+        if not self._cards:
+            self._prev_btn.hide()
+            self._next_btn.hide()
+            self._empty_label.setText(STRINGS["no_matches"])
+            self._empty_label.setGeometry(0, 0, w, h)
+            self._empty_label.show()
+            return
+
+        self._empty_label.hide()
+        show_arrows = len(self._cards) > 1
+        self._prev_btn.setVisible(show_arrows)
+        self._next_btn.setVisible(show_arrows)
+
+        cx = w // 2
+        cy = h // 2
+        n = len(self._cards)
+
+        # Compute signed circular offset relative to active index
+        positioned: list[tuple[int, int, TiltCardWidget]] = []
+        for idx, card in enumerate(self._cards):
+            rel = idx - self._index
+            if n > 2:
+                if rel > n // 2:
+                    rel -= n
+                elif rel < -(n // 2):
+                    rel += n
+            positioned.append((abs(rel), rel, card))
+
+        # Hide distant cards; paint furthest first so center card stays on top
+        for dist, rel, card in sorted(positioned, key=lambda item: -item[0]):
+            if dist > 2:
+                card.hide()
+                continue
+            if rel == 0:
+                cw, ch = 342, 492
+                dx = 0
+                dy = 0
+                yaw = 0.0
+            elif dist == 1:
+                cw, ch = 278, 404
+                dx = rel * 316
+                dy = 12
+                yaw = -15.0 * rel
+            else:
+                cw, ch = 226, 332
+                dx = rel * 288
+                dy = 26
+                yaw = -22.0 * (1 if rel > 0 else -1)
+
+            card.set_carousel_pose(focused=(rel == 0), base_yaw=yaw, size=QSize(cw, ch))
+            card.move(cx + dx - cw // 2, cy + dy - ch // 2)
+            card.show()
+            card.raise_()
+
+        self._prev_btn.raise_()
+        self._next_btn.raise_()
+
+
+class PS5RecompHubWindow(QMainWindow):
+    """Main Window for Cloudiny PS5RecompHub (Universal Windows Runner)."""
+
+    def __init__(self, *, offline_preview: bool = False) -> None:
+        super().__init__()
+        self._prefs = load_prefs()
+        self.lang = "en"
+        self._view_mode = str(self._prefs.get("view_mode", "carousel"))
+        self._all_ports: list[PortEntry] = []
+        self._filtered_ports: list[PortEntry] = []
+        self._grid_cards: list[TiltCardWidget] = []
+        self._active_worker: QThread | None = None
+        self._bg_accent = QColor("#1a75ff")
+        self._bg_accent2 = QColor("#f5c542")
+        self._target_accent = QColor("#1a75ff")
+        self._target_accent2 = QColor("#f5c542")
+        self._runtime_status: RuntimeStatus | None = None
+        self._child_procs: list[subprocess.Popen] = []
+
+        self.setWindowTitle(f"{APP_TITLE} — v{__version__}")
+        self.resize(1320, 820)
+        self.setMinimumSize(980, 680)
+        self._load_window_icon()
+
+        central = QWidget(self)
+        central.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCentralWidget(central)
+
+        root = QVBoxLayout(central)
+        root.setContentsMargins(24, 18, 24, 14)
+        root.setSpacing(10)
+
+        # ── Top Frosted Header Bar ───────────────────────────────────────────
+        top = QHBoxLayout()
+        top.setSpacing(12)
+
+        brand_box = QVBoxLayout()
+        brand_box.setSpacing(1)
+        self._brand_title = QLabel("PS5RecompHub")
+        self._brand_title.setStyleSheet(
+            "color: #f5f8ff; font-size: 18px; font-weight: 800; letter-spacing: 0.6px;"
+        )
+        self._brand_sub = QLabel("Cloudiny · Universal Windows Runner")
+        self._brand_sub.setStyleSheet("color: #889ab8; font-size: 11px; font-weight: 600;")
+        brand_box.addWidget(self._brand_title)
+        brand_box.addWidget(self._brand_sub)
+        top.addLayout(brand_box)
+
+        top.addSpacing(14)
+
+        self._search = QLineEdit()
+        self._search.setMinimumWidth(290)
+        self._search.setMaximumWidth(460)
+        self._search.setClearButtonEnabled(True)
+        self._search.setStyleSheet(
+            """
+            QLineEdit {
+                background: rgba(13, 19, 32, 215);
+                color: #f2f6ff;
+                border: 1px solid rgba(255, 255, 255, 36);
+                border-radius: 18px;
+                padding: 8px 16px;
+                font-size: 12.5px;
+            }
+            QLineEdit:focus {
+                border-color: rgba(245, 197, 66, 180);
+                background: rgba(16, 24, 42, 240);
+            }
+            """
+        )
+        self._search.textChanged.connect(self._apply_filter)
+        top.addWidget(self._search, 1)
+
+        top.addStretch(1)
+
+        self._local_btn = QPushButton()
+        self._local_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._local_btn.setStyleSheet(self._pill_btn_css(accent=True))
+        self._local_btn.clicked.connect(self._pick_local_appimage)
+        top.addWidget(self._local_btn)
+
+        self._view_btn = QPushButton()
+        self._view_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._view_btn.setStyleSheet(self._pill_btn_css())
+        self._view_btn.clicked.connect(self._toggle_view_mode)
+        top.addWidget(self._view_btn)
+
+        self._wsl_btn = QPushButton("● ...")
+        self._wsl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._wsl_btn.setStyleSheet(self._pill_btn_css())
+        self._wsl_btn.clicked.connect(self._on_wsl_badge_clicked)
+        top.addWidget(self._wsl_btn)
+
+        root.addLayout(top)
+
+        # ── Hero Eyebrow + Headline ──────────────────────────────────────────
+        hero_hdr = QVBoxLayout()
+        hero_hdr.setSpacing(2)
+        self._eyebrow = QLabel()
+        self._eyebrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._eyebrow.setStyleSheet(
+            "color: #d9b86c; font-size: 10.5px; font-weight: 700; letter-spacing: 2.2px;"
+        )
+        self._headline = QLabel()
+        self._headline.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._headline.setStyleSheet(
+            "color: #f6f8ff; font-size: 26px; font-weight: 700; letter-spacing: 0.4px;"
+        )
+        hero_hdr.addWidget(self._eyebrow)
+        hero_hdr.addWidget(self._headline)
+        root.addLayout(hero_hdr)
+
+        # ── Stacked Stage: 3D Carousel (0) / Grid View (1) ───────────────────
+        self._stack = QStackedWidget()
+        self._stack.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._carousel = CarouselStage(lang=self.lang, parent=self)
+        self._carousel.index_changed.connect(self._on_carousel_index_changed)
+        self._carousel.launch_requested.connect(self._launch_port)
+        self._stack.addWidget(self._carousel)
+
+        self._grid_scroll = QScrollArea()
+        self._grid_scroll.setWidgetResizable(True)
+        self._grid_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._grid_scroll.setStyleSheet(
+            """
+            QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }
+            QScrollBar:vertical {
+                background: rgba(10, 15, 26, 120);
+                width: 8px;
+                border-radius: 4px;
+                margin: 4px 2px;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(245, 197, 66, 130);
+                border-radius: 4px;
+                min-height: 28px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+            """
+        )
+        self._grid_container = QWidget()
+        self._grid_layout = QGridLayout(self._grid_container)
+        self._grid_layout.setSpacing(18)
+        self._grid_layout.setContentsMargins(12, 12, 12, 12)
+        self._grid_scroll.setWidget(self._grid_container)
+        self._stack.addWidget(self._grid_scroll)
+
+        root.addWidget(self._stack, 1)
+
+        # ── Pagination Dots + Active Port Summary ────────────────────────────
+        dots_row = QHBoxLayout()
+        dots_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dots_row.setSpacing(7)
+        self._dots_layout = dots_row
+        self._dots: list[QPushButton] = []
+        root.addLayout(dots_row)
+
+        self._summary_label = QLabel()
+        self._summary_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._summary_label.setWordWrap(True)
+        self._summary_label.setMaximumWidth(840)
+        self._summary_label.setStyleSheet("color: #9cb0cf; font-size: 12px;")
+        sum_wrap = QHBoxLayout()
+        sum_wrap.addStretch(1)
+        sum_wrap.addWidget(self._summary_label)
+        sum_wrap.addStretch(1)
+        root.addLayout(sum_wrap)
+
+        # ── Bottom Status & Legend Bar ───────────────────────────────────────
+        bottom = QHBoxLayout()
+        bottom.setSpacing(12)
+
+        self._status_label = QLabel()
+        self._status_label.setStyleSheet("color: #9bb0cf; font-size: 11.5px;")
+        bottom.addWidget(self._status_label, 1)
+
+        self._nav_hint = QLabel()
+        self._nav_hint.setStyleSheet("color: #6f82a3; font-size: 11px; font-weight: 600;")
+        bottom.addWidget(self._nav_hint)
+
+        self._site_btn = QPushButton("cloudiny.github.io ↗")
+        self._site_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._site_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #f5c542; border: none; font-size: 11.5px; font-weight: 700; }"
+            "QPushButton:hover { color: #ffe082; text-decoration: underline; }"
+        )
+        self._site_btn.clicked.connect(lambda: webbrowser.open(HUB_URL))
+        bottom.addWidget(self._site_btn)
+
+        root.addLayout(bottom)
+
+        # Smooth ambient glow interpolation timer (60 FPS)
+        self._bg_timer = QTimer(self)
+        self._bg_timer.setInterval(16)
+        self._bg_timer.timeout.connect(self._tick_ambient_bg)
+        self._bg_timer.start()
+
+        # Load bundled catalog immediately so first paint is instant
+        entries, _ = load_catalog(prefer_live=False)
+        self._set_catalog(entries)
+        self._apply_translations()
+        self._apply_view_mode()
+
+        if not offline_preview:
+            self._cat_loader = CatalogLoaderThread(self)
+            self._cat_loader.loaded.connect(self._on_live_catalog)
+            self._cat_loader.start()
+
+            self._status_probe = StatusProbeThread(self)
+            self._status_probe.probed.connect(self._on_runtime_probed)
+            self._status_probe.start()
+        else:
+            self._on_runtime_probed(
+                RuntimeStatus(
+                    is_windows=True,
+                    wsl_installed=True,
+                    distro_ready=True,
+                    sdk_ready=True,
+                    rootfs_bundled=True,
+                    sdk_bundled=True,
+                    detail=f"{DISTRO} + ps5-kit-v1 ready",
+                )
+            )
+
+    def _load_window_icon(self) -> None:
+        icon_p = Path(__file__).resolve().parent.parent / "assets" / "hub-icon.png"
+        if icon_p.is_file():
+            self.setWindowIcon(QIcon(str(icon_p)))
+
+    @staticmethod
+    def _pill_btn_css(*, accent: bool = False) -> str:
+        if accent:
+            return (
+                "QPushButton {"
+                "  background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #1d5cff, stop:1 #2f8cff);"
+                "  color: #ffffff; border: 1px solid rgba(255,255,255,55);"
+                "  border-radius: 16px; padding: 7px 14px; font-size: 12px; font-weight: 700;"
+                "}"
+                "QPushButton:hover {"
+                "  background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #2c6bff, stop:1 #459eff);"
+                "}"
+            )
+        return (
+            "QPushButton {"
+            "  background: rgba(15, 22, 38, 210); color: #dce7fa;"
+            "  border: 1px solid rgba(255,255,255,36); border-radius: 16px;"
+            "  padding: 7px 13px; font-size: 12px; font-weight: 600;"
+            "}"
+            "QPushButton:hover {"
+            "  background: rgba(28, 40, 66, 230); border-color: rgba(245,197,66,145); color: #ffffff;"
+            "}"
+        )
+
+    def _apply_translations(self) -> None:
+        tr = STRINGS
+        self._eyebrow.setText(tr["eyebrow"])
+        self._headline.setText(tr["headline"])
+        self._search.setPlaceholderText(tr["search_placeholder"])
+        self._local_btn.setText(tr["local_appimage"])
+        self._nav_hint.setText(tr["nav_hint"])
+        self._status_label.setText(tr["footer_ready"])
+        self._view_btn.setText(tr["view_grid"] if self._view_mode == "carousel" else tr["view_carousel"])
+        self._carousel.set_lang("en")
+        for card in self._grid_cards:
+            card.set_lang("en")
+        self._update_active_summary()
+        if self._runtime_status is not None:
+            self._render_wsl_badge(self._runtime_status)
+
+    def _apply_view_mode(self) -> None:
+        is_grid = self._view_mode == "grid"
+        self._stack.setCurrentIndex(1 if is_grid else 0)
+        for dot in self._dots:
+            dot.setVisible(not is_grid)
+        self._summary_label.setVisible(not is_grid)
+        self._apply_translations()
+
+    def _toggle_view_mode(self) -> None:
+        self._view_mode = "grid" if self._view_mode == "carousel" else "carousel"
+        save_prefs(view_mode=self._view_mode)
+        self._apply_view_mode()
+
+    def _on_live_catalog(self, entries: list[PortEntry], is_live: bool) -> None:
+        if entries and is_live:
+            active = self._carousel.active_port()
+            self._set_catalog(entries, keep_id=active.id if active else None)
+
+    def _set_catalog(self, entries: list[PortEntry], keep_id: str | None = None) -> None:
+        self._all_ports = list(entries)
+        self._apply_filter(keep_id=keep_id)
+
+    def _apply_filter(self, _text: str = "", *, keep_id: str | None = None) -> None:
+        self._filtered_ports = filter_ports(self._all_ports, self._search.text())
+        self._carousel.set_ports(self._filtered_ports, keep_id=keep_id)
+        self._rebuild_grid()
+        self._rebuild_dots()
+        self._update_active_summary()
+
+    def _rebuild_grid(self) -> None:
+        for card in self._grid_cards:
+            card.deleteLater()
+        self._grid_cards.clear()
+        cols = 4
+        for idx, port in enumerate(self._filtered_ports):
+            card = TiltCardWidget(port, lang=self.lang, compact=True, parent=self._grid_container)
+            card.launch_requested.connect(self._launch_port)
+            card.clicked.connect(lambda p: self._launch_port(p))
+            self._grid_layout.addWidget(card, idx // cols, idx % cols, Qt.AlignmentFlag.AlignCenter)
+            self._grid_cards.append(card)
+
+    def _rebuild_dots(self) -> None:
+        for dot in self._dots:
+            self._dots_layout.removeWidget(dot)
+            dot.deleteLater()
+        self._dots.clear()
+        for idx in range(len(self._filtered_ports)):
+            btn = QPushButton()
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, i=idx: self._carousel.set_index(i))
+            self._dots_layout.addWidget(btn)
+            self._dots.append(btn)
+        self._style_dots()
+
+    def _style_dots(self) -> None:
+        active_idx = self._carousel._index if self._filtered_ports else -1
+        for idx, dot in enumerate(self._dots):
+            if idx == active_idx:
+                dot.setFixedSize(28, 7)
+                dot.setStyleSheet(
+                    "QPushButton { background: #f5c542; border: none; border-radius: 3.5px; }"
+                )
+            else:
+                dot.setFixedSize(8, 7)
+                dot.setStyleSheet(
+                    "QPushButton { background: rgba(255,255,255,58); border: none; border-radius: 3.5px; }"
+                    "QPushButton:hover { background: rgba(255,255,255,140); }"
+                )
+            dot.setVisible(self._view_mode == "carousel")
+
+    def _on_carousel_index_changed(self, _idx: int) -> None:
+        self._style_dots()
+        self._update_active_summary()
+
+    def _update_active_summary(self) -> None:
+        port = self._carousel.active_port()
+        if port is None:
+            self._summary_label.setText("")
+            return
+        self._target_accent = _color(port.accent, "#1a75ff")
+        self._target_accent2 = _color(port.accent2, "#f5c542")
+        txt = port.summary_en or port.summary_es
+        self._summary_label.setText(txt)
+
+    def _tick_ambient_bg(self) -> None:
+        # Smoothly blend window backdrop glow towards active card's palette
+        if (
+            abs(self._bg_accent.red() - self._target_accent.red()) <= 1
+            and abs(self._bg_accent.green() - self._target_accent.green()) <= 1
+            and abs(self._bg_accent.blue() - self._target_accent.blue()) <= 1
+            and abs(self._bg_accent2.red() - self._target_accent2.red()) <= 1
+            and abs(self._bg_accent2.green() - self._target_accent2.green()) <= 1
+            and abs(self._bg_accent2.blue() - self._target_accent2.blue()) <= 1
+        ):
+            return
+        self._bg_accent = _blend(self._bg_accent, self._target_accent, 0.12)
+        self._bg_accent2 = _blend(self._bg_accent2, self._target_accent2, 0.12)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        rect = self.rect()
+
+        # Deep obsidian canvas
+        p.fillRect(rect, QColor("#060912"))
+
+        # Primary ambient radial bloom behind center carousel card
+        cx = rect.width() * 0.5
+        cy = rect.height() * 0.44
+        rad = max(rect.width(), rect.height()) * 0.58
+        g1 = QRadialGradient(QPointF(cx, cy), rad)
+        c1 = QColor(self._bg_accent)
+        c1.setAlpha(64)
+        c2 = QColor(self._bg_accent2)
+        c2.setAlpha(24)
+        g1.setColorAt(0.0, c1)
+        g1.setColorAt(0.42, c2)
+        g1.setColorAt(1.0, QColor(6, 9, 18, 0))
+        p.fillRect(rect, g1)
+
+        # Subtle top header hairline separator
+        p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+        p.drawLine(0, 72, rect.width(), 72)
+        p.end()
+
+    def _on_runtime_probed(self, status: RuntimeStatus) -> None:
+        self._runtime_status = status
+        self._render_wsl_badge(status)
+
+    def _render_wsl_badge(self, status: RuntimeStatus) -> None:
+        tr = STRINGS
+        if not status.is_windows:
+            dot, text = "#4da3ff", tr["linux_mode"]
+        elif status.distro_ready and status.sdk_ready:
+            dot, text = "#38d39f", tr["wsl_ready"]
+        elif status.wsl_installed:
+            dot, text = "#f5c542", tr["wsl_pending"]
+        else:
+            dot, text = "#ff6b6b", tr["wsl_missing"]
+        self._wsl_btn.setText(f"● {text}")
+        self._wsl_btn.setToolTip(status.detail)
+        self._wsl_btn.setStyleSheet(
+            f"QPushButton {{"
+            f"  background: rgba(13, 20, 34, 220); color: {dot};"
+            f"  border: 1px solid {dot}; border-radius: 16px;"
+            f"  padding: 7px 13px; font-size: 11.5px; font-weight: 700;"
+            f"}}"
+            f"QPushButton:hover {{ background: rgba(24, 34, 56, 235); }}"
+        )
+
+    def _on_wsl_badge_clicked(self) -> None:
+        if self._runtime_status is None or not self._runtime_status.is_windows:
+            return
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+        if self._runtime_status.distro_ready and self._runtime_status.sdk_ready:
+            QMessageBox.information(self, APP_NAME, self._runtime_status.detail)
+            return
+        tr = STRINGS
+        reply = QMessageBox.question(self, tr["prepare_wsl_title"], tr["prepare_wsl_msg"])
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        worker = PrepareRuntimeWorker(self)
+        worker.progress.connect(lambda p, m: self._status_label.setText(f"[{p}%] {m}"))
+        worker.finished_ok.connect(self._on_runtime_prepared)
+        worker.failed.connect(lambda err: self._on_launch_error(None, err))
+        self._active_worker = worker
+        worker.start()
+
+    def _on_runtime_prepared(self, msg: str) -> None:
+        self._status_label.setText(msg)
+        self._status_probe = StatusProbeThread(self)
+        self._status_probe.probed.connect(self._on_runtime_probed)
+        self._status_probe.start()
+
+    def _pick_local_appimage(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Linux PS5 Builder .AppImage",
+            str(Path.home()),
+            "Linux AppImage (*.AppImage *.appimage);;All Files (*)",
+        )
+        if path:
+            self._start_launch_worker(port=None, local_appimage=Path(path))
+
+    def _launch_port(self, port: PortEntry) -> None:
+        if port.release_soon or not port.repo:
+            return
+        self._start_launch_worker(port=port, local_appimage=None)
+
+    def _start_launch_worker(self, *, port: PortEntry | None, local_appimage: Path | None) -> None:
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+        pid = port.id if port else None
+        worker = LaunchPortWorker(port, local_appimage)
+        worker.progress.connect(lambda pct, msg, p=pid: self._on_launch_progress(p, pct, msg))
+        worker.ready_to_spawn.connect(lambda info, p=pid: self._on_ready_to_spawn(p, info))
+        worker.failed.connect(lambda err, p=pid: self._on_launch_error(p, err))
+        self._active_worker = worker
+        if pid:
+            self._set_port_busy(pid, 4, STRINGS["launching"])
+        else:
+            self._status_label.setText(STRINGS["launching"])
+        worker.start()
+
+    def _set_port_busy(self, port_id: str | None, pct: int | None, msg: str = "") -> None:
+        if not port_id:
+            return
+        c = self._carousel.card_for_port(port_id)
+        if c is not None:
+            c.set_busy(pct, msg)
+        for gc in self._grid_cards:
+            if gc.port.id == port_id:
+                gc.set_busy(pct, msg)
+
+    def _on_launch_progress(self, port_id: str | None, pct: int, msg: str) -> None:
+        self._status_label.setText(f"[{pct}%] {msg}")
+        self._set_port_busy(port_id, pct, msg)
+
+    def _on_ready_to_spawn(self, port_id: str | None, info: dict[str, Any]) -> None:
+        self._set_port_busy(port_id, None)
+        mode = info.get("mode")
+        if mode == "windows_bridge":
+            cmd = [
+                sys.executable,
+                "-m",
+                "hub.launch_port",
+                "--win-root",
+                str(info["win_root"]),
+                "--linux-root",
+                str(info["linux_root"]),
+            ]
+        else:
+            cmd = [str(info["appimage"])]
+
+        proc = subprocess.Popen(cmd, shell=False)
+        self._child_procs.append(proc)
+        self._status_label.setText(f"Launched {Path(info['appimage']).name} ({info.get('tag', '')})")
+        # Refresh WSL badge after successful first-time provisioning
+        self._status_probe = StatusProbeThread(self)
+        self._status_probe.probed.connect(self._on_runtime_probed)
+        self._status_probe.start()
+
+    def _on_launch_error(self, port_id: str | None, err: str) -> None:
+        self._set_port_busy(port_id, None)
+        self._status_label.setText(f"Error: {err}")
+        QMessageBox.critical(self, STRINGS["error_title"], err)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._search.hasFocus():
+            if event.key() == Qt.Key.Key_Escape:
+                self._search.clearFocus()
+            else:
+                super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key.Key_Left and self._view_mode == "carousel":
+            self._carousel.step(-1)
+        elif event.key() == Qt.Key.Key_Right and self._view_mode == "carousel":
+            self._carousel.step(1)
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._view_mode == "carousel":
+            port = self._carousel.active_port()
+            if port is not None:
+                self._launch_port(port)
+        elif event.key() == Qt.Key.Key_G:
+            self._toggle_view_mode()
+        elif event.key() == Qt.Key.Key_F and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._search.setFocus()
+        else:
+            super().keyPressEvent(event)
+
+
+def launch_hub(argv: list[str] | None = None, *, offline_preview: bool = False) -> int:
+    app = QApplication.instance() or QApplication(argv or sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(__version__)
+    win = PS5RecompHubWindow(offline_preview=offline_preview)
+    win.show()
+    return int(app.exec())
