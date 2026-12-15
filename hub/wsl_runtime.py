@@ -325,7 +325,7 @@ def ensure_shared_sdk(progress: ProgressCb | None = None, base_root: Path | None
     distro = ensure_universal_distro(progress, base_root=base_root)
     check_script = (
         f"test -x {SHARED_SDK_LINUX_DIR}/tools/bin/clang "
-        f"&& test -d {SHARED_SDK_LINUX_DIR}/ps5-sdk "
+        f"&& test -d {SHARED_SDK_LINUX_DIR}/kit "
         f"&& test -f {SHARED_SDK_LINUX_DIR}/.ps5-kit-digest "
         f"&& cat {SHARED_SDK_LINUX_DIR}/.ps5-kit-digest"
     )
