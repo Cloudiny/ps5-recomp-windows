@@ -669,13 +669,9 @@ class TiltCardWidget(QWidget):
 
         fg_pos = self._to_card_fg_pos(pos)
         new_cta = self._cta_btn_rect.contains(fg_pos)
-        new_cov = self._cover_btn_rect.contains(fg_pos)
         if new_cta != self._cta_hovered:
             self._cta_hovered = new_cta
             self._fg_cache = None
-            self.update()
-        if new_cov != self._cover_hovered:
-            self._cover_hovered = new_cov
             self.update()
         super().mouseMoveEvent(event)
 
@@ -699,10 +695,6 @@ class TiltCardWidget(QWidget):
             fg_pos = card_pos - self._last_par
             self._press_pos = pos if self._card_rect().contains(card_pos) else None
             self._drag_swiped = False
-            if (self._focused or self.compact) and self._cover_btn_rect.contains(fg_pos):
-                self._press_pos = None
-                self._pick_custom_cover()
-                return
             if (self._focused or self.compact) and self._cta_btn_rect.contains(fg_pos):
                 self._press_pos = None
                 self.launch_requested.emit(self.port)
@@ -1283,7 +1275,7 @@ class TiltCardWidget(QWidget):
         p.drawPixmap(fg_dest, fg_pm, QRectF(fg_pm.rect()))
 
         self._cta_btn_rect = self._cta_local_rect.translated(card.topLeft())
-        self._cover_btn_rect = QRectF(card.right() - 42.0, card.top() + 12.0, 30.0, 30.0)
+        self._cover_btn_rect = QRectF()
         self._video_tile_rect = (
             self._video_tile_local_rect.translated(card.topLeft())
             if not self._video_tile_local_rect.isNull()
@@ -1313,16 +1305,6 @@ class TiltCardWidget(QWidget):
                 Qt.AlignmentFlag.AlignCenter,
                 QFontMetrics(bfont).elidedText(label, Qt.TextElideMode.ElideRight, int(cta_r.width() - 12)),
             )
-
-        # Hover-only top-right custom cover button
-        if self._hovered and (self._focused or self.compact):
-            cb_r = self._cover_btn_rect.translated(par_x, par_y)
-            p.setBrush(QColor(12, 16, 26, 225 if self._cover_hovered else 200))
-            p.setPen(QPen(accent2 if self._cover_hovered else QColor(255, 255, 255, 110), 1.1))
-            p.drawRoundedRect(cb_r, 8.0, 8.0)
-            p.setPen(QColor("#ffffff"))
-            p.setFont(QFont("DejaVu Sans", 11))
-            p.drawText(cb_r, Qt.AlignmentFlag.AlignCenter, "🖼")
 
         # Subtle side-card dimming when unfocused
         if not self._focused and not self.compact:
@@ -2644,12 +2626,6 @@ class PS5RecompHubWindow(QMainWindow):
         for gc in self._grid_cards:
             if gc.port.id == port_id:
                 gc.reload_cover()
-        ws_port = self._workspace.current_port()
-        if ws_port is not None and ws_port.id == port_id:
-            cover = get_custom_cover(port_id)
-            cover_str = str(cover) if cover else ""
-            if self._workspace._cover_path_edit.text().strip() != cover_str:
-                self._workspace.set_artwork_cover_path(cover)
 
     def _toggle_fullscreen(self) -> None:
         if self.isFullScreen():

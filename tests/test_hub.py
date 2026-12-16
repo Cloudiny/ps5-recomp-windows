@@ -708,16 +708,14 @@ def test_tilt_card_3d_parallax_hit_testing_and_release_guard(
             assert not card.grab().isNull()
 
             assert not card._cta_btn_rect.isNull()
-            assert not card._cover_btn_rect.isNull()
+            assert card._cover_btn_rect.isNull()  # Direct card cover button removed (managed in Artwork tab)
             assert not card._video_tile_rect.isNull()
 
-            # 1. Visibly projected centers of CTA, Cover, and Video tile must hit accurately
+            # 1. Visibly projected centers of CTA and Video tile must hit accurately
             vis_cta = card._last_tf.map(card._cta_btn_rect.center() + card._last_par)
-            vis_cov = card._last_tf.map(card._cover_btn_rect.center() + card._last_par)
             vis_vid = card._last_tf.map(card._video_tile_rect.center() + card._last_par)
 
             assert card._cta_btn_rect.contains(card._to_card_fg_pos(vis_cta))
-            assert card._cover_btn_rect.contains(card._to_card_fg_pos(vis_cov))
             assert card._video_tile_rect.contains(card._to_card_fg_pos(vis_vid))
 
             # Pressing CTA + releasing must emit launch_requested and NOT clicked
@@ -726,14 +724,6 @@ def test_tilt_card_3d_parallax_hit_testing_and_release_guard(
             card.mousePressEvent(_make_ev(QEvent.Type.MouseButtonPress, vis_cta))
             card.mouseReleaseEvent(_make_ev(QEvent.Type.MouseButtonRelease, vis_cta))
             assert len(launched) == 1
-            assert clicked == []
-
-            # Pressing Cover + releasing must invoke _pick_custom_cover and NOT clicked
-            covers.clear()
-            clicked.clear()
-            card.mousePressEvent(_make_ev(QEvent.Type.MouseButtonPress, vis_cov))
-            card.mouseReleaseEvent(_make_ev(QEvent.Type.MouseButtonRelease, vis_cov))
-            assert covers == [True]
             assert clicked == []
 
             # Pressing Video tile + releasing must emit video_requested and NOT clicked
@@ -1276,16 +1266,9 @@ def test_runtime_probe_forwarded_to_workspace_and_no_double_preview_render(
         monkeypatch.setattr(gw, "render_preview_pixmap", _counting_render)
         win._workspace._apply_artwork_cover()
         app.processEvents()
-        # _apply_artwork_cover emits cover_updated -> _on_port_cover_changed must NOT re-render preview!
+        # _apply_artwork_cover emits cover_updated -> _on_port_cover_changed reloads carousel card without re-rendering preview!
         assert render_calls["count"] == 0
-
-        # Updating cover externally from Home should render the 3 previews exactly ONCE (3 calls, not 6)
-        cover_png2 = tmp_path / "cover2.png"
-        Image.new("RGBA", (400, 600), (220, 80, 40, 255)).save(cover_png2, format="PNG")
-        from hub.catalog import set_custom_cover
-        set_custom_cover("fefw", cover_png2)
-        win._on_port_cover_changed("fefw")
-        app.processEvents()
-        assert render_calls["count"] == 3
+        card = win._carousel.card_for_port("fefw")
+        assert card is not None and card._cover_pixmap is not None and not card._cover_pixmap.isNull()
     finally:
         win.close()

@@ -407,11 +407,12 @@ def _parse_list_lines(lines: list[str]) -> list[tuple[str, bool, int | None]]:
 
 
 def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | None]]:
-    """List directory entries as ``(name, is_dir, size_or_none)`` via CWD verification + MLSD -> LIST -> NLST.
+    """List directory entries as ``(name, is_dir, size_or_none)`` via CWD verification + LIST -> MLSD -> NLST.
 
-    PS5 ``ftpsrv`` / ``etaHEN`` FTP servers often ignore a non-existent path argument
-    on ``LIST <missing_dir>`` and return the root ``/`` directory listing instead.
-    Always verify ``CWD remote_dir`` first and return ``[]`` if the directory does not exist.
+    PS5 ``ftpsrv`` / ``etaHEN`` FTP servers have two quirks handled here:
+    1. ``LIST <missing_dir>`` can ignore a missing path argument and return ``/`` unless ``CWD`` succeeds first.
+    2. ``/data`` is a symlink to ``/user/data`` on PS5, so ``PWD`` after ``CWD /data/...`` returns ``/user/data/...``.
+    3. ``LIST`` in the verified working directory is reliable across all PS5 FTP servers, whereas ``MLSD`` is often unsupported or buggy.
     """
     target = posixpath.normpath(remote_dir)
     try:
@@ -421,15 +422,22 @@ def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | 
     if hasattr(ftp, "pwd"):
         try:
             cur = posixpath.normpath(str(ftp.pwd() or ""))
-            if cur and cur != target:
+            if target != "/" and cur == "/":
                 return []
         except (*ftplib.all_errors, OSError):
             pass
 
+    lines: list[str] = []
+    try:
+        ftp.retrlines("LIST", lines.append)
+        return _parse_list_lines(lines)
+    except (*ftplib.all_errors, OSError):
+        pass
+
     if hasattr(ftp, "mlsd"):
         try:
             out: list[tuple[str, bool, int | None]] = []
-            for name, facts in ftp.mlsd(target):
+            for name, facts in ftp.mlsd():
                 if not name or name in (".", ".."):
                     continue
                 ftype = str(facts.get("type", "")).lower()
@@ -440,19 +448,12 @@ def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | 
                 sz = int(raw_sz) if (not is_dir and raw_sz is not None and str(raw_sz).isdigit()) else None
                 out.append((name, is_dir, sz))
             return out
-        except ftplib.error_perm:
+        except (*ftplib.all_errors, OSError):
             pass
 
-    lines: list[str] = []
     try:
-        ftp.retrlines(f"LIST {target}", lines.append)
-        return _parse_list_lines(lines)
-    except ftplib.error_perm:
-        pass
-
-    try:
-        names = ftp.nlst(target)
-    except ftplib.error_perm:
+        names = ftp.nlst()
+    except (*ftplib.all_errors, OSError):
         return []
     fallback: list[tuple[str, bool, int | None]] = []
     for raw_name in names:

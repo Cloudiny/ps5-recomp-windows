@@ -27,6 +27,9 @@ ARTWORK_SPECS: dict[str, tuple[int, int]] = {
     "pic0.png": (1920, 1080),
     "pic1.png": (1920, 1080),
 }
+HUB_CARD_SIZE: tuple[int, int] = (600, 900)
+HUB_CARD_FILENAME = "hub_card.png"
+SOURCE_COVER_FILENAME = "source_cover.png"
 
 OBSIDIAN_BG_RGB: tuple[int, int, int] = (7, 11, 20)  # #070b14
 _OBSIDIAN_BG_RGBA: tuple[int, int, int, int] = (*OBSIDIAN_BG_RGB, 255)
@@ -58,6 +61,12 @@ class CoverFrameOptions:
 def staged_artwork_dir(port_id: str) -> Path:
     """Return the Hub's staged PS5 artwork directory for *port_id*."""
     return data_home() / "artwork" / port_id
+
+
+def source_cover_path(port_id: str) -> Path | None:
+    """Return the preserved uncropped source cover for *port_id* if present."""
+    p = staged_artwork_dir(port_id) / SOURCE_COVER_FILENAME
+    return p if p.is_file() else None
 
 
 def fetch_cover_from_url(
@@ -362,7 +371,19 @@ def generate_unified_artwork(
                 _copy_atomic(src_file, mirror_dir / filename)
 
     if resolved_port_id and update_hub_cover:
-        set_custom_cover(resolved_port_id, cover_file)
+        source_dest = resolved_out_dir / SOURCE_COVER_FILENAME
+        if cover_file.resolve() != (resolved_out_dir / HUB_CARD_FILENAME).resolve():
+            if cover_file.resolve() != source_dest.resolve():
+                _copy_atomic(cover_file, source_dest)
+        hub_card_frame = _compose_frame(
+            src_rgba,
+            HUB_CARD_SIZE,
+            options=options,
+            icon_boost=False,
+        )
+        hub_card_dest = resolved_out_dir / HUB_CARD_FILENAME
+        _write_rgb_png_atomic(hub_card_frame, hub_card_dest)
+        set_custom_cover(resolved_port_id, hub_card_dest)
 
     return written
 

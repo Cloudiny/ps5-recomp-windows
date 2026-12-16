@@ -5,11 +5,12 @@
 from __future__ import annotations
 
 import ftplib
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QPointF, Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import QPointF, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QKeyEvent, QPainter, QPixmap, QRadialGradient
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -48,6 +49,7 @@ from hub.artwork import (
     clear_port_cover,
     fetch_cover_from_url,
     render_preview_pixmap,
+    source_cover_path,
     staged_artwork_dir,
 )
 from hub.catalog import (
@@ -523,6 +525,8 @@ class GameWorkspaceWidget(QWidget):
         self._mods_browser.stage_folder_requested.connect(self._stage_mod_folder)
         self._mods_browser.stage_archive_requested.connect(self._stage_mod_archive)
         self._mods_browser.upload_staged_requested.connect(self._upload_staged_mod)
+        self._mods_browser.push_queue_requested.connect(self._push_all_staged_mods)
+        self._mods_browser.remove_staged_requested.connect(self._remove_staged_mod)
         self._mods_browser.refresh_remote_requested.connect(self._refresh_remote_mods)
         self._mods_browser.delete_remote_requested.connect(self._delete_remote_mod_by_name)
         lay.addWidget(self._mods_browser, 1)
@@ -691,6 +695,15 @@ class GameWorkspaceWidget(QWidget):
 
         lay.addWidget(prev_box, 1)
 
+        self._artwork_banner = QLabel("", page)
+        self._artwork_banner.setVisible(False)
+        self._artwork_banner.setStyleSheet(
+            "background: rgba(16, 185, 129, 44); color: #a7f3d0;"
+            "border: 1px solid rgba(52, 211, 153, 185); border-radius: 10px;"
+            "padding: 8px 14px; font-size: 12.5px; font-weight: 800;"
+        )
+        lay.addWidget(self._artwork_banner)
+
         art_btns = QHBoxLayout()
         self._apply_artwork_btn = QPushButton("Generate && Apply to Hub", page)
         self._apply_artwork_btn.clicked.connect(self._apply_artwork_cover)
@@ -748,6 +761,9 @@ class GameWorkspaceWidget(QWidget):
         )
         self._refresh_ps5_target_badge()
         self._mods_browser.set_has_ps5(bool(self._ps5_cfg.host))
+        if self._port is not None:
+            slug = resolve_data_slug(self._port, self._port_config)
+            self._mods_browser.set_remote_mods_path_label(f"{self._ps5_cfg.storage_root}/{slug}/mods/")
 
     def is_mods_tab_visible(self) -> bool:
         return self._tab_bar.is_tab_visible("mods")
@@ -800,7 +816,10 @@ class GameWorkspaceWidget(QWidget):
             accent=port.accent,
             has_ps5=bool(self._ps5_cfg.host),
         )
+        slug = resolve_data_slug(port, self._port_config)
+        self._mods_browser.set_remote_mods_path_label(f"{self._ps5_cfg.storage_root}/{slug}/mods/")
         self._mods_browser.set_remote_mods([])
+        self._artwork_banner.setVisible(False)
 
         self._loading_port = True
         try:
@@ -812,7 +831,7 @@ class GameWorkspaceWidget(QWidget):
             self._out_edit.setPlaceholderText(str(default_output_root() / port.id))
             self._out_edit.setText(saved_out)
 
-            custom_cover = get_custom_cover(port.id)
+            custom_cover = source_cover_path(port.id) or get_custom_cover(port.id)
             self._cover_path_edit.setText(str(custom_cover) if custom_cover else "")
         finally:
             self._loading_port = False
@@ -822,6 +841,9 @@ class GameWorkspaceWidget(QWidget):
         self._progress_bar.reset()
         self._refresh_ps5_target_badge()
         self._mods_browser.set_has_ps5(bool(self._ps5_cfg.host))
+        if self._port is not None:
+            slug = resolve_data_slug(self._port, self._port_config)
+            self._mods_browser.set_remote_mods_path_label(f"{self._ps5_cfg.storage_root}/{slug}/mods/")
         self.set_current_tab("build")
         self.update()
 
@@ -1232,6 +1254,48 @@ class GameWorkspaceWidget(QWidget):
             write=True,
         )
 
+    def _push_all_staged_mods(self) -> None:
+        if self._port is None:
+            return
+        if not self._ps5_cfg.host:
+            self._mods_browser.set_status_text("Configure PS5 IP via PS5 Setup... first.")
+            return
+        staged_list = list_staged_mods(self._port.id)
+        if not staged_list:
+            self._mods_browser.set_status_text("No local mods queued to push.")
+            return
+        slug = resolve_data_slug(self._port, self._port_config)
+        self._mods_browser.set_status_text(f"Pushing {len(staged_list)} queued mod(s) to PS5...")
+
+        def _do_push(cb: Callable[[str], None]) -> int:
+            total_files = 0
+            for m in staged_list:
+                cb(f"Uploading '{m.name}' to PS5 ({self._ps5_cfg.storage_root})...")
+                uploaded = upload_mod_folder(
+                    self._ps5_cfg, slug, m.path, m.name, progress_cb=cb, ftp_factory=self._ftp_factory
+                )
+                total_files += len(uploaded)
+            return total_files
+
+        self._run_task(
+            _do_push,
+            on_ok=lambda total: (
+                self._mods_browser.set_status_text(f"Pushed {len(staged_list)} mod(s) ({total} files) to PS5."),
+                self._refresh_remote_mods(),
+            ),
+            on_err=lambda e: self._mods_browser.set_status_text(f"Push queue failed: {e}"),
+            on_msg=self._mods_browser.set_status_text,
+            write=True,
+        )
+
+    def _remove_staged_mod(self, mod: StagedMod) -> None:
+        if self._port is None:
+            return
+        if mod.path.exists():
+            shutil.rmtree(mod.path, ignore_errors=True)
+        self._mods_browser.set_status_text(f"Removed '{mod.name}' from local queue.")
+        self._refresh_staged_mods_list()
+
     def _refresh_remote_mods(self) -> None:
         if self._port is None or not self._ps5_cfg.host:
             self._mods_browser.set_remote_mods([])
@@ -1510,7 +1574,12 @@ class GameWorkspaceWidget(QWidget):
             self._artwork_status_lbl.setText(f"Artwork error: {exc}")
             QMessageBox.warning(self, "Artwork Error", str(exc))
             return
-        self._artwork_status_lbl.setText(f"Generated {len(written)} 24-bit RGB PNGs & synced Hub cover.")
+        msg = f"✓ Applied to Hub & generated {len(written)} 24-bit RGB PS5 PNGs ({opts.fit_mode} framing)!"
+        self._artwork_status_lbl.setText(msg)
+        self._artwork_banner.setText(msg)
+        self._artwork_banner.setVisible(True)
+        self._apply_artwork_btn.setText("✓ Applied to Hub!")
+        QTimer.singleShot(2500, lambda: self._apply_artwork_btn.setText("Generate && Apply to Hub"))
         self.cover_updated.emit(self._port.id)
 
     def _reset_artwork_cover(self) -> None:
@@ -1520,6 +1589,8 @@ class GameWorkspaceWidget(QWidget):
         self._cover_path_edit.clear()
         self.refresh_artwork_preview()
         self._artwork_status_lbl.setText("Reset to default Hub cover.")
+        self._artwork_banner.setText("✓ Reset to default Hub cover.")
+        self._artwork_banner.setVisible(True)
         self.cover_updated.emit(self._port.id)
 
     def _deploy_artwork_to_ps5(self) -> None:
@@ -1548,7 +1619,11 @@ class GameWorkspaceWidget(QWidget):
             lambda cb: deploy_appmeta(
                 self._ps5_cfg, port.title_id, art_dir, progress_cb=cb, ftp_factory=self._ftp_factory
             ),
-            on_ok=lambda files: self._artwork_status_lbl.setText(f"Deployed {len(files)} artwork files to PS5."),
+            on_ok=lambda files: (
+                self._artwork_status_lbl.setText(f"✓ Deployed {len(files)} artwork files to PS5!"),
+                self._artwork_banner.setText(f"✓ Deployed {len(files)} artwork files to PS5 ({port.title_id})!"),
+                self._artwork_banner.setVisible(True),
+            ),
             on_err=lambda e: self._artwork_status_lbl.setText(f"Artwork deploy failed: {e}"),
             write=True,
         )

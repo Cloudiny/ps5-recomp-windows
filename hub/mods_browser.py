@@ -541,6 +541,8 @@ class ModsBrowserWidget(QWidget):
     stage_folder_requested = pyqtSignal()
     stage_archive_requested = pyqtSignal()
     upload_staged_requested = pyqtSignal(object)  # StagedMod
+    push_queue_requested = pyqtSignal()
+    remove_staged_requested = pyqtSignal(object)  # StagedMod
     refresh_remote_requested = pyqtSignal()
     delete_remote_requested = pyqtSignal(str)  # mod_name
 
@@ -555,6 +557,11 @@ class ModsBrowserWidget(QWidget):
         self._active_category = "all"
         self._cards: list[GameBananaModCard] = []
         self._cards_by_thumb: dict[str, list[GameBananaModCard]] = {}
+        self._remote_entries: list[dict[str, Any]] = []
+        self._staged_entries: list[StagedMod] = []
+        self._remote_rows: list[QWidget] = []
+        self._staged_rows: list[QWidget] = []
+        self._remote_mods_path = "/data/mods/"
         self._search_worker: _WorkerThread | None = None
         self._thumb_worker: _ThumbBatchWorker | None = None
         self._session_id = 0
@@ -663,39 +670,89 @@ class ModsBrowserWidget(QWidget):
 
     def _build_your_mods_page(self) -> QWidget:
         page = QWidget(self)
-        cols = QHBoxLayout(page)
-        cols.setContentsMargins(0, 2, 0, 0)
-        cols.setSpacing(10)
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 4, 0, 0)
+        lay.setSpacing(10)
 
-        local_box = QGroupBox("Local Staged RomFS Mods", page)
-        l_lay = QVBoxLayout(local_box)
-        l_btns = QHBoxLayout()
-        self.stage_dir_btn = QPushButton("Stage Folder...", local_box)
-        self.stage_dir_btn.clicked.connect(self.stage_folder_requested.emit)
-        self.stage_arc_btn = QPushButton("Stage .zip / .7z...", local_box)
+        # Clean top toolbar matching the sleek stacked Your Mods design
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.stage_arc_btn = QPushButton("Install .zip / .7z", page)
+        self.stage_arc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stage_arc_btn.clicked.connect(self.stage_archive_requested.emit)
-        l_btns.addWidget(self.stage_dir_btn)
-        l_btns.addWidget(self.stage_arc_btn)
-        l_lay.addLayout(l_btns)
-
-        self.staged_list = QListWidget(local_box)
-        l_lay.addWidget(self.staged_list, 1)
-        self.upload_staged_btn = QPushButton("Upload Selected to PS5", local_box)
-        self.upload_staged_btn.clicked.connect(self._emit_upload_selected)
-        l_lay.addWidget(self.upload_staged_btn)
-        cols.addWidget(local_box, 1)
-
-        remote_box = QGroupBox("Installed PS5 Mods", page)
-        r_lay = QVBoxLayout(remote_box)
-        self.refresh_remote_btn = QPushButton("Refresh PS5 Mods", remote_box)
+        self.stage_dir_btn = QPushButton("Install folder", page)
+        self.stage_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stage_dir_btn.clicked.connect(self.stage_folder_requested.emit)
+        self.refresh_remote_btn = QPushButton("Refresh PS5", page)
+        self.refresh_remote_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refresh_remote_btn.setStyleSheet(
+            "QPushButton { background: #38bdf8; color: #061423; border: 1px solid #38bdf8;"
+            "  border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 800; }"
+            "QPushButton:hover { background: #7dd3fc; border-color: #ffffff; }"
+        )
         self.refresh_remote_btn.clicked.connect(self.refresh_remote_requested.emit)
-        r_lay.addWidget(self.refresh_remote_btn)
-        self.remote_list = QListWidget(remote_box)
-        r_lay.addWidget(self.remote_list, 1)
-        self.delete_remote_btn = QPushButton("Delete Selected from PS5", remote_box)
-        self.delete_remote_btn.clicked.connect(self._emit_delete_remote)
-        r_lay.addWidget(self.delete_remote_btn)
-        cols.addWidget(remote_box, 1)
+        self.push_queue_btn = QPushButton("▲  Push Queue to PS5", page)
+        self.push_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.push_queue_btn.clicked.connect(self.push_queue_requested.emit)
+
+        bar.addWidget(self.stage_arc_btn)
+        bar.addWidget(self.stage_dir_btn)
+        bar.addWidget(self.refresh_remote_btn)
+        bar.addStretch(1)
+        bar.addWidget(self.push_queue_btn)
+        lay.addLayout(bar)
+
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }")
+
+        host = QWidget(scroll)
+        host_lay = QVBoxLayout(host)
+        host_lay.setContentsMargins(0, 2, 4, 4)
+        host_lay.setSpacing(12)
+
+        card_css = (
+            "QFrame#modsPanelCard { background: rgba(11, 18, 32, 228); border: 1px solid rgba(255, 255, 255, 24);"
+            "  border-radius: 14px; }"
+        )
+
+        # Card 1: Installed on PS5
+        self._ps5_card = QFrame(host)
+        self._ps5_card.setObjectName("modsPanelCard")
+        self._ps5_card.setStyleSheet(card_css)
+        ps5_lay = QVBoxLayout(self._ps5_card)
+        ps5_lay.setContentsMargins(16, 14, 16, 14)
+        ps5_lay.setSpacing(8)
+        self._ps5_card_hdr = QLabel(f"Installed on PS5 ({self._remote_mods_path})", self._ps5_card)
+        self._ps5_card_hdr.setStyleSheet("color: #f3f7ff; font-size: 14px; font-weight: 800; background: transparent;")
+        ps5_lay.addWidget(self._ps5_card_hdr)
+        self._ps5_rows_lay = QVBoxLayout()
+        self._ps5_rows_lay.setSpacing(6)
+        ps5_lay.addLayout(self._ps5_rows_lay)
+        host_lay.addWidget(self._ps5_card)
+
+        # Card 2: Local Queue Ready to Push
+        self._local_card = QFrame(host)
+        self._local_card.setObjectName("modsPanelCard")
+        self._local_card.setStyleSheet(card_css)
+        loc_lay = QVBoxLayout(self._local_card)
+        loc_lay.setContentsMargins(16, 14, 16, 14)
+        loc_lay.setSpacing(8)
+        loc_hdr = QLabel("Local Queue Ready to Push", self._local_card)
+        loc_hdr.setStyleSheet("color: #f3f7ff; font-size: 14px; font-weight: 800; background: transparent;")
+        loc_lay.addWidget(loc_hdr)
+        self._local_rows_lay = QVBoxLayout()
+        self._local_rows_lay.setSpacing(6)
+        loc_lay.addLayout(self._local_rows_lay)
+        host_lay.addWidget(self._local_card)
+
+        host_lay.addStretch(1)
+        scroll.setWidget(host)
+        lay.addWidget(scroll, 1)
+
+        self._rebuild_remote_rows()
+        self._rebuild_staged_rows()
         return page
 
     def _apply_accent_styles(self) -> None:
@@ -703,11 +760,13 @@ class ModsBrowserWidget(QWidget):
         hx = c.name() if c.isValid() else "#10b981"
         self._eyebrow_lbl.setStyleSheet(f"color: {hx}; font-size: 11px; font-style: italic; font-weight: 700;")
         self.status_lbl.setStyleSheet(f"color: {hx}; font-size: 12px; font-weight: 700;")
-        self.search_btn.setStyleSheet(
+        primary_css = (
             f"QPushButton {{ background: {hx}; color: #07131e; border: 1px solid {hx};"
             "  border-radius: 9px; padding: 7px 16px; font-size: 12px; font-weight: 800; }"
             "QPushButton:hover { border-color: #ffffff; }"
         )
+        self.search_btn.setStyleSheet(primary_css)
+        self.push_queue_btn.setStyleSheet(primary_css)
         tab_css = (
             "QPushButton { background: rgba(16, 24, 42, 180); color: #9ab0d1;"
             "  border: 1px solid rgba(255,255,255,26); border-radius: 9px; padding: 6px 14px; font-weight: 700; }"
@@ -730,6 +789,10 @@ class ModsBrowserWidget(QWidget):
         self._sub_stack.setCurrentIndex(idx)
         self._browse_tab_btn.setChecked(idx == 0)
         self._yours_tab_btn.setChecked(idx == 1)
+
+    def set_remote_mods_path_label(self, remote_path: str) -> None:
+        self._remote_mods_path = remote_path
+        self._ps5_card_hdr.setText(f"Installed on PS5 ({remote_path})")
 
     def configure_port(self, *, game_id: int, port_name: str, accent: str, has_ps5: bool) -> None:
         self._session_id += 1
@@ -760,23 +823,101 @@ class ModsBrowserWidget(QWidget):
         self.status_lbl.setText(text)
 
     def set_staged_mods(self, mods: list[StagedMod]) -> None:
-        self.staged_list.clear()
-        for mod in mods:
-            item = QListWidgetItem(f"{mod.name} ({mod.file_count} files, {mod.total_bytes // 1024} KiB)")
-            item.setData(Qt.ItemDataRole.UserRole, mod)
-            self.staged_list.addItem(item)
+        self._staged_entries = list(mods)
+        self._rebuild_staged_rows()
         self._update_your_mods_badge()
 
     def set_remote_mods(self, entries: list[dict[str, Any]]) -> None:
-        self.remote_list.clear()
-        for entry in entries:
-            item = QListWidgetItem(str(entry["name"]))
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self.remote_list.addItem(item)
+        self._remote_entries = list(entries)
+        self._rebuild_remote_rows()
         self._update_your_mods_badge()
 
+    def remote_mod_rows(self) -> list[QWidget]:
+        return list(self._remote_rows)
+
+    def staged_mod_rows(self) -> list[QWidget]:
+        return list(self._staged_rows)
+
+    @staticmethod
+    def _clear_vbox(lay: QVBoxLayout) -> None:
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def _rebuild_remote_rows(self) -> None:
+        self._clear_vbox(self._ps5_rows_lay)
+        self._remote_rows.clear()
+        if not self._remote_entries:
+            empty = QLabel("No mods installed on PS5 yet, or PS5 not connected.", self._ps5_card)
+            empty.setStyleSheet("color: #7c93b8; font-size: 12px; padding: 6px 2px; background: transparent;")
+            self._ps5_rows_lay.addWidget(empty)
+            return
+
+        for entry in self._remote_entries:
+            mod_name = str(entry["name"])
+            row = QFrame(self._ps5_card)
+            row.setStyleSheet(
+                "QFrame { background: rgba(16, 25, 44, 175); border: 1px solid rgba(255,255,255,16); border-radius: 10px; }"
+            )
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(10)
+            lbl = QLabel(f"📦  {mod_name}", row)
+            lbl.setStyleSheet("color: #eef5ff; font-size: 13px; font-weight: 700; border: none; background: transparent;")
+            del_btn = QPushButton("Delete", row)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setStyleSheet(
+                "QPushButton { background: rgba(127, 29, 29, 55); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 110);"
+                "  border-radius: 8px; padding: 5px 14px; font-size: 11.5px; font-weight: 700; }"
+                "QPushButton:hover { background: rgba(185, 28, 28, 140); color: #ffffff; border-color: #f87171; }"
+            )
+            del_btn.clicked.connect(lambda _chk=False, n=mod_name: self.delete_remote_requested.emit(n))
+            rl.addWidget(lbl, 1)
+            rl.addWidget(del_btn)
+            self._ps5_rows_lay.addWidget(row)
+            self._remote_rows.append(row)
+
+    def _rebuild_staged_rows(self) -> None:
+        self._clear_vbox(self._local_rows_lay)
+        self._staged_rows.clear()
+        if not self._staged_entries:
+            empty = QLabel("No local mods queued yet. Download from Browse or add a .zip / folder.", self._local_card)
+            empty.setStyleSheet("color: #7c93b8; font-size: 12px; padding: 6px 2px; background: transparent;")
+            self._local_rows_lay.addWidget(empty)
+            return
+
+        for mod in self._staged_entries:
+            row = QFrame(self._local_card)
+            row.setStyleSheet(
+                "QFrame { background: rgba(16, 25, 44, 175); border: 1px solid rgba(255,255,255,16); border-radius: 10px; }"
+            )
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(8)
+            lbl = QLabel(f"📦  {mod.name}  ({mod.file_count} files · {_format_size(mod.total_bytes)})", row)
+            lbl.setStyleSheet("color: #eef5ff; font-size: 12.5px; font-weight: 700; border: none; background: transparent;")
+            up_btn = QPushButton("Upload to PS5", row)
+            up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            up_btn.clicked.connect(lambda _chk=False, m=mod: self.upload_staged_requested.emit(m))
+            rm_btn = QPushButton("Remove", row)
+            rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm_btn.setStyleSheet(
+                "QPushButton { background: rgba(127, 29, 29, 55); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 110);"
+                "  border-radius: 8px; padding: 5px 12px; font-size: 11.5px; font-weight: 700; }"
+                "QPushButton:hover { background: rgba(185, 28, 28, 140); color: #ffffff; }"
+            )
+            rm_btn.clicked.connect(lambda _chk=False, m=mod: self.remove_staged_requested.emit(m))
+            rl.addWidget(lbl, 1)
+            rl.addWidget(up_btn)
+            rl.addWidget(rm_btn)
+            self._local_rows_lay.addWidget(row)
+            self._staged_rows.append(row)
+
     def _update_your_mods_badge(self) -> None:
-        self._yours_tab_btn.setText(f"Your Mods ({self.remote_list.count()}/{self.staged_list.count()})")
+        self._yours_tab_btn.setText(f"Your Mods ({len(self._remote_entries)}/{len(self._staged_entries)})")
 
     def is_busy(self) -> bool:
         return bool(self._search_worker and self._search_worker.isRunning())
@@ -906,17 +1047,6 @@ class ModsBrowserWidget(QWidget):
         dlg.install_requested.connect(self.install_mod_requested.emit)
         dlg.exec()
         dlg.shutdown()
-
-    def _emit_upload_selected(self) -> None:
-        item = self.staged_list.currentItem()
-        if item is not None:
-            self.upload_staged_requested.emit(item.data(Qt.ItemDataRole.UserRole))
-
-    def _emit_delete_remote(self) -> None:
-        item = self.remote_list.currentItem()
-        if item is not None:
-            entry = item.data(Qt.ItemDataRole.UserRole)
-            self.delete_remote_requested.emit(str(entry["name"]))
 
     def shutdown_workers(self) -> None:
         _shutdown_thread(self._search_worker)

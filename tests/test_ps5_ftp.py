@@ -1097,3 +1097,52 @@ def test_list_remote_mods_missing_dir_never_lists_root_on_quirky_ps5_ftp() -> No
     cfg = PS5ConnectionConfig(host="192.168.1.50", port=2121, storage_root="/data")
     mods = list_remote_mods(cfg, "totk-ps5", ftp_factory=_QuirkyPS5FTP)
     assert mods == []
+
+
+def test_list_remote_mods_detects_mods_when_ps5_pwd_resolves_data_symlink_to_user_data() -> None:
+    """Regression test: on PS5, /data is a symlink to /user/data so PWD returns /user/data/<slug>/mods."""
+    import ftplib
+
+    class _PS5SymlinkFTP:
+        def __init__(self) -> None:
+            self.cwd_path = "/"
+
+        def connect(self, host: str, port: int = 21, timeout: float = 20.0) -> str:
+            return "220 ftpsrv ready"
+
+        def login(self, user: str = "anonymous", passwd: str = "") -> str:
+            return "230 logged in"
+
+        def set_pasv(self, val: bool) -> None:
+            return None
+
+        def pwd(self) -> str:
+            return self.cwd_path
+
+        def cwd(self, path: str) -> str:
+            if path == "/data/totk-ps5/mods":
+                # Real PS5 ftpsrv resolves /data -> /user/data
+                self.cwd_path = "/user/data/totk-ps5/mods"
+                return "250 OK"
+            raise ftplib.error_perm("550 Not found")
+
+        def mlsd(self, path: str = "") -> list:
+            # Real PS5 ftpsrv bug: MLSD ignores path or fails
+            raise ftplib.error_perm("502 Command not implemented")
+
+        def retrlines(self, cmd: str, cb) -> str:
+            if self.cwd_path == "/user/data/totk-ps5/mods":
+                cb("drwxrwxrwx 1 0 0 0 Dec 16 09:00 maliketh_s_black_blade")
+                cb("drwxrwxrwx 1 0 0 0 Dec 16 09:00 serfrost_s_defogger_native")
+                return "226 Transfer complete"
+            return "226 Transfer complete"
+
+        def quit(self) -> str:
+            return "221 Bye"
+
+        def close(self) -> None:
+            return None
+
+    cfg = PS5ConnectionConfig(host="192.168.1.50", port=2121, storage_root="/data")
+    mods = list_remote_mods(cfg, "totk-ps5", ftp_factory=_PS5SymlinkFTP)
+    assert [m["name"] for m in mods] == ["maliketh_s_black_blade", "serfrost_s_defogger_native"]

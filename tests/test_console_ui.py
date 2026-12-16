@@ -439,9 +439,11 @@ def test_workspace_artwork_tab_single_image_only_previews_and_deploy(
         app.processEvents()
 
         assert updated == ["fefw"]
-        assert catalog.get_custom_cover("fefw") == cover_png
+        assert catalog.get_custom_cover("fefw") == staged_artwork_dir("fefw") / "hub_card.png"
         assert (staged_artwork_dir("fefw") / "icon0.png").is_file()
         assert (staged_artwork_dir("fefw") / "pic0.png").is_file()
+        assert not ws._artwork_banner.isHidden()
+        assert "applied" in ws._artwork_banner.text().lower()
 
         ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.99", port=2121))
         ws._deploy_artwork_btn.click()
@@ -844,6 +846,14 @@ def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
         ws._mods_browser.select_category("all")
         app.processEvents()
         assert len(ws._mods_browser.visible_cards()) == 2
+
+        # Your Mods sub-tab renders sleek stacked Installed on PS5 + Local Queue cards with Delete buttons
+        ws._mods_browser.set_remote_mods([
+            {"name": "maliketh_s_black_blade", "remote_path": "/data/totk-ps5/mods/maliketh_s_black_blade", "is_dir": True, "size": None},
+            {"name": "serfrost_s_defogger_native", "remote_path": "/data/totk-ps5/mods/serfrost_s_defogger_native", "is_dir": True, "size": None},
+        ])
+        assert "Your Mods (2/0)" in ws._mods_browser._yours_tab_btn.text()
+        assert len(ws._mods_browser.remote_mod_rows()) == 2
 
         # ModDetailDialog builds cleanly with file picker, gallery, description, and Install to PS5
         detail_mod = GameBananaMod(

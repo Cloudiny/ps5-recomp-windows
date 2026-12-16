@@ -291,7 +291,13 @@ def test_apply_and_clear_port_cover_syncs_staged_and_custom_cover(
     )
 
     staged = staged_artwork_dir("fefw")
-    assert catalog.get_custom_cover("fefw") == src
+    hub_card = staged / "hub_card.png"
+    assert catalog.get_custom_cover("fefw") == hub_card
+    assert hub_card.is_file()
+    with Image.open(hub_card) as card_im:
+        assert card_im.mode == "RGB"
+        assert card_im.size == (600, 900)
+    assert (staged / "source_cover.png").is_file()
     for fname, expected_size in ARTWORK_SPECS.items():
         assert written[fname] == staged / fname
         assert (staged / fname).is_file()
@@ -300,10 +306,22 @@ def test_apply_and_clear_port_cover_syncs_staged_and_custom_cover(
             assert out_im.mode == "RGB"
             assert out_im.size == expected_size
 
+    # Contain mode must actually render the blurred backdrop into hub_card.png (not copy raw uncropped source!)
+    wide_src = tmp_path / "wide_banner.png"
+    wide_im = Image.new("RGB", (1280, 400), (20, 180, 240))
+    wide_im.save(wide_src, format="PNG")
+    apply_port_cover("fefw", wide_src, options=CoverFrameOptions(fit_mode="contain", zoom=1.0))
+    with Image.open(hub_card) as contain_card:
+        assert contain_card.size == (600, 900)
+        # Top blurred backdrop strip must be visibly darkened compared to centered main image strip
+        top_lum = sum(contain_card.getpixel((300, 30)))
+        mid_lum = sum(contain_card.getpixel((300, 450)))
+        assert top_lum < mid_lum - 80
+
     # Applying a bad cover must not erase existing valid custom cover
     with pytest.raises(FileNotFoundError):
         apply_port_cover("fefw", tmp_path / "missing.png")
-    assert catalog.get_custom_cover("fefw") == src
+    assert catalog.get_custom_cover("fefw") == hub_card
 
     # Clearing removes staged artwork and resets custom cover
     clear_port_cover("fefw")
