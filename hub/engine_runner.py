@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -143,6 +144,64 @@ def classify_build_stage(pct: int, message: str) -> int:
     if val < 82:
         return 3
     return 4
+
+
+# Display-percent window for each build stage (Engine, Dump, Build, Shaders, Pack, Deploy).
+# Builders often report one coarse static pct (e.g. 15%) for their whole pipeline, so the
+# Hub derives an honest, monotonic display percent from the detected stage instead.
+STAGE_PCT_WINDOWS: tuple[tuple[int, int], ...] = (
+    (0, 5),
+    (5, 10),
+    (10, 80),
+    (80, 86),
+    (86, 96),
+    (96, 99),
+)
+
+
+class BuildProgressTracker:
+    """Monotonic, stage-weighted display progress for a local build (deploy is stage 5, handled apart)."""
+
+    def __init__(self) -> None:
+        self.stage = 0
+        self.percent = 0
+        self._lift_modules: set[str] = set()
+        self._archives_ok = 0
+        self._lifted_seen = False
+        self._eboot_done = False
+
+    def _observe_build_detail(self, lower: str) -> None:
+        m = re.search(r"\[lift\]\s+(?:lifting|cached)\s+([a-z0-9_]+)", lower)
+        if m:
+            self._lift_modules.add(m.group(1))
+        if "[lifted]" in lower or "cross-compil" in lower:
+            self._lifted_seen = True
+        if lower.startswith("[ok]") and "tus (built=" in lower:
+            self._archives_ok += 1
+        if "eboot" in lower and ("built" in lower or "signed" in lower):
+            self._eboot_done = True
+
+    def _build_fraction(self) -> float:
+        if self._eboot_done:
+            return 1.0
+        total = max(1, len(self._lift_modules))
+        lift = 1.0 if self._lifted_seen else len(self._lift_modules) / float(total + 1)
+        compile_frac = min(1.0, self._archives_ok / float(total))
+        return min(1.0, 0.35 * lift + 0.65 * compile_frac)
+
+    def update(self, builder_pct: int, message: str) -> int:
+        lower = (message or "").strip().lower()
+        if lower:
+            self._observe_build_detail(lower)
+            next_stage = classify_build_stage(int(builder_pct), message)
+            if self.stage < next_stage < 5:
+                self.stage = next_stage
+        lo, hi = STAGE_PCT_WINDOWS[self.stage]
+        frac = self._build_fraction() if self.stage == 2 else 0.0
+        computed = lo + frac * (hi - lo)
+        candidate = max(float(self.percent), computed, float(min(int(builder_pct), hi)))
+        self.percent = int(min(99, candidate))
+        return self.percent
 
 
 def _detect_port_family(port: PortEntry, port_config: dict[str, Any] | None = None) -> str:
@@ -551,6 +610,9 @@ class EngineBuildWorker(QThread):
                         self._terminate_linux_process_group(proc.pid, done_evt)
 
             tail: deque[str] = deque(maxlen=60)
+            tracker = BuildProgressTracker()
+            tracker.stage = current_stage
+            last_builder_pct = 0
             result_payload: dict[str, Any] | None = None
             cancelled_payload: dict[str, Any] | None = None
 
@@ -571,11 +633,12 @@ class EngineBuildWorker(QThread):
                             pinfo = json.loads(line[len(_HUB_PROGRESS_PREFIX) :])
                             pct = max(0, min(99, int(pinfo.get("pct", 0))))
                             msg = str(pinfo.get("message", ""))
-                            next_stage = classify_build_stage(pct, msg)
-                            if next_stage > current_stage and next_stage < 5:
-                                current_stage = next_stage
+                            last_builder_pct = pct
+                            shown = tracker.update(pct, msg)
+                            if tracker.stage > current_stage:
+                                current_stage = tracker.stage
                                 self.stage_changed.emit(current_stage, BUILD_STAGES[current_stage])
-                            self.progress.emit(pct, msg)
+                            self.progress.emit(shown, msg)
                             if msg:
                                 self.log_line.emit(msg)
                         except (ValueError, TypeError):
@@ -593,6 +656,13 @@ class EngineBuildWorker(QThread):
                     else:
                         tail.append(line)
                         self.log_line.emit(line)
+                        prev_shown = tracker.percent
+                        shown = tracker.update(last_builder_pct, line)
+                        if tracker.stage > current_stage:
+                            current_stage = tracker.stage
+                            self.stage_changed.emit(current_stage, BUILD_STAGES[current_stage])
+                        if shown != prev_shown:
+                            self.progress.emit(shown, "")
 
                 proc.wait(timeout=15)
                 done_evt.set()

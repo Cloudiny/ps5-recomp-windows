@@ -738,3 +738,45 @@ def test_stage6_ffpkg_auto_deploy_falls_back_to_host_out_ffpkg_and_bridge_conver
         if ln.startswith("__HUB_CANCELLED__ ")
     ]
     assert cancel_lines and cancel_lines[-1]["mode"] == "clean"
+
+
+# --- Stage-weighted display progress (fixes 15% stuck badge + absurd ETA) ---
+def test_progress_tracker_advances_past_builder_static_pct():
+    from hub.engine_runner import BuildProgressTracker
+
+    t = BuildProgressTracker()
+    # Builder keeps reporting a static 15% for every log line of its pipeline.
+    p0 = t.update(15, "[2/7] Running PS5FefwBuilder PS5 build pipeline...")
+    p1 = t.update(15, "[lift] Lifting main @ 0x7100000000 (153 shards)...")
+    p2 = t.update(15, "[ok] Built signed FEFW PS5 FSELF: /x/eboot.bin (181.93 MiB)")
+    p3 = t.update(15, "[romfs] Packing monolithic RomFS -> /x/fefw.nup...")
+    assert p0 <= p1 <= p2 <= p3
+    assert t.stage == 4
+    assert p3 >= 85  # Pack stage floor, never stuck at 15%
+
+
+def test_progress_tracker_is_monotonic_and_capped():
+    from hub.engine_runner import BuildProgressTracker
+
+    t = BuildProgressTracker()
+    seen = [
+        t.update(40, "[lift] Lifting sdk @ 0x75 (50 shards)..."),
+        t.update(5, "[1/7] Resolving game dump..."),
+        t.update(10, "[ok] rtld   :   2 TUs (built=2, cached=0) -> librtld.a"),
+        t.update(99, "[romfs] Packing monolithic RomFS"),
+        t.update(99, "[romfs] Packing monolithic RomFS"),
+    ]
+    assert seen == sorted(seen)
+    assert max(seen) <= 99
+
+
+def test_progress_tracker_build_subprogress_from_archives():
+    from hub.engine_runner import BuildProgressTracker
+
+    t = BuildProgressTracker()
+    for mod in ("main", "sdk", "subsdk0", "rtld"):
+        t.update(15, f"[lift] Cached {mod} (/w/lift/{mod})")
+    before = t.update(15, "[lifted] Cross-compiling 4 PS5 lifted archives -> /w/ps5_libs...")
+    mid = t.update(15, "[ok] rtld   :   2 TUs (built=0, cached=2) -> librtld.a (0.1 MiB) in 1.2s")
+    mid2 = t.update(15, "[ok] sdk    :  51 TUs (built=0, cached=51) -> libsdk.a (53.4 MiB) in 47.6s")
+    assert before < mid < mid2 < 80
