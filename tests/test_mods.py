@@ -330,6 +330,37 @@ def test_validate_7z_slt_listing_rejects_traversal_symlinks_and_forbidden(
         _validate_7z_slt_listing(listing, "mod.7z")
 
 
+def test_clean_html_categories_and_romfs_compatibility_filter() -> None:
+    from hub.mods import (
+        GB_CATEGORIES,
+        GameBananaMod,
+        clean_html_text,
+        is_ps5_romfs_compatible,
+        match_mod_category,
+    )
+
+    assert clean_html_text("<p>Hello<br/>World</p><ul><li>Item 1</li></ul>&amp;") == "Hello\nWorld\n• Item 1\n&"
+    assert [k for k, _ in GB_CATEGORIES] == ["all", "gameplay", "skins", "ui", "audio", "other"]
+
+    armor = GameBananaMod(mod_id=1, name="Ronza's Armor", category="Playable Characters", likes=7)
+    ui_mod = GameBananaMod(mod_id=2, name="Steam Controller Icons", category="UI", likes=3)
+    audio_mod = GameBananaMod(mod_id=3, name="Audio Remaster", category="Sounds", likes=4)
+    gameplay_mod = GameBananaMod(mod_id=4, name="Challenge Mode", category="Gameplay", likes=186)
+    other_mod = GameBananaMod(mod_id=5, name="Misc Tweaks", category="Misc", likes=2)
+    reshade_mod = GameBananaMod(mod_id=6, name="Ultra ReShade Preset", category="ReShade", likes=10)
+    exefs_mod = GameBananaMod(mod_id=7, name="TOTK Optimizer 60fps", category="Gameplay", likes=99)
+
+    assert match_mod_category(armor, "skins") is True
+    assert match_mod_category(ui_mod, "ui") is True
+    assert match_mod_category(audio_mod, "audio") is True
+    assert match_mod_category(gameplay_mod, "gameplay") is True
+    assert match_mod_category(other_mod, "other") is True
+
+    assert is_ps5_romfs_compatible(armor)[0] is True
+    assert is_ps5_romfs_compatible(reshade_mod)[0] is False
+    assert is_ps5_romfs_compatible(exefs_mod)[0] is False
+
+
 def test_extract_7z_safely_runs_slt_precheck_before_extract_on_linux_and_windows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

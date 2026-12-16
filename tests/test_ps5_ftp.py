@@ -1048,3 +1048,52 @@ def test_ftp_download_bytes_and_pull_logs_enforce_max_bytes_when_size_is_zero(tm
         assert huge.local_path is None
         assert "/mnt/ext1/fefw-ps5/logs/ok.log" in by_path
         assert by_path["/mnt/ext1/fefw-ps5/logs/ok.log"].content == "small ok log\n"
+
+
+def test_list_remote_mods_missing_dir_never_lists_root_on_quirky_ps5_ftp() -> None:
+    """Regression test: PS5 ftpsrv returns '/' root listing on LIST <missing_dir> unless CWD is verified first."""
+    import ftplib
+
+    class _QuirkyPS5FTP:
+        def __init__(self) -> None:
+            self.cwd_path = "/"
+
+        def connect(self, host: str, port: int = 21, timeout: float = 20.0) -> str:
+            return "220 ftpsrv ready"
+
+        def login(self, user: str = "anonymous", passwd: str = "") -> str:
+            return "230 logged in"
+
+        def set_pasv(self, val: bool) -> None:
+            return None
+
+        def pwd(self) -> str:
+            return self.cwd_path
+
+        def cwd(self, path: str) -> str:
+            if path in ("/", "/data"):
+                self.cwd_path = path
+                return "250 OK"
+            raise ftplib.error_perm("550 Directory not found")
+
+        def mlsd(self, path: str = "") -> list:
+            raise ftplib.error_perm("500 MLSD unsupported")
+
+        def retrlines(self, cmd: str, cb) -> str:
+            # Quirky PS5 ftpsrv: ignores missing path argument on LIST and dumps '/'!
+            for name in ("adm", "app_temp0", "dev", "hdd", "mini-syscore.elf"):
+                cb(f"drwxr-xr-x 2 root wheel 0 Jan 01 00:00 {name}")
+            return "226 OK"
+
+        def nlst(self, path: str = "") -> list[str]:
+            return ["adm", "dev", "hdd"]
+
+        def quit(self) -> str:
+            return "221 Bye"
+
+        def close(self) -> None:
+            return None
+
+    cfg = PS5ConnectionConfig(host="192.168.1.50", port=2121, storage_root="/data")
+    mods = list_remote_mods(cfg, "totk-ps5", ftp_factory=_QuirkyPS5FTP)
+    assert mods == []

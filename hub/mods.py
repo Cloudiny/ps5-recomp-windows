@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import posixpath
@@ -83,9 +84,127 @@ class GameBananaMod:
     category: str = ""
     downloads: int = 0
     likes: int = 0
+    views: int = 0
+    wip: bool = False
     thumb_url: str = ""
+    full_img_url: str = ""
+    gallery_urls: list[str] = field(default_factory=list)
     profile_url: str = ""
     files: list[dict[str, Any]] = field(default_factory=list)
+
+
+GB_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("all", "All"),
+    ("gameplay", "Gameplay"),
+    ("skins", "Skins & Models"),
+    ("ui", "UI & HUD"),
+    ("audio", "Audio"),
+    ("other", "Other"),
+)
+
+_INCOMPATIBLE_CATEGORIES: tuple[str, ...] = (
+    "reshade",
+    "shader",
+    "save",
+    "tool",
+    "tutorial",
+    "guide",
+    "cheat",
+    "exefs",
+)
+
+_INCOMPATIBLE_TITLE_RE = re.compile(
+    r"\b("
+    r"reshade|sweetfx|enb|preset|exefs|pchtxt|\.ips\b|subsdk|fps\+\+|"
+    r"60\s*fps|120\s*fps|dynamic\s*fps|ultracam|nx\s*optimizer|totk\s*optimizer|"
+    r"yuzu|ryujinx|cheat|cheats|save\s*file|savegame|mod\s*loader|hsml|"
+    r"freecam|free\s*cam|navi\s+in\s+totk"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_INCOMPATIBLE_DESC_RE = re.compile(
+    r"("
+    r"\bexefs\b|exefs_patches|\.(?:ips|pchtxt|nso|fx|fxh)\b|\bsubsdk\d*\b|"
+    r"rebuild\s+the\s+game|reshade\s+preset|atmosphere/exefs_patches|"
+    r"code\s+patch|exefs\s+patch|switch\s+cheat"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def clean_html_text(raw_html: str) -> str:
+    """Convert GameBanana HTML description text into clean readable plain text."""
+    if not raw_html:
+        return ""
+    txt = re.sub(r"(?i)<br\s*/?>", "\n", raw_html)
+    txt = re.sub(r"(?i)</(p|div|li|tr|h[1-6]|blockquote)>", "\n", txt)
+    txt = re.sub(r"(?i)<li[^>]*>", "• ", txt)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    txt = html.unescape(txt)
+    txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+    txt = re.sub(r"\n{3,}", "\n\n", txt)
+    return txt.strip()
+
+
+def match_mod_category(mod: GameBananaMod, cat_key: str) -> bool:
+    """Match a GameBanana mod category against our filter pill key."""
+    if not cat_key or cat_key == "all":
+        return True
+    c = (mod.category or "").lower()
+    is_game = any(k in c for k in ("game", "tweaks", "quest", "overhaul", "map", "dungeon", "shrine", "ai", "event"))
+    is_model = any(k in c for k in ("skin", "model", "tex", "armor", "weapon", "character", "pack", "costume"))
+    is_audio = any(k in c for k in ("sound", "audio", "music", "voice"))
+    is_ui = any(k in c for k in ("gui", "ui", "hud", "menu", "icon"))
+    if cat_key == "gameplay":
+        return is_game
+    if cat_key == "skins":
+        return is_model
+    if cat_key == "audio":
+        return is_audio
+    if cat_key == "ui":
+        return is_ui
+    if cat_key == "other":
+        return not (is_game or is_model or is_audio or is_ui)
+    return True
+
+
+def is_ps5_romfs_compatible(mod: GameBananaMod) -> tuple[bool, str]:
+    """Return ``(compatible, reason)`` for plug-and-play PS5 RomFS FTP installation."""
+    cat_low = (mod.category or "").lower()
+    for bad_cat in _INCOMPATIBLE_CATEGORIES:
+        if bad_cat in cat_low:
+            return False, f"Category '{mod.category}' is not a PS5 RomFS mod (ReShade/Tools/ExeFS)."
+
+    title_m = _INCOMPATIBLE_TITLE_RE.search(mod.name or "")
+    if title_m:
+        return False, f"Requires ExeFS code patch / PC tool ('{title_m.group(0)}'), not plug-and-play RomFS."
+
+    if mod.summary:
+        desc_m = _INCOMPATIBLE_DESC_RE.search(mod.summary)
+        if desc_m:
+            return False, f"Requires ExeFS / PC patch ('{desc_m.group(0)}') — cannot run via PS5 FTP RomFS alone."
+
+    for f in mod.files:
+        fn = str(f.get("_sFile") or "").lower()
+        if fn.endswith((".pchtxt", ".ips", ".fx", ".ini")) or "reshade" in fn or "exefs" in fn:
+            return False, f"Archive '{fn}' is an ExeFS/ReShade patch, not a PS5 RomFS mod."
+
+    return True, ""
+
+
+def fetch_mod_image_bytes(url: str, *, timeout: float = 8.0, max_bytes: int = 8 * 1024 * 1024) -> bytes | None:
+    """Download a GameBanana preview/thumbnail image safely over http(s)."""
+    if not url:
+        return None
+    try:
+        safe = _validate_http_url(url)
+        req = urllib.request.Request(safe, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read(max_bytes + 1)
+            return data if len(data) <= max_bytes else None
+    except Exception:
+        return None
 
 
 def resolve_gamebanana_game_id(
@@ -518,29 +637,121 @@ def _http_get_json(url: str, *, timeout: float = 12.0) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _parse_gb_images(raw: dict[str, Any]) -> tuple[str, str, list[str]]:
+    media = raw.get("_aPreviewMedia")
+    imgs = media.get("_aImages") if isinstance(media, dict) and isinstance(media.get("_aImages"), list) else []
+    thumb = ""
+    full = ""
+    gallery: list[str] = []
+    for idx, im in enumerate(imgs):
+        if not isinstance(im, dict):
+            continue
+        base = str(im.get("_sBaseUrl") or "").rstrip("/")
+        if not base:
+            continue
+        tfn = str(im.get("_sFile220") or im.get("_sFile100") or im.get("_sFile") or "").lstrip("/")
+        ffn = str(im.get("_sFile530") or im.get("_sFile") or im.get("_sFile220") or "").lstrip("/")
+        if idx == 0:
+            if tfn:
+                thumb = f"{base}/{tfn}"
+            if ffn:
+                full = f"{base}/{ffn}"
+        if ffn and len(gallery) < 6:
+            gallery.append(f"{base}/{ffn}")
+    return thumb, full, gallery
+
+
 def _parse_gb_record(raw: dict[str, Any]) -> GameBananaMod:
     submitter = raw.get("_aSubmitter") if isinstance(raw.get("_aSubmitter"), dict) else {}
     cat = raw.get("_aRootCategory") if isinstance(raw.get("_aRootCategory"), dict) else {}
-    thumb_url = ""
-    media = raw.get("_aPreviewMedia")
-    if isinstance(media, dict) and isinstance(media.get("_aImages"), list) and media["_aImages"]:
-        first_img = media["_aImages"][0]
-        if isinstance(first_img, dict) and first_img.get("_sBaseUrl") and first_img.get("_sFile"):
-            thumb_url = f"{first_img['_sBaseUrl'].rstrip('/')}/{first_img['_sFile'].lstrip('/')}"
+    thumb_url, full_img_url, gallery_urls = _parse_gb_images(raw)
     files = raw.get("_aFiles") if isinstance(raw.get("_aFiles"), list) else []
+    mod_id = int(raw.get("_idRow") or 0)
+    wip = str(raw.get("_sModelName") or "") == "Wip"
+    profile_url = str(raw.get("_sProfileUrl") or "").strip()
+    if not profile_url and mod_id:
+        profile_url = f"https://gamebanana.com/{'wips' if wip else 'mods'}/{mod_id}"
     return GameBananaMod(
-        mod_id=int(raw.get("_idRow") or 0),
+        mod_id=mod_id,
         name=str(raw.get("_sName") or "").strip(),
         author=str(submitter.get("_sName") or "").strip(),
-        summary=str(raw.get("_sText") or raw.get("_sDescription") or "").strip(),
+        summary=clean_html_text(str(raw.get("_sText") or raw.get("_sDescription") or "")),
         version=str(raw.get("_sVersion") or "").strip(),
         category=str(cat.get("_sName") or "").strip(),
         downloads=int(raw.get("_nDownloadCount") or 0),
         likes=int(raw.get("_nLikeCount") or 0),
+        views=int(raw.get("_nViewCount") or 0),
+        wip=wip,
         thumb_url=thumb_url,
-        profile_url=str(raw.get("_sProfileUrl") or "").strip(),
+        full_img_url=full_img_url,
+        gallery_urls=gallery_urls,
+        profile_url=profile_url,
         files=[f for f in files if isinstance(f, dict)],
     )
+
+
+def browse_gamebanana_mods(
+    game_id: int,
+    *,
+    query: str = "",
+    sort: str = "default",
+    page: int = 1,
+    max_pages: int = 3,
+    ps5_romfs_only: bool = True,
+    api_base: str = GAMEBANANA_API_BASE,
+    timeout: float = 14.0,
+) -> list[GameBananaMod]:
+    """Browse or search GameBanana mods across multiple pages with optional PS5 RomFS filtering."""
+    base = _validate_http_url(api_base).rstrip("/")
+    q_clean = (query or "").strip()
+    out: list[GameBananaMod] = []
+    seen: set[tuple[int, bool]] = set()
+    pages_to_fetch = max(1, int(max_pages) + (1 if ps5_romfs_only else 0))
+
+    for p in range(max(1, int(page)), max(1, int(page)) + pages_to_fetch):
+        if q_clean:
+            params = urllib.parse.urlencode(
+                [
+                    ("_sModelName", "Mod"),
+                    ("_idGameRow", str(int(game_id))),
+                    ("_sOrder", "best_match"),
+                    ("_nPage", str(p)),
+                    ("_sSearchString", q_clean),
+                ]
+            )
+            url = f"{base}/Util/Search/Results?{params}"
+        else:
+            params = urllib.parse.urlencode(
+                [
+                    ("_nPage", str(p)),
+                    ("_sSort", sort or "default"),
+                    ("_csvModelInclusions", "Mod,Wip"),
+                ]
+            )
+            url = f"{base}/Game/{int(game_id)}/Subfeed?{params}"
+        data = _http_get_json(url, timeout=timeout)
+        records = data.get("_aRecords") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not records:
+            break
+        for raw in records:
+            if not isinstance(raw, dict):
+                continue
+            g = raw.get("_aGame")
+            if isinstance(g, dict) and g.get("_idRow") and int(g.get("_idRow")) != int(game_id):
+                continue
+            mod = _parse_gb_record(raw)
+            if not mod.mod_id:
+                continue
+            key = (mod.mod_id, mod.wip)
+            if key in seen:
+                continue
+            seen.add(key)
+            if ps5_romfs_only:
+                ok, _reason = is_ps5_romfs_compatible(mod)
+                if not ok:
+                    continue
+            out.append(mod)
+    return out
 
 
 def fetch_mods_page(
@@ -583,12 +794,14 @@ search_gamebanana_mods = fetch_mods_page
 def fetch_mod_detail(
     mod_id: int,
     *,
+    wip: bool = False,
     api_base: str = GAMEBANANA_API_BASE,
     timeout: float = 12.0,
 ) -> GameBananaMod:
-    """Fetch full mod profile and downloadable file list from GameBanana API v11."""
+    """Fetch full mod profile, gallery URLs, and downloadable file list from GameBanana API v11."""
     base = _validate_http_url(api_base).rstrip("/")
-    url = f"{base}/Mod/{int(mod_id)}/ProfilePage"
+    model = "Wip" if wip else "Mod"
+    url = f"{base}/{model}/{int(mod_id)}/ProfilePage"
     data = _http_get_json(url, timeout=timeout)
     if not isinstance(data, dict):
         raise ValueError(f"Unexpected GameBanana response for mod {mod_id}")

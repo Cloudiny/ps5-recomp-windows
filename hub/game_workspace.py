@@ -67,13 +67,14 @@ from hub.console_ui import (
 from hub.engine_runner import BuildRequest, EngineBuildWorker
 from hub.mods import (
     GameBananaMod,
+    StagedMod,
     download_and_stage_mod,
-    fetch_mods_page,
     list_staged_mods,
     port_supports_mods,
     resolve_gamebanana_game_id,
     stage_local_mod,
 )
+from hub.mods_browser import ModsBrowserWidget
 from hub.ps5_ftp import (
     DEFAULT_STORAGE_ROOT,
     PS5ConnectionConfig,
@@ -434,7 +435,11 @@ class GameWorkspaceWidget(QWidget):
         self._prompts_check = QCheckBox("PlayStation Prompts", opts_box)
         self._prompts_check.setChecked(True)
         self._ffpkg_check = QCheckBox("Pack .ffpkg (Single File)", opts_box)
-        self._ffpkg_check.setToolTip("Package the PS5 build into a single .ffpkg image instead of a loose title folder.")
+        self._ffpkg_check.setToolTip(
+            "Package the PS5 build into a single .ffpkg image. Leave unchecked (loose files) for fast eboot.bin updates."
+        )
+        self._ffpkg_hint_lbl = QLabel("Tip: leave unchecked (loose files) for fast eboot.bin updates.", opts_box)
+        self._ffpkg_hint_lbl.setStyleSheet("color: #f5c542; font-size: 11px; font-weight: 600;")
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
         self._auto_deploy_check.setToolTip("Automatically upload the completed build to your configured PS5 over FTP.")
 
@@ -442,6 +447,7 @@ class GameWorkspaceWidget(QWidget):
         o_grid.addWidget(self._prompts_check, 1, 3, 1, 3)
         o_grid.addWidget(self._ffpkg_check, 2, 0, 1, 3)
         o_grid.addWidget(self._auto_deploy_check, 2, 3, 1, 3)
+        o_grid.addWidget(self._ffpkg_hint_lbl, 3, 0, 1, 6)
 
         lay.addWidget(opts_box)
 
@@ -509,69 +515,17 @@ class GameWorkspaceWidget(QWidget):
     def _create_mods_tab(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
 
-        self._mods_status_lbl = QLabel("RomFS mods only (Switch ExeFS / ReShade DLLs are rejected automatically).", page)
-        self._mods_status_lbl.setStyleSheet("color: #9cb3d9; font-size: 12px; font-weight: 600;")
-        lay.addWidget(self._mods_status_lbl)
-
-        cols = QHBoxLayout()
-        cols.setSpacing(10)
-
-        local_box = QGroupBox("Local Staged RomFS Mods", page)
-        l_lay = QVBoxLayout(local_box)
-        l_btns = QHBoxLayout()
-        self._stage_mod_dir_btn = QPushButton("Stage Folder...", local_box)
-        self._stage_mod_dir_btn.clicked.connect(self._stage_mod_folder)
-        self._stage_mod_arc_btn = QPushButton("Stage .zip / .7z...", local_box)
-        self._stage_mod_arc_btn.clicked.connect(self._stage_mod_archive)
-        l_btns.addWidget(self._stage_mod_dir_btn)
-        l_btns.addWidget(self._stage_mod_arc_btn)
-        l_lay.addLayout(l_btns)
-
-        self._staged_mods_list = QListWidget(local_box)
-        l_lay.addWidget(self._staged_mods_list, 1)
-        self._upload_mod_btn = QPushButton("Upload Selected to PS5", local_box)
-        self._upload_mod_btn.clicked.connect(self._upload_selected_mod)
-        l_lay.addWidget(self._upload_mod_btn)
-        cols.addWidget(local_box, 1)
-
-        remote_box = QGroupBox("Installed PS5 Mods", page)
-        r_lay = QVBoxLayout(remote_box)
-        self._refresh_remote_mods_btn = QPushButton("Refresh PS5 Mods", remote_box)
-        self._refresh_remote_mods_btn.clicked.connect(self._refresh_remote_mods)
-        r_lay.addWidget(self._refresh_remote_mods_btn)
-        self._remote_mods_list = QListWidget(remote_box)
-        r_lay.addWidget(self._remote_mods_list, 1)
-        self._delete_remote_mod_btn = QPushButton("Delete Selected from PS5", remote_box)
-        self._delete_remote_mod_btn.clicked.connect(self._delete_selected_remote_mod)
-        r_lay.addWidget(self._delete_remote_mod_btn)
-        cols.addWidget(remote_box, 1)
-
-        lay.addLayout(cols, 1)
-
-        gb_box = QGroupBox("GameBanana Browser", page)
-        gb_lay = QVBoxLayout(gb_box)
-        gb_search_row = QHBoxLayout()
-        self._gb_search_edit = QLineEdit(gb_box)
-        self._gb_search_edit.setPlaceholderText("Filter GameBanana RomFS mods (press Enter or Search)...")
-        self._gb_search_edit.returnPressed.connect(self._search_gamebanana)
-        self._gb_search_btn = QPushButton("Search GameBanana", gb_box)
-        self._gb_search_btn.clicked.connect(self._search_gamebanana)
-        gb_search_row.addWidget(self._gb_search_edit, 1)
-        gb_search_row.addWidget(self._gb_search_btn)
-        gb_lay.addLayout(gb_search_row)
-
-        self._gb_results_list = QListWidget(gb_box)
-        self._gb_results_list.setMinimumHeight(175)
-        gb_lay.addWidget(self._gb_results_list, 1)
-
-        self._gb_install_btn = QPushButton("Download && Stage Selected Mod", gb_box)
-        self._gb_install_btn.clicked.connect(self._install_selected_gb_mod)
-        gb_lay.addWidget(self._gb_install_btn)
-        lay.addWidget(gb_box, 1)
-
+        self._mods_browser = ModsBrowserWidget(offline_preview=self._offline_preview, parent=page)
+        self._mods_browser.install_mod_requested.connect(self._install_gb_mod)
+        self._mods_browser.stage_folder_requested.connect(self._stage_mod_folder)
+        self._mods_browser.stage_archive_requested.connect(self._stage_mod_archive)
+        self._mods_browser.upload_staged_requested.connect(self._upload_staged_mod)
+        self._mods_browser.refresh_remote_requested.connect(self._refresh_remote_mods)
+        self._mods_browser.delete_remote_requested.connect(self._delete_remote_mod_by_name)
+        lay.addWidget(self._mods_browser, 1)
         return page
 
     # ── Tab 3: Saves & Logs ──────────────────────────────────────────────────
@@ -793,6 +747,7 @@ class GameWorkspaceWidget(QWidget):
             password=cfg.password,
         )
         self._refresh_ps5_target_badge()
+        self._mods_browser.set_has_ps5(bool(self._ps5_cfg.host))
 
     def is_mods_tab_visible(self) -> bool:
         return self._tab_bar.is_tab_visible("mods")
@@ -821,7 +776,7 @@ class GameWorkspaceWidget(QWidget):
         ):
             self._mods_loaded_session_id = self._port_session_id
             if resolve_gamebanana_game_id(self._port, self._port_config) > 0:
-                self._search_gamebanana()
+                self._mods_browser.trigger_search()
             if self._ps5_cfg.host:
                 self._refresh_remote_mods()
 
@@ -839,12 +794,13 @@ class GameWorkspaceWidget(QWidget):
         supports_mods = port_supports_mods(port, self._port_config)
         self._tab_bar.set_tab_visible("mods", supports_mods)
         gb_id = resolve_gamebanana_game_id(port, self._port_config)
-        self._gb_search_btn.setEnabled(gb_id > 0)
-        self._gb_install_btn.setEnabled(gb_id > 0)
-        self._gb_mods_cache.clear()
-        self._gb_results_list.clear()
-        self._remote_mods_list.clear()
-        self._gb_search_edit.clear()
+        self._mods_browser.configure_port(
+            game_id=gb_id,
+            port_name=port.name,
+            accent=port.accent,
+            has_ps5=bool(self._ps5_cfg.host),
+        )
+        self._mods_browser.set_remote_mods([])
 
         self._loading_port = True
         try:
@@ -865,6 +821,7 @@ class GameWorkspaceWidget(QWidget):
         self.refresh_artwork_preview()
         self._progress_bar.reset()
         self._refresh_ps5_target_badge()
+        self._mods_browser.set_has_ps5(bool(self._ps5_cfg.host))
         self.set_current_tab("build")
         self.update()
 
@@ -934,6 +891,8 @@ class GameWorkspaceWidget(QWidget):
     def is_busy(self) -> bool:
         if self._build_worker is not None and self._build_worker.isRunning():
             return True
+        if self._mods_browser.is_busy():
+            return True
         return any(w.isRunning() for w in self._workers)
 
     def is_write_busy(self) -> bool:
@@ -954,6 +913,7 @@ class GameWorkspaceWidget(QWidget):
                 w.requestInterruption()
 
     def shutdown_workers(self, timeout_ms: int = 500) -> None:
+        self._mods_browser.shutdown_workers()
         self.request_cancel_all()
         all_threads: list[QThread] = []
         seen: set[int] = set()
@@ -1152,6 +1112,10 @@ class GameWorkspaceWidget(QWidget):
         if st is None:
             self._ps5_status_badge.setText("PS5 Status: Not installed yet")
             return
+        if getattr(st, "mode", "none") == "none":
+            saves_note = f" (existing saves found on {st.storage_root})" if st.has_saves else ""
+            self._ps5_status_badge.setText(f"PS5 Status: Not installed yet{saves_note}")
+            return
         self._ps5_status_badge.setText(
             f"PS5 Status: Installed ({st.mode}) on {st.storage_root} · saves={'yes' if st.has_saves else 'no'}"
         )
@@ -1217,13 +1181,10 @@ class GameWorkspaceWidget(QWidget):
     # ── Mods Handlers ────────────────────────────────────────────────────────
 
     def _refresh_staged_mods_list(self) -> None:
-        self._staged_mods_list.clear()
         if self._port is None:
+            self._mods_browser.set_staged_mods([])
             return
-        for mod in list_staged_mods(self._port.id):
-            item = QListWidgetItem(f"{mod.name} ({mod.file_count} files, {mod.total_bytes // 1024} KiB)")
-            item.setData(Qt.ItemDataRole.UserRole, mod)
-            self._staged_mods_list.addItem(item)
+        self._mods_browser.set_staged_mods(list_staged_mods(self._port.id))
 
     def _stage_mod_folder(self) -> None:
         if self._port is None:
@@ -1233,7 +1194,7 @@ class GameWorkspaceWidget(QWidget):
             return
         try:
             staged = stage_local_mod(Path(folder), self._port.id)
-            self._mods_status_lbl.setText(f"Staged mod '{staged.name}' ({staged.file_count} files).")
+            self._mods_browser.set_status_text(f"Staged mod '{staged.name}' ({staged.file_count} files).")
             self._refresh_staged_mods_list()
         except Exception as exc:
             QMessageBox.warning(self, "Incompatible or Invalid Mod", str(exc))
@@ -1248,106 +1209,92 @@ class GameWorkspaceWidget(QWidget):
             return
         try:
             staged = stage_local_mod(Path(arc), self._port.id)
-            self._mods_status_lbl.setText(f"Staged mod '{staged.name}' ({staged.file_count} files).")
+            self._mods_browser.set_status_text(f"Staged mod '{staged.name}' ({staged.file_count} files).")
             self._refresh_staged_mods_list()
         except Exception as exc:
             QMessageBox.warning(self, "Incompatible or Invalid Mod", str(exc))
 
-    def _upload_selected_mod(self) -> None:
-        if self._port is None:
+    def _upload_staged_mod(self, mod: StagedMod) -> None:
+        if self._port is None or not self._ps5_cfg.host:
+            self._mods_browser.set_status_text("Configure PS5 IP via PS5 Setup... first.")
             return
-        item = self._staged_mods_list.currentItem()
-        if item is None:
-            return
-        mod = item.data(Qt.ItemDataRole.UserRole)
         slug = resolve_data_slug(self._port, self._port_config)
-        self._mods_status_lbl.setText(f"Uploading '{mod.name}' to PS5...")
+        self._mods_browser.set_status_text(f"Uploading '{mod.name}' to PS5 ({self._storage_label()})...")
         self._run_task(
             lambda cb: upload_mod_folder(
                 self._ps5_cfg, slug, mod.path, mod.name, progress_cb=cb, ftp_factory=self._ftp_factory
             ),
             on_ok=lambda files: (
-                self._mods_status_lbl.setText(f"Uploaded '{mod.name}' ({len(files)} files)."),
+                self._mods_browser.set_status_text(f"Uploaded '{mod.name}' ({len(files)} files) to PS5."),
                 self._refresh_remote_mods(),
             ),
-            on_err=lambda e: self._mods_status_lbl.setText(f"Upload failed: {e}"),
+            on_err=lambda e: self._mods_browser.set_status_text(f"Upload failed: {e}"),
             write=True,
         )
 
     def _refresh_remote_mods(self) -> None:
-        if self._port is None:
+        if self._port is None or not self._ps5_cfg.host:
+            self._mods_browser.set_remote_mods([])
             return
         slug = resolve_data_slug(self._port, self._port_config)
         self._run_task(
             lambda _cb: list_remote_mods(self._ps5_cfg, slug, ftp_factory=self._ftp_factory),
-            on_ok=self._populate_remote_mods,
-            on_err=lambda e: self._mods_status_lbl.setText(f"PS5 mod list failed: {e}"),
+            on_ok=self._mods_browser.set_remote_mods,
+            on_err=lambda e: self._mods_browser.set_status_text(f"PS5 mod list failed: {e}"),
         )
 
-    def _populate_remote_mods(self, entries: list[dict[str, Any]]) -> None:
-        self._remote_mods_list.clear()
-        for entry in entries:
-            item = QListWidgetItem(str(entry["name"]))
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self._remote_mods_list.addItem(item)
-
-    def _delete_selected_remote_mod(self) -> None:
-        if self._port is None:
+    def _delete_remote_mod_by_name(self, mod_name: str) -> None:
+        if self._port is None or not mod_name:
             return
-        item = self._remote_mods_list.currentItem()
-        if item is None:
-            return
-        mod_name = str(item.data(Qt.ItemDataRole.UserRole)["name"])
         slug = resolve_data_slug(self._port, self._port_config)
         self._run_task(
             lambda _cb: delete_remote_mod(self._ps5_cfg, slug, mod_name, ftp_factory=self._ftp_factory),
             on_ok=lambda n: (
-                self._mods_status_lbl.setText(f"Removed '{mod_name}' ({n} entries deleted)."),
+                self._mods_browser.set_status_text(f"Removed '{mod_name}' ({n} entries deleted)."),
                 self._refresh_remote_mods(),
             ),
-            on_err=lambda e: self._mods_status_lbl.setText(f"Delete failed: {e}"),
+            on_err=lambda e: self._mods_browser.set_status_text(f"Delete failed: {e}"),
             write=True,
         )
 
-    def _search_gamebanana(self) -> None:
+    def _install_gb_mod(self, mod: GameBananaMod, file_index: int = 0) -> None:
         if self._port is None:
             return
-        game_id = resolve_gamebanana_game_id(self._port, self._port_config)
-        if game_id <= 0:
-            return
-        query = self._gb_search_edit.text().strip()
-        self._mods_status_lbl.setText(f"Searching GameBanana (Game {game_id})...")
-        self._run_task(
-            lambda _cb: fetch_mods_page(game_id, page=1, search=query),
-            on_ok=self._populate_gb_results,
-            on_err=lambda e: self._mods_status_lbl.setText(f"GameBanana search failed: {e}"),
-        )
-
-    def _populate_gb_results(self, payload: tuple[list[GameBananaMod], int]) -> None:
-        mods, total = payload
-        self._gb_mods_cache = list(mods)
-        self._gb_results_list.clear()
-        for mod in mods:
-            self._gb_results_list.addItem(f"{mod.name} — by {mod.author or 'unknown'} ({mod.downloads} dl)")
-        self._mods_status_lbl.setText(f"Found {total} GameBanana mods (showing {len(mods)}).")
-
-    def _install_selected_gb_mod(self) -> None:
-        if self._port is None:
-            return
-        row = self._gb_results_list.currentRow()
-        if row < 0 or row >= len(self._gb_mods_cache):
-            return
-        mod = self._gb_mods_cache[row]
         port_id = self._port.id
-        self._mods_status_lbl.setText(f"Downloading & validating '{mod.name}'...")
+        slug = resolve_data_slug(self._port, self._port_config)
+        upload_to_ps5 = bool(self._ps5_cfg.host)
+        self._mods_browser.set_status_text(f"Downloading & validating '{mod.name}'...")
+
+        def _do_install(cb: Callable[[str], None]) -> tuple[StagedMod, list[str]]:
+            staged = download_and_stage_mod(
+                port_id, mod, file_index=file_index, progress_cb=lambda _p, m: cb(m)
+            )
+            uploaded: list[str] = []
+            if upload_to_ps5:
+                cb(f"Uploading '{staged.name}' to PS5 ({self._ps5_cfg.storage_root})...")
+                uploaded = upload_mod_folder(
+                    self._ps5_cfg, slug, staged.path, staged.name, progress_cb=cb, ftp_factory=self._ftp_factory
+                )
+            return staged, uploaded
+
+        def _on_installed(res: tuple[StagedMod, list[str]]) -> None:
+            staged, uploaded = res
+            self._refresh_staged_mods_list()
+            if uploaded:
+                self._mods_browser.set_status_text(
+                    f"Installed '{staged.name}' to PS5 ({len(uploaded)} files)."
+                )
+                self._refresh_remote_mods()
+            else:
+                self._mods_browser.set_status_text(
+                    f"Staged '{staged.name}' locally (configure PS5 IP to upload)."
+                )
+
         self._run_task(
-            lambda cb: download_and_stage_mod(port_id, mod, progress_cb=lambda _p, m: cb(m)),
-            on_ok=lambda staged: (
-                self._mods_status_lbl.setText(f"Staged '{staged.name}' from GameBanana."),
-                self._refresh_staged_mods_list(),
-            ),
-            on_err=lambda e: self._mods_status_lbl.setText(f"Mod install failed: {e}"),
-            on_msg=self._mods_status_lbl.setText,
+            _do_install,
+            on_ok=_on_installed,
+            on_err=lambda e: self._mods_browser.set_status_text(f"Mod install failed: {e}"),
+            on_msg=self._mods_browser.set_status_text,
             write=True,
         )
 

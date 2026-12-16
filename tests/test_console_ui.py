@@ -766,18 +766,35 @@ def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
 ) -> None:
     app = _app()
     import hub.game_workspace as gw
+    import hub.mods_browser as mb
     from hub.game_workspace import GameWorkspaceWidget
     from hub.mods import GameBananaMod
+    from hub.ps5_ftp import InstalledTitleStatus
 
     totk = _catalog_port("totk")
-    gb_queries: list[tuple[int, str]] = []
+    gb_queries: list[tuple[int, str, str, bool]] = []
 
-    def fake_fetch_mods_page(game_id: int, *, page: int = 1, search: str = "", **kwargs):
-        gb_queries.append((game_id, search))
-        return (
-            [GameBananaMod(mod_id=101, name="Linkle Mod", author="TestAuthor", downloads=4200)],
-            1,
-        )
+    def fake_browse_mods(game_id: int, *, query: str = "", sort: str = "default", ps5_romfs_only: bool = True, **kwargs):
+        gb_queries.append((game_id, query, sort, ps5_romfs_only))
+        return [
+            GameBananaMod(
+                mod_id=101,
+                name="Ronza's Armor",
+                author="Orbiterrr",
+                category="Playable Characters",
+                likes=7,
+                views=457,
+                summary="Armor from Age of Imprisonment.",
+            ),
+            GameBananaMod(
+                mod_id=102,
+                name="Steam Controller Icons",
+                author="LolcatPlays",
+                category="UI",
+                likes=12,
+                summary="Clean controller icons.",
+            ),
+        ]
 
     fetched_urls: list[str] = []
     downloaded_png = _make_cover_png(tmp_path / "fetched.png", (200, 50, 90, 255))
@@ -786,18 +803,81 @@ def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
         fetched_urls.append(url)
         return downloaded_png
 
-    monkeypatch.setattr(gw, "fetch_mods_page", fake_fetch_mods_page)
+    monkeypatch.setattr(mb, "browse_gamebanana_mods", fake_browse_mods)
+    monkeypatch.setattr(mb, "fetch_mod_image_bytes", lambda url, **kw: None)
     monkeypatch.setattr(gw, "fetch_cover_from_url", fake_fetch_cover_from_url)
     monkeypatch.setattr(gw, "probe_runtime_status", lambda: None)
 
     ws = GameWorkspaceWidget(offline_preview=False)
     try:
         ws.set_port(totk)
-        # Opening Mods tab MUST auto-fetch GameBanana mods immediately without clicking Search
+
+        # Pack .ffpkg checkbox shows clear visible note to leave unchecked for fast eboot.bin updates
+        ffpkg_note = (ws._ffpkg_check.text() + " " + ws._ffpkg_hint_lbl.text()).lower()
+        assert "unchecked" in ffpkg_note and "fast" in ffpkg_note
+
+        # mode="none" with existing saves MUST NOT display "Installed (none)"
+        ws._on_ps5_title_detected(
+            InstalledTitleStatus(
+                title_id="PPSA99199",
+                data_slug="totk-ps5",
+                storage_root="/data",
+                title_root="/data/homebrew/PPSA99199",
+                data_root="/data/totk-ps5",
+                mode="none",
+                has_saves=True,
+            )
+        )
+        assert "installed (none)" not in ws._ps5_status_badge.text().lower()
+        assert "not installed" in ws._ps5_status_badge.text().lower()
+
+        # Opening Mods tab MUST auto-fetch GameBanana mods into rich 2-column Mod Cards
         assert ws.set_current_tab("mods") is True
-        _pump_until(lambda: len(gb_queries) == 1 and ws._gb_results_list.count() == 1 and not ws.is_busy())
-        assert gb_queries == [(7617, "")]
-        assert "Linkle Mod" in ws._gb_results_list.item(0).text()
+        _pump_until(lambda: len(gb_queries) == 1 and len(ws._mods_browser.visible_cards()) == 2 and not ws.is_busy())
+        assert gb_queries == [(7617, "", "default", True)]
+        assert ws._mods_browser.visible_cards()[0].mod.name == "Ronza's Armor"
+
+        # Category filter pill narrows cards cleanly
+        ws._mods_browser.select_category("ui")
+        app.processEvents()
+        assert [c.mod.name for c in ws._mods_browser.visible_cards()] == ["Steam Controller Icons"]
+        ws._mods_browser.select_category("all")
+        app.processEvents()
+        assert len(ws._mods_browser.visible_cards()) == 2
+
+        # ModDetailDialog builds cleanly with file picker, gallery, description, and Install to PS5
+        detail_mod = GameBananaMod(
+            mod_id=101,
+            name="Ronza's Armor",
+            author="Orbiterrr",
+            category="Riju Add-ons",
+            likes=7,
+            views=457,
+            summary="Full armor description.",
+            profile_url="https://gamebanana.com/mods/101",
+            files=[
+                {
+                    "_idRow": 1,
+                    "_sFile": "ronzaarmormod.zip",
+                    "_nFilesize": 7_200_000,
+                    "_sDownloadUrl": "https://files.gamebanana.com/mods/ronzaarmormod.zip",
+                }
+            ],
+        )
+        dlg = mb.ModDetailDialog(
+            detail_mod,
+            has_ps5=True,
+            fetch_detail_fn=lambda m: detail_mod,
+            fetch_img_fn=lambda u: None,
+        )
+        try:
+            assert "Ronza's Armor" in dlg.windowTitle()
+            assert dlg.file_combo.count() == 1
+            assert "ronzaarmormod.zip" in dlg.file_combo.itemText(0)
+            assert "Install to PS5" in dlg.install_btn.text()
+        finally:
+            dlg.shutdown()
+            dlg.close()
 
         # Artwork tab MUST allow fetching an internet cover image URL
         assert ws.set_current_tab("artwork") is True

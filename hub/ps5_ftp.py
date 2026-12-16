@@ -407,11 +407,29 @@ def _parse_list_lines(lines: list[str]) -> list[tuple[str, bool, int | None]]:
 
 
 def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | None]]:
-    """List directory entries as ``(name, is_dir, size_or_none)`` via MLSD -> LIST -> NLST."""
+    """List directory entries as ``(name, is_dir, size_or_none)`` via CWD verification + MLSD -> LIST -> NLST.
+
+    PS5 ``ftpsrv`` / ``etaHEN`` FTP servers often ignore a non-existent path argument
+    on ``LIST <missing_dir>`` and return the root ``/`` directory listing instead.
+    Always verify ``CWD remote_dir`` first and return ``[]`` if the directory does not exist.
+    """
+    target = posixpath.normpath(remote_dir)
+    try:
+        ftp.cwd(target)
+    except (*ftplib.all_errors, OSError):
+        return []
+    if hasattr(ftp, "pwd"):
+        try:
+            cur = posixpath.normpath(str(ftp.pwd() or ""))
+            if cur and cur != target:
+                return []
+        except (*ftplib.all_errors, OSError):
+            pass
+
     if hasattr(ftp, "mlsd"):
         try:
             out: list[tuple[str, bool, int | None]] = []
-            for name, facts in ftp.mlsd(remote_dir):
+            for name, facts in ftp.mlsd(target):
                 if not name or name in (".", ".."):
                     continue
                 ftype = str(facts.get("type", "")).lower()
@@ -427,13 +445,13 @@ def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | 
 
     lines: list[str] = []
     try:
-        ftp.retrlines(f"LIST {remote_dir}", lines.append)
+        ftp.retrlines(f"LIST {target}", lines.append)
         return _parse_list_lines(lines)
     except ftplib.error_perm:
         pass
 
     try:
-        names = ftp.nlst(remote_dir)
+        names = ftp.nlst(target)
     except ftplib.error_perm:
         return []
     fallback: list[tuple[str, bool, int | None]] = []
@@ -441,7 +459,7 @@ def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | 
         base = posixpath.basename(raw_name.rstrip("/"))
         if not base or base in (".", ".."):
             continue
-        child = f"{remote_dir.rstrip('/')}/{base}"
+        child = f"{target.rstrip('/')}/{base}"
         is_dir = False
         try:
             ftp.cwd(child)
