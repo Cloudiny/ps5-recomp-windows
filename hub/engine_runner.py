@@ -98,6 +98,11 @@ def classify_build_stage(pct: int, message: str) -> int:
     """Map builder percentage and log message onto the 6-stage pipeline index (0..5)."""
     lower = (message or "").lower()
 
+    # Hub WSL acceleration lines carry user paths (which may contain any token), so match first.
+    if "[sync]" in lower:
+        return 4
+    if "[cache]" in lower:
+        return 1
     if any(tok in lower for tok in ("deploy", "ps5_ftp", "uploading to ps5", "ftp")):
         return 5
     if any(

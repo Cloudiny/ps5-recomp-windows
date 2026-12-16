@@ -494,6 +494,230 @@ def ensure_shared_sdk(progress: ProgressCb | None = None, base_root: Path | None
     return SHARED_SDK_LINUX_DIR
 
 
+# ── Build engine (WSL disk) relocation ─────────────────────────────────────────
+_LXSS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
+_MOVE_FREE_MARGIN = 10 * 1024**3
+_MOVE_UNSUPPORTED_RE = re.compile(
+    r"invalid command line|unknown option|unrecognized option|not recognized|usage:",
+    re.IGNORECASE,
+)
+_DRIVE_TYPES = {0: "Unknown", 1: "Unavailable", 2: "Removable", 3: "Fixed", 4: "Network", 5: "CD-ROM", 6: "RAM disk"}
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _lxss_distro_subkey(distro: str) -> str | None:
+    import winreg  # type: ignore[import-not-found]
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _LXSS_KEY) as root:
+        idx = 0
+        while True:
+            try:
+                name = winreg.EnumKey(root, idx)
+            except OSError:
+                return None
+            idx += 1
+            try:
+                with winreg.OpenKey(root, name) as key:
+                    dist_name, _ = winreg.QueryValueEx(key, "DistributionName")
+            except OSError:
+                continue
+            if str(dist_name).casefold() == distro.casefold():
+                return f"{_LXSS_KEY}\\{name}"
+
+
+def _read_lxss_base_path(distro: str = DISTRO) -> Path | None:
+    """BasePath of *distro* from HKCU\\...\\Lxss (Windows only)."""
+    import winreg  # type: ignore[import-not-found]
+
+    try:
+        sub = _lxss_distro_subkey(distro)
+        if sub is None:
+            return None
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub) as key:
+            base, _ = winreg.QueryValueEx(key, "BasePath")
+    except OSError:
+        return None
+    raw = str(base)
+    if raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    return Path(raw)
+
+
+def _set_default_uid(uid: int, distro: str = DISTRO) -> None:
+    """Restore the distro's default login user (``DefaultUid``) after an import."""
+    import winreg  # type: ignore[import-not-found]
+
+    sub = _lxss_distro_subkey(distro)
+    if sub is None:
+        raise RuntimeError(f"{distro} is not registered in WSL.")
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "DefaultUid", 0, winreg.REG_DWORD, int(uid))
+
+
+def wsl_distro_location(distro: str = DISTRO) -> Path | None:
+    """Folder holding the build engine's ext4.vhdx, or None (not Windows / not installed)."""
+    if not _is_windows():
+        return None
+    return _read_lxss_base_path(distro)
+
+
+def wsl_disk_usage(distro: str = DISTRO) -> int | None:
+    """Size in bytes of the build engine's ext4.vhdx, or None when unknown."""
+    loc = wsl_distro_location(distro)
+    if loc is None:
+        return None
+    vhdx = loc / "ext4.vhdx"
+    try:
+        return vhdx.stat().st_size
+    except OSError:
+        return None
+
+
+def _existing_ancestor(path: Path) -> Path:
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def describe_drive(path: Path) -> dict[str, Any]:
+    """Free/total space and drive type (Fixed, Removable, Network...) for *path*'s volume."""
+    anchor = _existing_ancestor(Path(path))
+    usage = shutil.disk_usage(anchor)
+    kind = "Local"
+    if _is_windows():
+        try:
+            import ctypes
+
+            root = Path(anchor).anchor or str(anchor)
+            kind = _DRIVE_TYPES.get(int(ctypes.windll.kernel32.GetDriveTypeW(root)), "Unknown")  # type: ignore[attr-defined]
+        except (OSError, AttributeError, ValueError):
+            kind = "Unknown"
+    return {"root": Path(anchor).anchor or str(anchor), "free": int(usage[2]), "total": int(usage[0]), "type": kind}
+
+
+def list_candidate_drives() -> list[dict[str, Any]]:
+    """Writable local drives that could hold the build engine (Windows only)."""
+    if not _is_windows():
+        return []
+    roots = [f"{chr(c)}:\\" for c in range(ord("C"), ord("Z") + 1) if os.path.exists(f"{chr(c)}:\\")]
+    out: list[dict[str, Any]] = []
+    for root in roots:
+        try:
+            info = describe_drive(Path(root))
+        except OSError:
+            continue
+        if info["type"] in ("Fixed", "Removable"):
+            out.append(info)
+    return out
+
+
+def _verify_engine(distro: str) -> bool:
+    proc = _wsl("-d", distro, "-u", WSL_USER, "--cd", "/", "--exec", "/bin/cat", MARKER_PATH, timeout=180)
+    return proc.returncode == 0 and decode_wsl(proc.stdout).strip() == MARKER
+
+
+def move_wsl_distro(
+    target_dir: Path | str,
+    progress_cb: ProgressCb | None = None,
+    *,
+    build_running: bool = False,
+    distro: str = DISTRO,
+) -> Path:
+    """Relocate the build engine's WSL disk to *target_dir* (e.g. an external SSD).
+
+    Tries ``wsl --manage <distro> --move``; on WSL builds without it, falls back to
+    export -> unregister -> import (the export archive is kept until the new location
+    is verified, and is re-imported at the old location if anything fails).
+    """
+    if not _is_windows():
+        raise NotImplementedError("Moving the build engine is only available on Windows.")
+    if build_running:
+        raise RuntimeError("Wait for the current build to finish before moving the build engine.")
+
+    def report(pct: int, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(pct, msg)
+
+    current = wsl_distro_location(distro)
+    if current is None:
+        raise RuntimeError(f"The build engine ({distro}) is not installed yet.")
+    target = Path(target_dir)
+    cur_norm = os.path.normcase(os.path.abspath(current))
+    tgt_norm = os.path.normcase(os.path.abspath(target))
+    if tgt_norm == cur_norm or tgt_norm.startswith(cur_norm + os.sep):
+        raise RuntimeError("Choose a folder outside the current build engine location.")
+    if (target / "ext4.vhdx").exists():
+        raise RuntimeError(f"{target} already contains a WSL disk (ext4.vhdx). Choose an empty folder.")
+
+    vhdx_size = wsl_disk_usage(distro) or 0
+    free = int(shutil.disk_usage(_existing_ancestor(target))[2])
+    needed = vhdx_size + _MOVE_FREE_MARGIN
+    if free < needed:
+        raise RuntimeError(
+            f"Not enough free space on {target.anchor or target}: {needed / 1024**3:.1f} GiB needed "
+            f"(engine disk + 10 GiB), {free / 1024**3:.1f} GiB free space available."
+        )
+
+    report(5, f"Stopping the build engine ({distro})...")
+    _wsl("--terminate", distro, timeout=120)
+
+    report(10, f"Moving the build engine to {target}...")
+    moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600)
+    if moved.returncode == 0:
+        report(90, "Verifying the build engine at its new location...")
+        if not _verify_engine(distro):
+            raise RuntimeError("The build engine was moved but did not start correctly. Run Build again to repair it.")
+        report(100, f"Build engine moved to {target}.")
+        return target
+
+    detail = "\n".join(p for p in (decode_wsl(moved.stdout), decode_wsl(moved.stderr)) if p)
+    if not _MOVE_UNSUPPORTED_RE.search(detail):
+        raise RuntimeError(f"Moving the build engine failed (rc={moved.returncode}): {detail}")
+
+    # Fallback for WSL versions without `--manage --move`.
+    target.mkdir(parents=True, exist_ok=True)
+    archive = target / f"{distro}-export.tar"
+    report(15, "This WSL version cannot move disks directly; exporting the build engine (this can take a while)...")
+    _checked("--export", distro, archive, timeout=4 * 3600)
+    if not archive.is_file() or archive.stat().st_size == 0:
+        raise RuntimeError("Exporting the build engine failed; nothing was changed.")
+
+    report(55, "Unregistering the build engine at the old location...")
+    _checked("--unregister", distro, timeout=600)
+    report(65, f"Importing the build engine at {target}...")
+    try:
+        _checked("--import", distro, target, archive, "--version", "2", timeout=4 * 3600)
+        uid = int(_checked("-d", distro, "-u", "root", "--exec", "id", "-u", WSL_USER).strip())
+        _set_default_uid(uid, distro)
+        if not _verify_engine(distro):
+            raise RuntimeError("the imported build engine failed verification")
+    except Exception as exc:
+        report(70, "Import failed; restoring the build engine at its previous location...")
+        restored = False
+        try:
+            _wsl("--unregister", distro, timeout=600)
+            _checked("--import", distro, current, archive, "--version", "2", timeout=4 * 3600)
+            uid = int(_checked("-d", distro, "-u", "root", "--exec", "id", "-u", WSL_USER).strip())
+            _set_default_uid(uid, distro)
+            restored = _verify_engine(distro)
+        except Exception:
+            restored = False
+        where = "restored at its previous location" if restored else f"backed up in {archive}"
+        raise RuntimeError(f"Moving the build engine failed ({exc}). The engine was {where}.") from exc
+
+    report(95, "Removing the temporary export...")
+    try:
+        archive.unlink()
+    except OSError:
+        pass
+    report(100, f"Build engine moved to {target}.")
+    return target
+
+
 def ensure_wsl_7zip(distro: str = DISTRO, progress: ProgressCb | None = None) -> bool:
     """Ensure `7z` (`p7zip-full`) is available inside PS5RecompHub-v2 (best-effort, offline-safe)."""
     probe = _wsl(

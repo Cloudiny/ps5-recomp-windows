@@ -27,6 +27,11 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+try:  # imported as ``hub.wsl_entry_bridge`` (tests) or run as a script inside WSL
+    from hub import wsl_accel
+except ImportError:  # pragma: no cover - script mode: hub/ itself is sys.path[0]
+    import wsl_accel  # type: ignore[no-redef]
+
 UNIVERSAL_MARKER = os.environ.get("PS5_UNIVERSAL_WSL_MARKER", "ps5recomp-hub-v2")
 UNIVERSAL_MARKER_PATH = Path(os.environ.get("PS5_UNIVERSAL_WSL_MARKER_PATH", "/etc/ps5recomp-hub-v2"))
 UNIVERSAL_SDK_DIR = Path(
@@ -556,6 +561,173 @@ def run_hub_supervisor(
         sys.stdout = orig_stdout
 
 
+class _AccelStdout:
+    """Line-buffered stdout wrapper that withholds ``__HUB_RESULT__`` until output sync finished."""
+
+    def __init__(self, target: Any, result_file: Path | None = None) -> None:
+        self._target = target
+        self._result_file = result_file
+        self._buf = ""
+        self.result_line: str | None = None
+        self.cancelled = False
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        self._buf += data
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            self._line(line.rstrip("\r"))
+        return len(data)
+
+    def flush(self) -> None:
+        self._target.flush()
+
+    def finish(self) -> None:
+        if self._buf:
+            self._line(self._buf.rstrip("\r"))
+            self._buf = ""
+        self._target.flush()
+
+    def _line(self, line: str) -> None:
+        if line.startswith(HUB_RESULT_PREFIX):
+            self.result_line = line
+            if self._result_file is not None:
+                tmp = self._result_file.with_name(self._result_file.name + ".tmp")
+                tmp.write_text(line, encoding="utf-8")
+                os.replace(tmp, self._result_file)
+            return
+        if line.startswith(HUB_CANCELLED_PREFIX):
+            self.cancelled = True
+        self._target.write(line + "\n")
+        self._target.flush()
+
+
+def _run_accelerated(
+    action: str,
+    payload: dict[str, Any],
+    run_fn: Any,
+    *,
+    port_slug: str,
+) -> int:
+    """Windows/WSL only: run *run_fn* with dump cache + ext4 output staging, then sync back."""
+    out = sys.stdout
+    if os.environ.get(wsl_accel.ACTIVE_ENV) == "1":
+        # Nested child (spawned by a port supervisor): hand the result to the outer bridge.
+        result_file = os.environ.get(wsl_accel.RESULT_FILE_ENV, "")
+        if not result_file:
+            return int(run_fn(payload))
+        capture = _AccelStdout(out, Path(result_file))
+        sys.stdout = capture  # type: ignore[assignment]
+        try:
+            return int(run_fn(payload))
+        finally:
+            capture.finish()
+            sys.stdout = out
+
+    def emit(pct: int, msg: str) -> None:
+        out.write(HUB_PROGRESS_PREFIX + json.dumps({"pct": int(pct), "message": msg}) + "\n")
+        out.flush()
+
+    try:
+        ctx = wsl_accel.accelerate_payload(
+            action,
+            payload,
+            slug=port_slug,
+            distro=os.environ.get("WSL_DISTRO_NAME", ""),
+            emit=emit,
+        )
+    except wsl_accel.AccelCancelled:
+        out.write(
+            HUB_CANCELLED_PREFIX
+            + json.dumps({"mode": "keep", "message": "Build cancelled while caching the game dump; no output changed."})
+            + "\n"
+        )
+        out.flush()
+        return 0
+
+    saved_env = {k: os.environ.get(k) for k in (wsl_accel.ACTIVE_ENV, wsl_accel.RESULT_FILE_ENV)}
+    os.environ[wsl_accel.ACTIVE_ENV] = "1"
+    if ctx.plan is None:
+        try:
+            return int(run_fn(ctx.payload))
+        finally:
+            _restore_env(saved_env)
+
+    fd, result_name = tempfile.mkstemp(prefix="ps5hub-result-", suffix=".txt")
+    os.close(fd)
+    result_file = Path(result_name)
+    result_file.unlink()
+    os.environ[wsl_accel.RESULT_FILE_ENV] = str(result_file)
+    holder = _AccelStdout(out)
+    sys.stdout = holder  # type: ignore[assignment]
+    try:
+        rc = int(run_fn(ctx.payload))
+    finally:
+        holder.finish()
+        sys.stdout = out
+        _restore_env(saved_env)
+        nested_line: str | None = None
+        if result_file.is_file():
+            nested_line = result_file.read_text(encoding="utf-8").strip()
+            result_file.unlink(missing_ok=True)
+
+    result_line = holder.result_line or nested_line
+    if result_line is not None:
+        try:
+            raw = json.loads(result_line[len(HUB_RESULT_PREFIX) :])
+            if isinstance(raw, dict):
+                raw = wsl_accel.rewrite_result_payload(raw, ctx.plan)
+            result_line = HUB_RESULT_PREFIX + json.dumps(raw)
+        except ValueError:
+            pass
+
+    if rc != 0 or holder.cancelled or result_line is None:
+        if result_line is not None and not holder.cancelled:
+            out.write(result_line + "\n")
+            out.flush()
+        return rc
+
+    try:
+        synced = wsl_accel.finish_staging(ctx, emit=emit)
+    except Exception as exc:
+        out.write(f"[err] Copying the build output to {ctx.plan.user_root} failed: {exc}\n")
+        out.flush()
+        return 1
+    if not synced:
+        out.write(
+            HUB_CANCELLED_PREFIX
+            + json.dumps(
+                {
+                    "mode": "keep",
+                    "message": (
+                        "Build finished but copying the output was cancelled. The complete build is kept "
+                        "in the WSL cache and is copied on the next build."
+                    ),
+                }
+            )
+            + "\n"
+        )
+        out.flush()
+        return 0
+    out.write(result_line + "\n")
+    out.flush()
+    return 0
+
+
+def _restore_env(saved: dict[str, str | None]) -> None:
+    for key, val in saved.items():
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
+
+
+def _accel_port_slug() -> str:
+    cfg = _read_port_config(Path.cwd())
+    return str(cfg.get("slug") or cfg.get("title_id") or Path.cwd().name)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
@@ -581,13 +753,23 @@ def main(argv: list[str] | None = None) -> int:
             return run_supervisor(payload, Path(__file__).resolve())
         if mode == "hub_entry":
             action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
-            return run_hub_entry(action, payload, native_linux=False)
+            return _run_accelerated(
+                action,
+                payload,
+                lambda p: run_hub_entry(action, p, native_linux=False),
+                port_slug=_accel_port_slug(),
+            )
         if mode == "hub_linux_entry":
             action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
             return run_hub_entry(action, payload, native_linux=True)
         if mode == "hub_supervisor":
             action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
-            return run_hub_supervisor(action, payload, Path(__file__).resolve(), native_linux=False)
+            return _run_accelerated(
+                action,
+                payload,
+                lambda p: run_hub_supervisor(action, p, Path(__file__).resolve(), native_linux=False),
+                port_slug=_accel_port_slug(),
+            )
         if mode == "hub_linux":
             action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
             return run_hub_supervisor(action, payload, Path(__file__).resolve(), native_linux=True)
