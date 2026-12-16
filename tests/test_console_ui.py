@@ -1,0 +1,662 @@
+# ps5-recomp-windows — Offscreen PyQt6 tests for console UI primitives & GameWorkspaceWidget.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Strict TDD test suite for hub.console_ui and hub.game_workspace."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PIL import Image
+from PyQt6.QtCore import QEvent, QObject, QThread, Qt
+from PyQt6.QtGui import QColor, QKeyEvent
+from PyQt6.QtWidgets import QApplication, QGroupBox, QLabel, QLineEdit, QPlainTextEdit, QPushButton
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from hub import catalog  # noqa: E402
+from hub.artwork import staged_artwork_dir  # noqa: E402
+from hub.ps5_ftp import PS5ConnectionConfig  # noqa: E402
+
+
+_QT_APP: QApplication | None = None
+
+
+def _app() -> QApplication:
+    global _QT_APP
+    inst = QApplication.instance()
+    if isinstance(inst, QApplication):
+        _QT_APP = inst
+        return inst
+    _QT_APP = QApplication(["ps5-recomp-hub-console-test"])
+    return _QT_APP
+
+
+def _pump_until(predicate, *, timeout_s: float = 3.0) -> None:
+    app = _app()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return
+        time.sleep(0.01)
+    app.processEvents()
+    assert predicate(), "Timed out waiting for Qt condition"
+
+
+@pytest.fixture
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    return tmp_path
+
+
+def _catalog_port(port_id: str) -> catalog.PortEntry:
+    entries, _ = catalog.load_catalog(prefer_live=False)
+    for entry in entries:
+        if entry.id == port_id:
+            return entry
+    raise AssertionError(f"Missing port {port_id!r} in fallback catalog")
+
+
+def _make_cover_png(path: Path, rgba: tuple[int, int, int, int] = (48, 128, 240, 255)) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGBA", (600, 900), rgba)
+    for y in range(120, 420):
+        for x in range(100, 500):
+            img.putpixel((x, y), (245, 197, 66, 255))
+    img.save(path, format="PNG")
+    return path
+
+
+def test_dualsense_icon_renders_1x_and_2x_dpr_and_colors() -> None:
+    _app()
+    from hub.console_ui import DUALSENSE_COLORS, DualSenseIcon
+
+    expected_colors = {
+        "cross": "#7cb8ff",
+        "✕": "#7cb8ff",
+        "circle": "#ff7c7c",
+        "○": "#ff7c7c",
+        "triangle": "#6be3b0",
+        "△": "#6be3b0",
+        "square": "#e58cff",
+        "□": "#e58cff",
+    }
+    for sym, hex_col in expected_colors.items():
+        icon = DualSenseIcon(sym, size=28)
+        assert icon.color().name().lower() == hex_col
+        pm_1x = icon.to_pixmap(dpr=1.0)
+        pm_2x = icon.to_pixmap(dpr=2.0)
+        assert not pm_1x.isNull()
+        assert not pm_2x.isNull()
+        assert pm_1x.width() == 28 and pm_1x.height() == 28
+        assert pm_2x.width() == 56 and pm_2x.height() == 56
+        assert pm_2x.devicePixelRatio() == pytest.approx(2.0)
+        img = pm_1x.toImage()
+        target = QColor(hex_col)
+        found_target = any(
+            abs(img.pixelColor(x, y).red() - target.red()) < 45
+            and abs(img.pixelColor(x, y).green() - target.green()) < 45
+            and abs(img.pixelColor(x, y).blue() - target.blue()) < 45
+            for y in range(img.height())
+            for x in range(img.width())
+        )
+        assert found_target, f"Symbol {sym!r} did not paint expected color {hex_col}"
+        icon.close()
+
+    for shoulder in ("l1", "L1", "r1", "R1"):
+        badge = DualSenseIcon(shoulder, size=28)
+        pm_1x = badge.to_pixmap(dpr=1.0)
+        pm_2x = badge.to_pixmap(dpr=2.0)
+        assert not pm_1x.isNull() and not pm_2x.isNull()
+        assert pm_2x.width() > pm_1x.width()
+        assert pm_2x.devicePixelRatio() == pytest.approx(2.0)
+        badge.close()
+
+    assert DUALSENSE_COLORS["square"].lower() == "#e58cff"
+
+
+def test_console_hint_bar_updates_between_home_and_workspace() -> None:
+    _app()
+    from hub.console_ui import ConsoleHintBar
+
+    bar = ConsoleHintBar()
+    try:
+        bar.set_mode("home")
+        home_hints = bar.hints()
+        assert len(home_hints) >= 3
+        home_labels = " ".join(label for _, label in home_hints).lower()
+        assert "workspace" in home_labels or "open" in home_labels
+
+        bar.set_mode("workspace", tab_key="build")
+        ws_hints = bar.hints()
+        assert ws_hints != home_hints
+        ws_labels = " ".join(label for _, label in ws_hints).lower()
+        assert "tab" in ws_labels or "back" in ws_labels or "home" in ws_labels
+
+        custom = [("✕", "Build PS5"), ("○", "Back Home")]
+        bar.set_hints(custom)
+        assert bar.hints() == custom
+    finally:
+        bar.close()
+
+
+def test_console_tab_bar_hides_mods_and_step_tab_skips_hidden() -> None:
+    _app()
+    from hub.console_ui import ConsoleTabBar
+
+    tabs = ConsoleTabBar()
+    try:
+        seen: list[str] = []
+        tabs.tab_changed.connect(seen.append)
+
+        assert tabs.is_tab_visible("mods") is True
+        assert tabs.current_key() == "build"
+
+        tabs.set_tab_visible("mods", False)
+        assert tabs.is_tab_visible("mods") is False
+        assert "mods" not in tabs.visible_tab_keys()
+
+        assert tabs.step_tab(+1) == "saves"
+        assert tabs.current_key() == "saves"
+        assert tabs.step_tab(-1) == "build"
+        assert tabs.current_key() == "build"
+
+        # Wrap backwards from first visible tab to last visible tab
+        assert tabs.step_tab(-1) == "settings"
+        assert tabs.step_tab(+1) == "build"
+        assert "mods" not in seen
+
+        # Hiding active tab falls back cleanly to a visible tab
+        tabs.set_tab_visible("mods", True)
+        tabs.set_current_tab("mods")
+        assert tabs.current_key() == "mods"
+        tabs.set_tab_visible("mods", False)
+        assert tabs.current_key() != "mods"
+        assert tabs.is_tab_visible(tabs.current_key()) is True
+
+        # cycle_tab alias works identically
+        assert tabs.cycle_tab(+1) in tabs.visible_tab_keys()
+    finally:
+        tabs.close()
+
+
+def test_six_stage_progress_bar_stages_alias_and_zero_idle_cpu() -> None:
+    _app()
+    from hub.console_ui import SixStageProgressBar, StagedProgressWidget
+
+    assert StagedProgressWidget is SixStageProgressBar
+    bar = SixStageProgressBar()
+    try:
+        labels = [lbl.text() for lbl in bar.findChildren(QLabel)]
+        joined = " ".join(labels)
+        for stage_name in ("Engine", "Dump", "Build", "Shaders", "Pack", "Deploy"):
+            assert stage_name in joined
+
+        assert bar._pulse_timer.isActive() is False
+        assert bar.is_animating() is False
+
+        bar.set_stage(2, "Recompiling C++", active=True)
+        bar.set_progress(45, "Compiling modules")
+        assert bar.stage_index() == 2
+        assert bar.percent() == 45
+        assert bar._pulse_timer.isActive() is True
+        assert bar.is_animating() is True
+
+        bar.set_complete("Build finished")
+        assert bar.percent() == 100
+        assert bar._pulse_timer.isActive() is False
+        assert bar.is_animating() is False
+
+        bar.set_stage(1, "Extracting dump", active=True)
+        assert bar._pulse_timer.isActive() is True
+        bar.set_cancelled("Cancelled")
+        assert bar._pulse_timer.isActive() is False
+
+        bar.set_stage(3, "Shaders", active=True)
+        assert bar._pulse_timer.isActive() is True
+        bar.set_failed("Error")
+        assert bar._pulse_timer.isActive() is False
+
+        bar.set_stage(0, "Engine", active=True)
+        assert bar._pulse_timer.isActive() is True
+        bar.reset()
+        assert bar.percent() == 0
+        assert bar._pulse_timer.isActive() is False
+    finally:
+        bar.close()
+
+
+def test_ps5_connection_dialog_loads_saves_and_probes(isolated_env: Path) -> None:
+    _app()
+    from hub.console_ui import PS5ConnectionDialog
+
+    catalog.set_ps5_prefs(ip="192.168.1.42", port=2121, storage="/mnt/ext1")
+    probed_configs: list[PS5ConnectionConfig] = []
+
+    def fake_probe(cfg: PS5ConnectionConfig) -> list[str]:
+        probed_configs.append(cfg)
+        return ["/mnt/ext1", "/data"]
+
+    dlg = PS5ConnectionDialog(probe_fn=fake_probe)
+    try:
+        cfg0 = dlg.connection_config()
+        assert cfg0.host == "192.168.1.42"
+        assert cfg0.port == 2121
+        assert cfg0.storage_root == "/mnt/ext1"
+
+        dlg.host_input.setText("10.0.0.88")
+        dlg.port_input.setValue(2222)
+        dlg.storage_combo.setCurrentText("/data")
+
+        dlg.test_connection()
+        _pump_until(lambda: len(probed_configs) == 1 and not dlg.is_probing())
+        assert probed_configs[0].host == "10.0.0.88"
+        assert probed_configs[0].port == 2222
+        assert "/mnt/ext1" in dlg.status_label.text()
+
+        dlg.accept()
+        saved = catalog.get_ps5_prefs()
+        assert saved == {
+            "ps5_ip": "10.0.0.88",
+            "ps5_port": 2222,
+            "ps5_storage": "/data",
+        }
+    finally:
+        dlg.shutdown()
+        dlg.close()
+
+
+def test_workspace_conditional_mods_and_keyboard_navigation(isolated_env: Path) -> None:
+    app = _app()
+    from hub.game_workspace import GameWorkspaceWidget
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    try:
+        ws.resize(1280, 760)
+        ws.show()
+        app.processEvents()
+
+        fefw = _catalog_port("fefw")
+        ws.set_port(fefw)
+        assert ws.is_mods_tab_visible() is False
+        assert ws.current_tab_key() == "build"
+
+        # E cycles to next visible tab, skipping hidden mods tab
+        ws.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_E, Qt.KeyboardModifier.NoModifier))
+        assert ws.current_tab_key() == "saves"
+        ws.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        assert ws.current_tab_key() == "build"
+
+        # totk supports mods -> Mods tab becomes visible
+        totk = _catalog_port("totk")
+        ws.set_port(totk)
+        assert ws.is_mods_tab_visible() is True
+        ws.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_E, Qt.KeyboardModifier.NoModifier))
+        assert ws.current_tab_key() == "mods"
+
+        # Esc emits back_requested when no QLineEdit has focus
+        backs: list[bool] = []
+        ws.back_requested.connect(lambda: backs.append(True))
+        ws.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        assert backs == [True]
+
+        # Esc does NOT emit back_requested while a QLineEdit has focus
+        ws.set_current_tab("build")
+        ws._dump_edit.setFocus()
+        app.processEvents()
+        ws.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        assert backs == [True]
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+
+def test_workspace_build_tab_paths_classic_signal_and_is_busy(isolated_env: Path, tmp_path: Path) -> None:
+    app = _app()
+    from hub.console_ui import SixStageProgressBar
+    from hub.game_workspace import GameWorkspaceWidget
+
+    fefw = _catalog_port("fefw")
+    dump_dir = tmp_path / "dumps" / "fefw"
+    out_dir = tmp_path / "out" / "fefw"
+    dump_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    try:
+        ws.set_port(fefw)
+        assert ws.findChild(SixStageProgressBar) is not None
+
+        ws._dump_edit.setText(str(dump_dir))
+        ws._out_edit.setText(str(out_dir))
+        app.processEvents()
+
+        saved_paths = catalog.get_port_paths("fefw")
+        assert saved_paths["dump_path"] == str(dump_dir)
+        assert saved_paths["out_root"] == str(out_dir)
+
+        classic_ports: list[object] = []
+        ws.classic_builder_requested.connect(classic_ports.append)
+        ws._classic_btn.click()
+        assert len(classic_ports) == 1 and classic_ports[0].id == "fefw"
+
+        assert ws.is_busy() is False
+
+        class _SleepingThread(QThread):
+            def run(self) -> None:
+                time.sleep(0.15)
+
+        t = _SleepingThread(ws)
+        ws._track_worker(t)
+        t.start()
+        assert ws.is_busy() is True
+        t.wait(2000)
+        app.processEvents()
+        assert ws.is_busy() is False
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+    # Re-open workspace and verify persisted paths reload automatically
+    ws2 = GameWorkspaceWidget(offline_preview=True)
+    try:
+        ws2.set_port(fefw)
+        assert ws2._dump_edit.text() == str(dump_dir)
+        assert ws2._out_edit.text() == str(out_dir)
+    finally:
+        ws2.shutdown_workers()
+        ws2.close()
+
+
+def test_workspace_artwork_tab_single_image_only_previews_and_deploy(
+    isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    import hub.game_workspace as gw
+    from hub.game_workspace import GameWorkspaceWidget
+
+    fefw = _catalog_port("fefw")
+    cover_png = _make_cover_png(tmp_path / "my_cover.png")
+
+    deployed_calls: list[tuple[str, Path]] = []
+
+    def fake_deploy_appmeta(cfg, title_id, art_dir, **kwargs):
+        deployed_calls.append((title_id, Path(art_dir)))
+        return [f"/user/appmeta/{title_id}/icon0.png"]
+
+    monkeypatch.setattr(gw, "deploy_appmeta", fake_deploy_appmeta)
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    try:
+        ws.set_port(fefw)
+        ws.set_current_tab("artwork")
+
+        art_page = ws._tab_pages["artwork"]
+        # Strictly ZERO transparent logo widgets/labels/buttons anywhere in Artwork tab!
+        all_texts = []
+        for w in art_page.findChildren(QObject):
+            if hasattr(w, "text") and callable(w.text):
+                all_texts.append(str(w.text()).lower())
+            if hasattr(w, "placeholderText") and callable(w.placeholderText):
+                all_texts.append(str(w.placeholderText()).lower())
+            all_texts.append(str(w.objectName()).lower())
+        assert not any("logo" in txt for txt in all_texts), f"Unexpected logo control in Artwork tab: {all_texts}"
+
+        updated: list[str] = []
+        ws.cover_updated.connect(updated.append)
+
+        ws.set_artwork_cover_path(cover_png)
+        app.processEvents()
+
+        assert not ws._preview_card_lbl.pixmap().isNull()
+        assert not ws._preview_icon_lbl.pixmap().isNull()
+        assert not ws._preview_hero_lbl.pixmap().isNull()
+
+        ws._apply_artwork_btn.click()
+        app.processEvents()
+
+        assert updated == ["fefw"]
+        assert catalog.get_custom_cover("fefw") == cover_png
+        assert (staged_artwork_dir("fefw") / "icon0.png").is_file()
+        assert (staged_artwork_dir("fefw") / "pic0.png").is_file()
+
+        ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.99", port=2121))
+        ws._deploy_artwork_btn.click()
+        _pump_until(lambda: len(deployed_calls) == 1 and not ws.is_busy())
+        assert deployed_calls[0][0] == fefw.title_id
+        assert deployed_calls[0][1] == staged_artwork_dir("fefw")
+
+        ws._reset_artwork_btn.click()
+        app.processEvents()
+        assert updated == ["fefw", "fefw"]
+        assert catalog.get_custom_cover("fefw") is None
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+
+def test_workspace_saves_logs_settings_and_offscreen_screenshots(
+    isolated_env: Path, tmp_path: Path
+) -> None:
+    app = _app()
+    from hub.game_workspace import GameWorkspaceWidget
+
+    totk = _catalog_port("totk")
+    cover_png = _make_cover_png(tmp_path / "totk_cover.png", (16, 185, 129, 255))
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    try:
+        ws.resize(1280, 760)
+        ws.set_port(totk)
+        ws.set_artwork_cover_path(cover_png)
+        ws.show()
+        app.processEvents()
+
+        # Verify Saves & Logs controls + log viewer
+        saves_page = ws._tab_pages["saves"]
+        btn_texts = {b.text().lower() for b in saves_page.findChildren(QPushButton)}
+        assert any("export save" in t for t in btn_texts)
+        assert any("import save" in t for t in btn_texts)
+        assert any("pull ps5 logs" in t for t in btn_texts)
+        assert len(saves_page.findChildren(QPlainTextEdit)) >= 1
+
+        # Verify Settings controls + Start Fullscreen persistence
+        settings_page = ws._tab_pages["settings"]
+        settings_btns = {b.text().lower() for b in settings_page.findChildren(QPushButton)}
+        assert any("ps5" in t or "connection" in t for t in settings_btns)
+        assert isinstance(ws._default_out_edit, QLineEdit)
+        assert catalog.get_start_fullscreen() is False
+        ws._fullscreen_check.setChecked(True)
+        app.processEvents()
+        assert catalog.get_start_fullscreen() is True
+
+        # Render offscreen screenshots across all 5 tabs and verify > 15 KB crisp PNGs
+        for tab_key in ("build", "mods", "saves", "artwork", "settings"):
+            assert ws.set_current_tab(tab_key) is True
+            app.processEvents()
+            snap = ws.grab()
+            assert not snap.isNull()
+            out_png = tmp_path / f"ws_{tab_key}.png"
+            assert snap.save(str(out_png), "PNG") is True
+            assert out_png.stat().st_size > 15_000, f"Screenshot for {tab_key} looks empty"
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+
+def test_qt_ampersands_escaped_across_buttons_and_groupboxes(isolated_env: Path) -> None:
+    import re
+    _app()
+    from hub.console_ui import ConsoleTabBar, PS5ConnectionDialog
+    from hub.game_workspace import GameWorkspaceWidget
+
+    single_amp = re.compile(r"(?<!&)&(?!&)")
+
+    tabs = ConsoleTabBar()
+    try:
+        assert tabs.tab_label("build") == "Build & Deploy"
+        assert tabs.tab_label("saves") == "Saves & Logs"
+        for btn in tabs.findChildren(QPushButton):
+            assert not single_amp.search(btn.text()), f"Unescaped '&' in ConsoleTabBar button: {btn.text()!r}"
+    finally:
+        tabs.close()
+
+    dlg = PS5ConnectionDialog()
+    try:
+        for btn in dlg.findChildren(QPushButton):
+            assert not single_amp.search(btn.text()), f"Unescaped '&' in PS5ConnectionDialog button: {btn.text()!r}"
+    finally:
+        dlg.shutdown()
+        dlg.close()
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    try:
+        for btn in ws.findChildren(QPushButton):
+            assert not single_amp.search(btn.text()), f"Unescaped '&' in workspace button: {btn.text()!r}"
+        for box in ws.findChildren(QGroupBox):
+            assert not single_amp.search(box.title()), f"Unescaped '&' in workspace groupbox: {box.title()!r}"
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+
+def test_workspace_no_sync_probe_on_init_out_root_session_id_and_artwork_polish(
+    isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    import hub.game_workspace as gw
+    from hub.game_workspace import GameWorkspaceWidget
+    from hub.wsl_runtime import RuntimeStatus
+
+    # 1. Init with offline_preview=False must NOT call probe_runtime_status() synchronously
+    monkeypatch.setattr(
+        gw,
+        "probe_runtime_status",
+        lambda: (_ for _ in ()).throw(AssertionError("probe_runtime_status must not run synchronously on init")),
+    )
+    ws = GameWorkspaceWidget(offline_preview=False)
+    try:
+        st = RuntimeStatus(
+            is_windows=True,
+            wsl_installed=True,
+            distro_ready=True,
+            sdk_ready=True,
+            rootfs_bundled=True,
+            sdk_bundled=True,
+            detail="PS5RecompHub-v2 + ps5-kit-v1 ready (async)",
+        )
+        ws.set_runtime_status(st)
+        assert ws._runtime_status_lbl.text() == "PS5RecompHub-v2 + ps5-kit-v1 ready (async)"
+
+        # 2. _start_build passes out_root=self._resolved_out_root()
+        fefw = _catalog_port("fefw")
+        totk = _catalog_port("totk")
+        ws.set_port(fefw)
+        parent_out = tmp_path / "custom_out"
+        ws._out_edit.setText(str(parent_out))
+        captured_reqs: list[Any] = []
+
+        class _FakeBuildWorker(QThread):
+            stage_changed = gw.EngineBuildWorker.stage_changed
+            progress = gw.EngineBuildWorker.progress
+            log_line = gw.EngineBuildWorker.log_line
+            finished_ok = gw.EngineBuildWorker.finished_ok
+            failed = gw.EngineBuildWorker.failed
+            cancelled = gw.EngineBuildWorker.cancelled
+
+            def __init__(self, req: Any, parent: Any = None) -> None:
+                super().__init__(parent)
+                captured_reqs.append(req)
+
+            def start(self, *_a: Any, **_kw: Any) -> None:
+                return
+
+        monkeypatch.setattr(gw, "EngineBuildWorker", _FakeBuildWorker)
+        ws._start_build("build")
+        assert len(captured_reqs) == 1
+        assert captured_reqs[0].out_root == parent_out / "fefw"
+
+        # 3. Monotonic _port_session_id discards stale _run_task callbacks after set_port()
+        ws._build_worker = None
+        seen_results: list[str] = []
+        seen_errors: list[str] = []
+        seen_msgs: list[str] = []
+
+        def slow_task(cb):
+            cb("from old port")
+            time.sleep(0.12)
+            return "stale-ok"
+
+        ws._run_task(
+            slow_task,
+            on_ok=seen_results.append,
+            on_err=seen_errors.append,
+            on_msg=seen_msgs.append,
+        )
+        ws.set_port(totk)
+        assert ws._port_session_id >= 2
+        _pump_until(lambda: not ws.is_busy())
+        app.processEvents()
+        assert seen_results == []
+        assert seen_errors == []
+
+        # 4. Artwork apply error handling + _deploy_artwork_to_ps5 regenerates with slider tweaks
+        cover_png = _make_cover_png(tmp_path / "cov.png")
+        ws.set_artwork_cover_path(cover_png)
+        ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.99", port=2121))
+
+        # Test error handling in _apply_artwork_cover
+        monkeypatch.setattr(gw.QMessageBox, "warning", lambda *a, **kw: None)
+        orig_apply = gw.apply_port_cover
+        monkeypatch.setattr(gw, "apply_port_cover", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("bad img")))
+        ws._apply_artwork_cover()
+        assert "bad img" in ws._artwork_status_lbl.text()
+
+        # Restore and verify _deploy_artwork_to_ps5 regenerates with current slider options
+        apply_calls: list[Any] = []
+        def tracking_apply(port_id, cover_path, *, options=None, **kwargs):
+            apply_calls.append(options)
+            return orig_apply(port_id, cover_path, options=options, **kwargs)
+
+        monkeypatch.setattr(gw, "apply_port_cover", tracking_apply)
+        monkeypatch.setattr(gw, "deploy_appmeta", lambda *a, **kw: ["/user/appmeta/PPSA99199/icon0.png"])
+
+        ws._apply_artwork_cover()
+        assert len(apply_calls) == 1
+        ws._zoom_slider.setValue(175)
+        ws._deploy_artwork_to_ps5()
+        _pump_until(lambda: not ws.is_busy())
+        assert len(apply_calls) == 2
+        assert apply_calls[1].zoom == pytest.approx(1.75)
+
+        # 5. Strictly decrypted dump folders or .nup only: zero prod.keys inputs, encrypted files rejected
+        assert not hasattr(ws, "_keys_edit")
+        assert hasattr(ws, "_dump_nup_btn") and ".nup" in ws._dump_nup_btn.text()
+        all_texts = " ".join(
+            w.text() for w in ws.findChildren(QLabel)
+        ) + " " + " ".join(
+            e.placeholderText() for e in ws.findChildren(QLineEdit)
+        )
+        assert "prod.keys" not in all_texts.lower()
+        assert ".nsp" not in all_texts.lower()
+        assert ".xci" not in all_texts.lower()
+
+        from hub.engine_runner import BuildRequest, normalize_port_options
+        nup_opts = normalize_port_options(BuildRequest(port=totk, game_path=tmp_path / "game.nup"))
+        assert nup_opts["game_dir"] == str(tmp_path / "game.nup")
+        for bad_ext in ("game.nsp", "game.xci", "game.nsz", "game.xcz"):
+            with pytest.raises(ValueError, match="already-decrypted"):
+                normalize_port_options(BuildRequest(port=totk, game_path=tmp_path / bad_ext))
+    finally:
+        ws.shutdown_workers()
+        ws.close()

@@ -1,0 +1,1382 @@
+# ps5-recomp-windows — Centralized save-safe passive PS5 FTP client.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Pure-stdlib passive FTP client for PS5 storage probing, deployment, appmeta, saves, logs, and mods."""
+
+from __future__ import annotations
+
+import ftplib
+import io
+import os
+import posixpath
+import re
+import stat
+import tempfile
+import zipfile
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from hub import data_home
+from hub.catalog import PortEntry, load_prefs, save_prefs
+
+SUPPORTED_STORAGE_ROOTS: tuple[str, ...] = (
+    "/mnt/ext1",
+    "/data",
+    "/mnt/ext0",
+    "/mnt/usb0",
+)
+
+MAX_REMOTE_LOG_BYTES = 16 * 1024 * 1024  # 16 MiB
+SIZE_SKIP_MIN_BYTES = 65536  # 64 KiB
+_LOG_PREVIEW_CHARS = 8192
+
+_ALWAYS_UPLOAD_NAMES: frozenset[str] = frozenset(
+    {
+        "eboot.bin",
+        "param.json",
+        "icon0.png",
+        "romfs.bin",
+        "shader-cache.pack",
+    }
+)
+_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
+_UNSAFE_SEGMENT_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class ProtectedSavePathError(PermissionError, ValueError):
+    """Raised when an operation attempts to write or delete inside protected PS5 save paths."""
+
+
+@dataclass
+class PS5ConnectionConfig:
+    """Connection parameters for PS5 passive FTP transfers."""
+
+    host: str = ""
+    port: int = 2121
+    storage_root: str = "auto"
+    timeout: float = 20.0
+    username: str = "anonymous"
+    password: str = ""
+
+
+class PS5ConnectionStatus(list[str]):
+    """Detected writable PS5 storage roots (behaves as ``list[str]`` with connection metadata)."""
+
+    def __init__(
+        self,
+        roots: list[str] | tuple[str, ...] = (),
+        *,
+        host: str = "",
+        port: int = 2121,
+        connected: bool = True,
+    ) -> None:
+        super().__init__(roots)
+        self.host = host
+        self.port = port
+        self.connected = connected
+
+    @property
+    def roots(self) -> list[str]:
+        return list(self)
+
+    @property
+    def storage_roots(self) -> list[str]:
+        return list(self)
+
+    @property
+    def writable_roots(self) -> list[str]:
+        return list(self)
+
+
+@dataclass(frozen=True)
+class InstalledTitleStatus:
+    """Detected PS5 installation state for a title ID / data slug."""
+
+    title_id: str
+    data_slug: str
+    storage_root: str
+    title_root: str
+    data_root: str
+    mode: str  # "loose" | "ffpkg" | "none"
+    has_eboot: bool = False
+    has_param_json: bool = False
+    has_appmeta: bool = False
+    has_ffpkg: bool = False
+    has_saves: bool = False
+    eboot_size: int | None = None
+    fast_update_ready: bool = False
+
+
+@dataclass
+class DeploySummary:
+    """Summary returned by PS5 deployment functions."""
+
+    title_id: str
+    storage_root: str
+    mode: str = "loose"
+    uploaded: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+    dirs: list[str] = field(default_factory=list)
+    bytes_uploaded: int = 0
+
+
+@dataclass(frozen=True)
+class SaveProfileInfo:
+    """Summary of one save profile directory on the PS5."""
+
+    name: str
+    storage_root: str
+    remote_path: str
+    file_count: int = 0
+    total_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class RemoteLogFile:
+    """Log file downloaded (or skipped due to size cap) from PS5."""
+
+    remote_path: str
+    name: str
+    size: int
+    local_path: Path | None = None
+    content: str = ""
+    preview: str = ""
+    skipped_oversized: bool = False
+    warning: str = ""
+
+
+PS5LogFile = RemoteLogFile
+
+
+def load_ps5_config() -> PS5ConnectionConfig:
+    """Load persisted PS5 FTP settings from ``prefs.json``."""
+    prefs = load_prefs()
+    host = str(prefs.get("ps5_ip", "") or "").strip()
+    raw_port = prefs.get("ps5_port", 2121)
+    try:
+        port = int(raw_port) if raw_port is not None else 2121
+    except (TypeError, ValueError):
+        port = 2121
+    if port <= 0 or port > 65535:
+        port = 2121
+    storage_root = str(prefs.get("ps5_storage", "auto") or "auto").strip() or "auto"
+    return PS5ConnectionConfig(host=host, port=port, storage_root=storage_root)
+
+
+def save_ps5_config(cfg: PS5ConnectionConfig) -> None:
+    """Persist PS5 FTP settings to ``prefs.json``."""
+    save_prefs(
+        ps5_ip=cfg.host.strip(),
+        ps5_port=int(cfg.port),
+        ps5_storage=(cfg.storage_root or "auto").strip(),
+    )
+
+
+def resolve_data_slug(port: PortEntry | Any, port_config: dict[str, Any] | None = None) -> str:
+    """Resolve PS5 data directory slug in priority order: port_config -> port.data_slug -> <id>-ps5."""
+    if isinstance(port_config, dict):
+        raw = str(port_config.get("data_slug", "") or "").strip()
+        if raw:
+            return raw
+    port_slug = str(getattr(port, "data_slug", "") or "").strip()
+    if port_slug:
+        return port_slug
+    port_id = str(getattr(port, "id", "") or "").strip()
+    if not port_id:
+        raise ValueError("Cannot resolve data_slug without port.id")
+    return f"{port_id}-ps5"
+
+
+def _normalize_storage_root(storage_root: str) -> str:
+    norm = "/" + storage_root.strip().strip("/")
+    if norm not in SUPPORTED_STORAGE_ROOTS:
+        raise ValueError(
+            f"Unsupported PS5 storage root: {storage_root!r}. "
+            f"Expected one of {SUPPORTED_STORAGE_ROOTS}"
+        )
+    return norm
+
+
+def _is_protected_save_target(
+    norm: str,
+    *,
+    title_id: str,
+    data_slug: str,
+    storage_roots: tuple[str, ...] | list[str],
+) -> bool:
+    """Return True if normalized POSIX *norm* targets any protected save or profile file."""
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 4 and parts[0] == "user" and parts[1] == "home" and parts[3].lower().startswith("savedata"):
+        return True
+
+    for root in storage_roots:
+        r = "/" + root.strip().strip("/")
+        if not (norm == r or norm.startswith(r + "/")):
+            continue
+        rel_parts = [p for p in norm[len(r) :].split("/") if p]
+        if data_slug:
+            data_prefix = f"{r}/{data_slug}"
+            if norm == f"{data_prefix}/saves" or norm.startswith(f"{data_prefix}/saves/"):
+                return True
+            if norm in (f"{data_prefix}/users.txt", f"{data_prefix}/user/users.txt"):
+                return True
+            user_prefix = f"{data_prefix}/user/"
+            if norm.startswith(user_prefix):
+                tail = norm[len(user_prefix) :]
+                if any(seg.lower().startswith("save") for seg in tail.split("/") if seg):
+                    return True
+        elif len(rel_parts) >= 2 and rel_parts[1] == "saves":
+            return True
+
+        if title_id:
+            hb_saves = f"{r}/homebrew/{title_id}/saves"
+            if norm == hb_saves or norm.startswith(hb_saves + "/"):
+                return True
+        elif len(rel_parts) >= 3 and rel_parts[0] == "homebrew" and rel_parts[2] == "saves":
+            return True
+
+    return False
+
+
+def _validate_remote_path(
+    path: str,
+    *,
+    title_id: str = "",
+    data_slug: str = "",
+    port_id: str = "",
+    storage_roots: tuple[str, ...] | list[str] = SUPPORTED_STORAGE_ROOTS,
+    write: bool = False,
+    allow_save_write: bool = False,
+) -> str:
+    """Validate and normalize a remote PS5 POSIX path against allowlists and save protection."""
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"Empty remote path: {path!r}")
+    if "\\" in path:
+        raise ValueError(f"Backslashes are not allowed in remote path: {path!r}")
+    if _UNSAFE_SEGMENT_CHARS.search(path):
+        raise ValueError(f"Control characters are not allowed in remote path: {path!r}")
+    if _DRIVE_LETTER_RE.match(path):
+        raise ValueError(f"Drive letters are not allowed in remote path: {path!r}")
+    if not path.startswith("/"):
+        raise ValueError(f"Remote path must be absolute: {path!r}")
+
+    raw_segments = path.split("/")
+    if any(seg in (".", "..") for seg in raw_segments):
+        raise ValueError(f"Path traversal segments are not allowed: {path!r}")
+
+    norm = posixpath.normpath(path)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+
+    if write and not allow_save_write:
+        if _is_protected_save_target(
+            norm,
+            title_id=title_id,
+            data_slug=data_slug,
+            storage_roots=storage_roots,
+        ):
+            raise ProtectedSavePathError(
+                f"Refusing write/delete targeting protected save path: {norm!r}"
+            )
+
+    allowed_prefixes: list[str] = []
+    exact_allowed: set[str] = set()
+    for root in storage_roots:
+        r = "/" + root.strip().strip("/")
+        if title_id:
+            allowed_prefixes.append(f"{r}/homebrew/{title_id}")
+            exact_allowed.add(f"{r}/homebrew/{title_id}.ffpkg")
+        if data_slug:
+            allowed_prefixes.append(f"{r}/{data_slug}")
+    if title_id:
+        allowed_prefixes.append(f"/user/appmeta/{title_id}")
+    if port_id and not write:
+        allowed_prefixes.append(f"/data/{port_id}")
+
+    if norm in exact_allowed or any(
+        norm == prefix or norm.startswith(prefix + "/") for prefix in allowed_prefixes
+    ):
+        if allow_save_write and data_slug:
+            if not any(
+                norm == f"/{r.strip('/')}/{data_slug}/saves"
+                or norm.startswith(f"/{r.strip('/')}/{data_slug}/saves/")
+                for r in storage_roots
+            ):
+                raise ValueError(f"Save write path outside saves/ directory: {norm!r}")
+        return norm
+
+    raise ValueError(f"Remote path {norm!r} is outside allowed PS5 roots")
+
+
+@contextmanager
+def _open_ftp(
+    cfg: PS5ConnectionConfig,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> Iterator[Any]:
+    """Open an authenticated passive FTP connection and always close it cleanly."""
+    host = (cfg.host or "").strip()
+    if not host:
+        raise ValueError("PS5 host IP/hostname is required")
+    ftp = ftp_factory() if ftp_factory is not None else ftplib.FTP()
+    ftp.connect(host, int(cfg.port), timeout=cfg.timeout)
+    try:
+        if cfg.username and cfg.username != "anonymous":
+            ftp.login(cfg.username, cfg.password)
+        elif cfg.password:
+            ftp.login("anonymous", cfg.password)
+        else:
+            ftp.login()
+        ftp.set_pasv(True)
+        yield ftp
+    finally:
+        with suppress(*ftplib.all_errors, OSError):
+            ftp.quit()
+        with suppress(*ftplib.all_errors, OSError):
+            ftp.close()
+
+
+def _ftp_size(ftp: Any, remote_path: str) -> int | None:
+    """Query remote file size; treat PS5 ``213 0`` or errors as missing (``None``)."""
+    try:
+        sz = ftp.size(remote_path)
+        if sz is None:
+            return None
+        val = int(sz)
+        return val if val > 0 else None
+    except (*ftplib.all_errors, ValueError, OSError):
+        return None
+
+
+def _ftp_delete(ftp: Any, remote_path: str) -> bool:
+    """Delete *remote_path*, tolerating PS5 ``226`` reply and ``550`` missing-file errors."""
+    try:
+        ftp.delete(remote_path)
+        return True
+    except ftplib.error_perm:
+        return False
+    except ftplib.error_reply as exc:
+        if str(exc).strip().startswith("226"):
+            return True
+        raise
+
+
+def _ftp_mkdir_p(ftp: Any, remote_dir: str) -> None:
+    """Create *remote_dir* component-by-component, ignoring existing-directory errors."""
+    norm = posixpath.normpath(remote_dir)
+    if norm == "/":
+        return
+    parts = [seg for seg in norm.split("/") if seg]
+    cur = ""
+    for seg in parts:
+        cur = f"{cur}/{seg}"
+        try:
+            ftp.cwd(cur)
+        except ftplib.error_perm:
+            try:
+                ftp.mkd(cur)
+            except ftplib.error_perm as mkd_exc:
+                # Tolerate 550 already-exists by confirming CWD succeeds.
+                try:
+                    ftp.cwd(cur)
+                except ftplib.error_perm:
+                    raise mkd_exc
+
+
+def _parse_list_lines(lines: list[str]) -> list[tuple[str, bool, int | None]]:
+    entries: list[tuple[str, bool, int | None]] = []
+    for line in lines:
+        cols = line.split(None, 8)
+        if len(cols) < 9:
+            continue
+        name = cols[8].strip()
+        if not name or name in (".", ".."):
+            continue
+        is_dir = line.lstrip().startswith("d")
+        size: int | None = None
+        if not is_dir and cols[4].isdigit():
+            size = int(cols[4])
+        entries.append((name, is_dir, size))
+    return entries
+
+
+def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | None]]:
+    """List directory entries as ``(name, is_dir, size_or_none)`` via MLSD -> LIST -> NLST."""
+    if hasattr(ftp, "mlsd"):
+        try:
+            out: list[tuple[str, bool, int | None]] = []
+            for name, facts in ftp.mlsd(remote_dir):
+                if not name or name in (".", ".."):
+                    continue
+                ftype = str(facts.get("type", "")).lower()
+                if ftype in ("cdir", "pdir"):
+                    continue
+                is_dir = ftype == "dir"
+                raw_sz = facts.get("size")
+                sz = int(raw_sz) if (not is_dir and raw_sz is not None and str(raw_sz).isdigit()) else None
+                out.append((name, is_dir, sz))
+            return out
+        except ftplib.error_perm:
+            pass
+
+    lines: list[str] = []
+    try:
+        ftp.retrlines(f"LIST {remote_dir}", lines.append)
+        return _parse_list_lines(lines)
+    except ftplib.error_perm:
+        pass
+
+    try:
+        names = ftp.nlst(remote_dir)
+    except ftplib.error_perm:
+        return []
+    fallback: list[tuple[str, bool, int | None]] = []
+    for raw_name in names:
+        base = posixpath.basename(raw_name.rstrip("/"))
+        if not base or base in (".", ".."):
+            continue
+        child = f"{remote_dir.rstrip('/')}/{base}"
+        is_dir = False
+        try:
+            ftp.cwd(child)
+            is_dir = True
+        except ftplib.error_perm:
+            is_dir = False
+        sz = None if is_dir else _ftp_size(ftp, child)
+        fallback.append((base, is_dir, sz))
+    return fallback
+
+
+def _probe_roots_with_ftp(ftp: Any) -> list[str]:
+    found: list[str] = []
+    for root in SUPPORTED_STORAGE_ROOTS:
+        try:
+            ftp.cwd(root)
+            ftp.nlst(root)
+            found.append(root)
+        except (*ftplib.all_errors, OSError):
+            continue
+    return found
+
+
+def _resolve_target_storage_root(ftp: Any, cfg: PS5ConnectionConfig) -> str:
+    req = (cfg.storage_root or "auto").strip()
+    if req and req.lower() != "auto":
+        return _normalize_storage_root(req)
+    roots = _probe_roots_with_ftp(ftp)
+    if not roots:
+        raise RuntimeError(
+            f"No writable PS5 storage roots found among {SUPPORTED_STORAGE_ROOTS}"
+        )
+    return roots[0]
+
+
+def _candidate_roots(cfg: PS5ConnectionConfig) -> list[str]:
+    req = (cfg.storage_root or "auto").strip()
+    if req and req.lower() != "auto":
+        norm = _normalize_storage_root(req)
+        return [norm, *(r for r in SUPPORTED_STORAGE_ROOTS if r != norm)]
+    return list(SUPPORTED_STORAGE_ROOTS)
+
+
+def probe_ps5_connection(
+    cfg: PS5ConnectionConfig,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> PS5ConnectionStatus:
+    """Connect over passive FTP, probe storage roots in priority order, and return detected roots."""
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        roots = _probe_roots_with_ftp(ftp)
+    return PS5ConnectionStatus(roots, host=cfg.host.strip(), port=int(cfg.port), connected=True)
+
+
+def detect_installed_title(
+    cfg: PS5ConnectionConfig,
+    title_id: str,
+    data_slug: str,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> InstalledTitleStatus | None:
+    """Detect loose or ``.ffpkg`` installation state, appmeta presence, and saves on PS5."""
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        appmeta_param = _ftp_size(ftp, f"/user/appmeta/{title_id}/param.json")
+        appmeta_icon = _ftp_size(ftp, f"/user/appmeta/{title_id}/icon0.png")
+        has_appmeta = (appmeta_param is not None) or (appmeta_icon is not None)
+
+        for root in _candidate_roots(cfg):
+            title_root = f"{root}/homebrew/{title_id}"
+            data_root = f"{root}/{data_slug}"
+            eboot_size = _ftp_size(ftp, f"{title_root}/eboot.bin")
+            param_size = _ftp_size(ftp, f"{title_root}/sce_sys/param.json")
+            ffpkg_size = _ftp_size(ftp, f"{root}/homebrew/{title_id}.ffpkg")
+
+            has_saves = False
+            try:
+                ftp.cwd(f"{data_root}/saves")
+                has_saves = True
+            except ftplib.error_perm:
+                has_saves = False
+
+            has_eboot = eboot_size is not None
+            has_param_json = param_size is not None
+            has_ffpkg = ffpkg_size is not None
+            if not (has_eboot or has_param_json or has_ffpkg or has_saves):
+                continue
+
+            if has_eboot or has_param_json:
+                mode = "loose"
+            elif has_ffpkg:
+                mode = "ffpkg"
+            else:
+                mode = "none"
+
+            return InstalledTitleStatus(
+                title_id=title_id,
+                data_slug=data_slug,
+                storage_root=root,
+                title_root=title_root,
+                data_root=data_root,
+                mode=mode,
+                has_eboot=has_eboot,
+                has_param_json=has_param_json,
+                has_appmeta=has_appmeta,
+                has_ffpkg=has_ffpkg,
+                has_saves=has_saves,
+                eboot_size=eboot_size,
+                fast_update_ready=has_eboot,
+            )
+    return None
+
+
+def _is_always_upload(rel_posix: str) -> bool:
+    name = posixpath.basename(rel_posix)
+    if name in _ALWAYS_UPLOAD_NAMES:
+        return True
+    if name.startswith(("pic0.", "pic1.")):
+        return True
+    if name.lower().endswith(".ini"):
+        return True
+    return False
+
+
+def _is_fast_update_file(rel_posix: str) -> bool:
+    name = posixpath.basename(rel_posix)
+    if rel_posix == "eboot.bin" or name == "libc.prx":
+        return True
+    if rel_posix.startswith("sce_sys/"):
+        return True
+    if name.lower().endswith(".ini"):
+        return True
+    return False
+
+
+def _upload_file(
+    ftp: Any,
+    local_path: Path,
+    remote_path: str,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+    blocksize: int = 512 * 1024,
+) -> int:
+    size = local_path.stat().st_size
+    sent = 0
+
+    def _on_chunk(chunk: bytes) -> None:
+        nonlocal sent
+        sent += len(chunk)
+        if progress_cb is not None and size > 0:
+            pct = min(100, int((sent * 100) / size))
+            progress_cb(f"upload {posixpath.basename(remote_path)} ({pct}%)")
+
+    _ftp_mkdir_p(ftp, posixpath.dirname(remote_path))
+    with local_path.open("rb") as fp:
+        ftp.storbinary(f"STOR {remote_path}", fp, blocksize=blocksize, callback=_on_chunk)
+    return size
+
+
+def _sync_artwork_targets(
+    ftp: Any,
+    *,
+    title_id: str,
+    artwork_dir: Path,
+    target_dirs: list[str],
+    data_slug: str = "",
+    storage_roots: tuple[str, ...] | list[str] = SUPPORTED_STORAGE_ROOTS,
+    progress_cb: Callable[[str], None] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Upload artwork files and delete stale mutually-exclusive PNG/DDS files in *target_dirs*."""
+    has_dds = (artwork_dir / "pic0.dds").is_file() or (artwork_dir / "pic1.dds").is_file()
+    if has_dds:
+        upload_names = ("icon0.png", "pic0.dds", "pic1.dds")
+        stale_names = ("pic0.png", "pic1.png")
+    else:
+        upload_names = ("icon0.png", "pic0.png", "pic1.png")
+        stale_names = ("pic0.dds", "pic1.dds")
+
+    uploaded: list[str] = []
+    deleted: list[str] = []
+
+    for remote_dir in target_dirs:
+        safe_dir = _validate_remote_path(
+            remote_dir,
+            title_id=title_id,
+            data_slug=data_slug,
+            storage_roots=storage_roots,
+            write=True,
+        )
+        _ftp_mkdir_p(ftp, safe_dir)
+        for stale in stale_names:
+            stale_remote = _validate_remote_path(
+                f"{safe_dir}/{stale}",
+                title_id=title_id,
+                data_slug=data_slug,
+                storage_roots=storage_roots,
+                write=True,
+            )
+            if _ftp_delete(ftp, stale_remote):
+                deleted.append(stale_remote)
+
+        for fname in upload_names:
+            src = artwork_dir / fname
+            if not src.is_file():
+                continue
+            dst = _validate_remote_path(
+                f"{safe_dir}/{fname}",
+                title_id=title_id,
+                data_slug=data_slug,
+                storage_roots=storage_roots,
+                write=True,
+            )
+            _upload_file(ftp, src, dst, progress_cb=progress_cb)
+            uploaded.append(dst)
+
+    return uploaded, deleted
+
+
+def deploy_title(
+    cfg: PS5ConnectionConfig,
+    title_id: str,
+    data_slug: str,
+    title_dir: Path,
+    *,
+    fast_update: bool = False,
+    include_appmeta: bool = True,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> DeploySummary:
+    """Deploy a built PS5 title directory over passive FTP with ``sce_sys/param.json`` uploaded LAST."""
+    local_root = Path(title_dir)
+    if not local_root.is_dir():
+        raise FileNotFoundError(f"Title directory does not exist: {local_root}")
+
+    all_files = sorted(p for p in local_root.rglob("*") if p.is_file())
+    if not all_files:
+        raise ValueError(f"No files found in title directory: {local_root}")
+
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        storage_root = _resolve_target_storage_root(ftp, cfg)
+        title_root = f"{storage_root}/homebrew/{title_id}"
+
+        # Pre-validate every local path before uploading anything so ProtectedSavePathError fails fast.
+        planned: list[tuple[Path, str, str]] = []
+        param_item: tuple[Path, str, str] | None = None
+        for local_file in all_files:
+            rel = local_file.relative_to(local_root).as_posix()
+            remote_path = _validate_remote_path(
+                f"{title_root}/{rel}",
+                title_id=title_id,
+                data_slug=data_slug,
+                write=True,
+            )
+            if rel == "sce_sys/param.json":
+                param_item = (local_file, rel, remote_path)
+            else:
+                planned.append((local_file, rel, remote_path))
+
+        summary = DeploySummary(
+            title_id=title_id,
+            storage_root=storage_root,
+            mode="fast_update" if fast_update else "loose",
+        )
+
+        sce_sys_dir = local_root / "sce_sys"
+        has_dds = (sce_sys_dir / "pic0.dds").is_file() or (sce_sys_dir / "pic1.dds").is_file()
+        if sce_sys_dir.is_dir():
+            stale_names = ("pic0.png", "pic1.png") if has_dds else ("pic0.dds", "pic1.dds")
+            for stale in stale_names:
+                stale_remote = _validate_remote_path(
+                    f"{title_root}/sce_sys/{stale}",
+                    title_id=title_id,
+                    data_slug=data_slug,
+                    write=True,
+                )
+                if _ftp_delete(ftp, stale_remote):
+                    summary.deleted.append(stale_remote)
+
+        for local_file, rel, remote_path in planned:
+            if has_dds and rel in ("sce_sys/pic0.png", "sce_sys/pic1.png"):
+                summary.skipped.append(remote_path)
+                continue
+
+            if fast_update and not _is_fast_update_file(rel):
+                summary.skipped.append(remote_path)
+                continue
+
+            local_size = local_file.stat().st_size
+            if (
+                not fast_update
+                and local_size > SIZE_SKIP_MIN_BYTES
+                and not _is_always_upload(rel)
+            ):
+                remote_size = _ftp_size(ftp, remote_path)
+                if remote_size is not None and remote_size == local_size:
+                    summary.skipped.append(remote_path)
+                    if progress_cb is not None:
+                        progress_cb(f"skip unchanged {rel}")
+                    continue
+
+            if progress_cb is not None:
+                progress_cb(f"upload {rel}")
+            summary.bytes_uploaded += _upload_file(
+                ftp, local_file, remote_path, progress_cb=progress_cb
+            )
+            summary.uploaded.append(remote_path)
+
+        if include_appmeta and sce_sys_dir.is_dir():
+            appmeta_uploaded, appmeta_deleted = _sync_artwork_targets(
+                ftp,
+                title_id=title_id,
+                artwork_dir=sce_sys_dir,
+                target_dirs=[f"/user/appmeta/{title_id}"],
+                data_slug=data_slug,
+                progress_cb=progress_cb,
+            )
+            summary.uploaded.extend(appmeta_uploaded)
+            summary.deleted.extend(appmeta_deleted)
+
+        # Upload sce_sys/param.json strictly LAST so ShellUI only activates a complete bundle.
+        if param_item is not None:
+            param_local, param_rel, param_remote = param_item
+            if progress_cb is not None:
+                progress_cb(f"upload {param_rel} (final activation)")
+            summary.bytes_uploaded += _upload_file(
+                ftp, param_local, param_remote, progress_cb=progress_cb
+            )
+            summary.uploaded.append(param_remote)
+
+    return summary
+
+
+def deploy_ffpkg(
+    cfg: PS5ConnectionConfig,
+    title_id: str,
+    ffpkg_path: Path,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> DeploySummary:
+    """Upload a ``.ffpkg`` package to ``<storage>/homebrew/<TITLE_ID>.ffpkg``."""
+    local_ffpkg = Path(ffpkg_path)
+    if not local_ffpkg.is_file():
+        raise FileNotFoundError(f"Missing .ffpkg file: {local_ffpkg}")
+
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        storage_root = _resolve_target_storage_root(ftp, cfg)
+        remote_path = _validate_remote_path(
+            f"{storage_root}/homebrew/{title_id}.ffpkg",
+            title_id=title_id,
+            write=True,
+        )
+        _ftp_delete(ftp, remote_path)
+        if progress_cb is not None:
+            progress_cb(f"upload {title_id}.ffpkg")
+        size = _upload_file(
+            ftp, local_ffpkg, remote_path, progress_cb=progress_cb, blocksize=1024 * 1024
+        )
+        return DeploySummary(
+            title_id=title_id,
+            storage_root=storage_root,
+            mode="ffpkg",
+            uploaded=[remote_path],
+            bytes_uploaded=size,
+        )
+
+
+def deploy_appmeta(
+    cfg: PS5ConnectionConfig,
+    title_id: str,
+    artwork_dir: Path,
+    *,
+    storage_root: str | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> list[str]:
+    """Mirror artwork to BOTH ``<storage>/homebrew/<TITLE_ID>/sce_sys`` and ``/user/appmeta/<TITLE_ID>``."""
+    art_root = Path(artwork_dir)
+    if not art_root.is_dir():
+        raise FileNotFoundError(f"Artwork directory does not exist: {art_root}")
+
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        resolved_storage = (
+            _normalize_storage_root(storage_root)
+            if storage_root
+            else _resolve_target_storage_root(ftp, cfg)
+        )
+        targets = [
+            f"{resolved_storage}/homebrew/{title_id}/sce_sys",
+            f"/user/appmeta/{title_id}",
+        ]
+        uploaded, _ = _sync_artwork_targets(
+            ftp,
+            title_id=title_id,
+            artwork_dir=art_root,
+            target_dirs=targets,
+            progress_cb=progress_cb,
+        )
+    return uploaded
+
+
+def _walk_ftp_files(ftp: Any, remote_dir: str, rel_prefix: str = "") -> list[tuple[str, str, int]]:
+    """Recursively collect ``(remote_path, rel_posix, size)`` under *remote_dir*."""
+    collected: list[tuple[str, str, int]] = []
+    for name, is_dir, sz in _ftp_list_entries(ftp, remote_dir):
+        child_remote = f"{remote_dir.rstrip('/')}/{name}"
+        child_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+        if is_dir:
+            collected.extend(_walk_ftp_files(ftp, child_remote, child_rel))
+        else:
+            file_sz = sz if sz is not None else (_ftp_size(ftp, child_remote) or 0)
+            collected.append((child_remote, child_rel, file_sz))
+    return collected
+
+
+def list_save_profiles(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> list[SaveProfileInfo]:
+    """Enumerate save profiles under ``<storage>/<data_slug>/saves/`` with file counts and sizes."""
+    profiles: list[SaveProfileInfo] = []
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        for root in _candidate_roots(cfg):
+            saves_root = f"{root}/{data_slug}/saves"
+            entries = _ftp_list_entries(ftp, saves_root)
+            if not entries:
+                continue
+            loose_count = 0
+            loose_bytes = 0
+            for name, is_dir, sz in entries:
+                if is_dir:
+                    prof_remote = f"{saves_root}/{name}"
+                    files = _walk_ftp_files(ftp, prof_remote)
+                    profiles.append(
+                        SaveProfileInfo(
+                            name=name,
+                            storage_root=root,
+                            remote_path=prof_remote,
+                            file_count=len(files),
+                            total_bytes=sum(item[2] for item in files),
+                        )
+                    )
+                else:
+                    loose_count += 1
+                    loose_bytes += sz if sz is not None else (_ftp_size(ftp, f"{saves_root}/{name}") or 0)
+            if loose_count > 0:
+                profiles.append(
+                    SaveProfileInfo(
+                        name="(root)",
+                        storage_root=root,
+                        remote_path=saves_root,
+                        file_count=loose_count,
+                        total_bytes=loose_bytes,
+                    )
+                )
+    return sorted(profiles, key=lambda p: (p.storage_root, p.name.lower()))
+
+
+def _collect_export_save_files(
+    ftp: Any,
+    data_slug: str,
+    roots: list[str],
+    profile: str | None,
+) -> tuple[str | None, list[tuple[str, str, int]]]:
+    for root in roots:
+        saves_base = f"{root}/{data_slug}/saves"
+        target = f"{saves_base}/{profile}" if profile else saves_base
+        files = _walk_ftp_files(ftp, target, rel_prefix=(profile or ""))
+        if files:
+            return root, files
+
+    if profile is None:
+        for root in roots:
+            user_dir = f"{root}/{data_slug}/user"
+            fallback_files: list[tuple[str, str, int]] = []
+            for name, is_dir, sz in _ftp_list_entries(ftp, user_dir):
+                if name.lower().startswith("save") or name == "users.txt":
+                    child_remote = f"{user_dir}/{name}"
+                    if is_dir:
+                        fallback_files.extend(_walk_ftp_files(ftp, child_remote, rel_prefix=f"user/{name}"))
+                    else:
+                        file_sz = sz if sz is not None else (_ftp_size(ftp, child_remote) or 0)
+                        fallback_files.append((child_remote, f"user/{name}", file_sz))
+            if fallback_files:
+                return root, fallback_files
+
+    return None, []
+
+
+class _DownloadLimitExceeded(Exception):
+    """Internal sentinel raised when a streamed FTP download exceeds max_bytes."""
+
+
+def _ftp_download_bytes(
+    ftp: Any,
+    remote_path: str,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
+    buf = io.BytesIO()
+    total = 0
+
+    def _on_chunk(chunk: bytes) -> None:
+        nonlocal total
+        total += len(chunk)
+        if max_bytes is not None and total > max_bytes:
+            raise _DownloadLimitExceeded(
+                f"Remote file {remote_path} exceeds {max_bytes} byte limit"
+            )
+        buf.write(chunk)
+
+    try:
+        ftp.retrbinary(f"RETR {remote_path}", _on_chunk)
+    except _DownloadLimitExceeded as exc:
+        raise ValueError(str(exc)) from exc
+    return buf.getvalue()
+
+
+def export_saves(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    dest_path: Path,
+    *,
+    profile: str | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> dict[str, Any]:
+    """Download remote PS5 saves into an atomic ``.zip`` archive or directory."""
+    if profile is not None:
+        _sanitize_single_segment(profile, label="save profile")
+
+    dest = Path(dest_path)
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        used_root, files = _collect_export_save_files(ftp, data_slug, _candidate_roots(cfg), profile)
+        downloaded: list[tuple[str, bytes]] = []
+        total_bytes = 0
+        for remote_file, rel_posix, _ in files:
+            _validate_remote_path(remote_file, data_slug=data_slug, write=False)
+            if progress_cb is not None:
+                progress_cb(f"export {rel_posix}")
+            payload = _ftp_download_bytes(ftp, remote_file)
+            downloaded.append((rel_posix, payload))
+            total_bytes += len(payload)
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.suffix.lower() == ".zip":
+        fd, raw_tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+        os.close(fd)
+        tmp_zip = Path(raw_tmp)
+        try:
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel_posix, payload in downloaded:
+                    zf.writestr(rel_posix, payload)
+            os.replace(tmp_zip, dest)
+        except BaseException:
+            tmp_zip.unlink(missing_ok=True)
+            raise
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+        for rel_posix, payload in downloaded:
+            out_file = dest / rel_posix
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(payload)
+
+    return {
+        "dest": str(dest),
+        "file_count": len(downloaded),
+        "total_bytes": total_bytes,
+        "storage_root": used_root,
+        "files": [rel for rel, _ in downloaded],
+    }
+
+
+def _sanitize_single_segment(value: str, *, label: str = "name") -> str:
+    clean = (value or "").strip()
+    if (
+        not clean
+        or clean in (".", "..")
+        or "/" in clean
+        or "\\" in clean
+        or _UNSAFE_SEGMENT_CHARS.search(clean)
+    ):
+        raise ValueError(f"Unsafe or empty {label}: {value!r}")
+    return clean
+
+
+def _validate_archive_member_name(name: str) -> str:
+    if not name or name.startswith(("/", "\\")) or "\\" in name:
+        raise ValueError(f"Unsafe save archive entry path: {name!r}")
+    if _DRIVE_LETTER_RE.match(name) or _UNSAFE_SEGMENT_CHARS.search(name):
+        raise ValueError(f"Unsafe save archive entry path: {name!r}")
+    parts = [p for p in name.rstrip("/").split("/") if p != ""]
+    if not parts or any(seg in (".", "..") for seg in parts):
+        raise ValueError(f"Path traversal in save archive entry: {name!r}")
+    return "/".join(parts)
+
+
+def _read_import_payloads(src_path: Path) -> list[tuple[str, bytes]]:
+    src = Path(src_path)
+    if src.is_file() and src.suffix.lower() == ".zip":
+        entries: list[tuple[str, bytes]] = []
+        with zipfile.ZipFile(src, "r") as zf:
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0o170000
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"Symlink entries are forbidden in save archive: {info.filename!r}")
+                if info.is_dir():
+                    if info.filename and info.filename != "/":
+                        _validate_archive_member_name(info.filename)
+                    continue
+                rel = _validate_archive_member_name(info.filename)
+                entries.append((rel, zf.read(info.filename)))
+        if not entries:
+            raise ValueError(f"No save files found in archive: {src}")
+        return entries
+
+    if src.is_dir():
+        root_resolved = src.resolve()
+        entries = []
+        for path in sorted(src.rglob("*")):
+            if path.is_symlink():
+                raise ValueError(f"Symlinks are forbidden in save import: {path}")
+            if not path.is_file():
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                raise ValueError(f"Path escapes import root: {path}")
+            rel = _validate_archive_member_name(path.relative_to(src).as_posix())
+            entries.append((rel, path.read_bytes()))
+        if not entries:
+            raise ValueError(f"No save files found in directory: {src}")
+        return entries
+
+    raise FileNotFoundError(f"Save import source does not exist: {src}")
+
+
+def import_saves(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    src_path: Path,
+    *,
+    profile: str = "default",
+    backup_dir: Path | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> dict[str, Any]:
+    """Validate save payloads, perform mandatory pre-import backup, and upload to PS5 saves."""
+    safe_profile = _sanitize_single_segment(profile, label="save profile")
+    payloads = _read_import_payloads(Path(src_path))
+
+    resolved_backup_dir = (
+        Path(backup_dir)
+        if backup_dir is not None
+        else (data_home() / "save_backups" / data_slug)
+    )
+    resolved_backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    backup_zip = resolved_backup_dir / f"{data_slug}_pre_import_{ts}.zip"
+
+    backup_res = export_saves(
+        cfg,
+        data_slug,
+        backup_zip,
+        profile=None,
+        progress_cb=progress_cb,
+        ftp_factory=ftp_factory,
+    )
+    if backup_res["file_count"] > 0 and not backup_zip.is_file():
+        raise RuntimeError("Mandatory pre-import save backup failed; aborting import")
+
+    uploaded: list[str] = []
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        storage_root = backup_res.get("storage_root") or _resolve_target_storage_root(ftp, cfg)
+        for rel_posix, data in payloads:
+            remote_path = _validate_remote_path(
+                f"{storage_root}/{data_slug}/saves/{safe_profile}/{rel_posix}",
+                data_slug=data_slug,
+                write=True,
+                allow_save_write=True,
+            )
+            _ftp_mkdir_p(ftp, posixpath.dirname(remote_path))
+            if progress_cb is not None:
+                progress_cb(f"import {safe_profile}/{rel_posix}")
+            ftp.storbinary(f"STOR {remote_path}", io.BytesIO(data))
+            uploaded.append(remote_path)
+
+    return {
+        "backup_path": str(backup_zip) if backup_zip.is_file() else None,
+        "backup_file_count": backup_res["file_count"],
+        "uploaded": uploaded,
+        "file_count": len(uploaded),
+        "storage_root": storage_root,
+    }
+
+
+def pull_ps5_logs(
+    cfg: PS5ConnectionConfig,
+    title_id: str,
+    data_slug: str,
+    port_id: str,
+    dest_dir: Path,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> list[RemoteLogFile]:
+    """Scan PS5 log/data/homebrew locations for ``.log``/``.txt`` files within a 16 MiB cap."""
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    run_dir = Path(dest_dir) / f"ps5_logs_{ts}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    results: list[RemoteLogFile] = []
+    seen_paths: set[str] = set()
+    total_downloaded = 0
+
+    with ExitStack() as stack:
+        ftp = stack.enter_context(_open_ftp(cfg, ftp_factory))
+        detected = _probe_roots_with_ftp(ftp)
+        roots = detected if detected else _candidate_roots(cfg)
+
+        scan_specs: list[tuple[str, bool]] = []
+        for root in roots:
+            scan_specs.append((f"{root}/{data_slug}/logs", True))
+            scan_specs.append((f"{root}/{data_slug}", False))
+            scan_specs.append((f"{root}/homebrew/{title_id}", False))
+        if port_id:
+            scan_specs.append((f"/data/{port_id}", False))
+
+        candidates: list[tuple[str, str, int]] = []
+        for scan_dir, recursive in scan_specs:
+            if recursive:
+                entries = _walk_ftp_files(ftp, scan_dir)
+                for remote_file, rel_name, sz in entries:
+                    candidates.append((remote_file, rel_name, sz))
+            else:
+                for name, is_dir, sz in _ftp_list_entries(ftp, scan_dir):
+                    if is_dir:
+                        continue
+                    remote_file = f"{scan_dir}/{name}"
+                    file_sz = sz if sz is not None else (_ftp_size(ftp, remote_file) or 0)
+                    candidates.append((remote_file, name, file_sz))
+
+        for remote_file, rel_name, sz in candidates:
+            if remote_file in seen_paths:
+                continue
+            if not remote_file.lower().endswith((".log", ".txt")):
+                continue
+            seen_paths.add(remote_file)
+
+            _validate_remote_path(
+                remote_file,
+                title_id=title_id,
+                data_slug=data_slug,
+                port_id=port_id,
+                write=False,
+            )
+
+            file_name = posixpath.basename(remote_file)
+            remaining = MAX_REMOTE_LOG_BYTES - total_downloaded
+            if sz > MAX_REMOTE_LOG_BYTES or sz > remaining:
+                results.append(
+                    RemoteLogFile(
+                        remote_path=remote_file,
+                        name=file_name,
+                        size=sz,
+                        local_path=None,
+                        content="",
+                        preview="",
+                        skipped_oversized=True,
+                        warning=(
+                            f"Skipped oversized log ({sz} bytes exceeds "
+                            f"{MAX_REMOTE_LOG_BYTES} byte 16 MiB cap)"
+                        ),
+                    )
+                )
+                continue
+
+            if progress_cb is not None:
+                progress_cb(f"pull {remote_file}")
+            try:
+                raw = _ftp_download_bytes(ftp, remote_file, max_bytes=remaining)
+            except ValueError:
+                results.append(
+                    RemoteLogFile(
+                        remote_path=remote_file,
+                        name=file_name,
+                        size=sz,
+                        local_path=None,
+                        content="",
+                        preview="",
+                        skipped_oversized=True,
+                        warning=(
+                            f"Skipped oversized log (stream exceeds "
+                            f"{MAX_REMOTE_LOG_BYTES} byte 16 MiB cap)"
+                        ),
+                    )
+                )
+                # Re-establish clean FTP control channel after aborting mid-RETR
+                stack.close()
+                ftp = stack.enter_context(_open_ftp(cfg, ftp_factory))
+                continue
+
+            total_downloaded += len(raw)
+            text = raw.decode("utf-8", errors="replace")
+
+            safe_local_rel = remote_file.lstrip("/")
+            local_file = run_dir / safe_local_rel
+            local_file.parent.mkdir(parents=True, exist_ok=True)
+            local_file.write_bytes(raw)
+
+            results.append(
+                RemoteLogFile(
+                    remote_path=remote_file,
+                    name=file_name,
+                    size=len(raw),
+                    local_path=local_file,
+                    content=text,
+                    preview=text[:_LOG_PREVIEW_CHARS],
+                    skipped_oversized=False,
+                    warning="",
+                )
+            )
+
+    return sorted(results, key=lambda item: item.remote_path)
+
+
+def list_remote_mods(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> list[dict[str, Any]]:
+    """List installed mod entries strictly inside ``<storage>/<data_slug>/mods/``."""
+    results: list[dict[str, Any]] = []
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        storage_root = _resolve_target_storage_root(ftp, cfg)
+        mods_root = _validate_remote_path(
+            f"{storage_root}/{data_slug}/mods",
+            data_slug=data_slug,
+            write=True,
+        )
+        for name, is_dir, sz in _ftp_list_entries(ftp, mods_root):
+            remote_path = _validate_remote_path(
+                f"{mods_root}/{name}",
+                data_slug=data_slug,
+                write=True,
+            )
+            results.append(
+                {
+                    "name": name,
+                    "remote_path": remote_path,
+                    "is_dir": is_dir,
+                    "size": sz,
+                }
+            )
+    return sorted(results, key=lambda item: item["name"].lower())
+
+
+def upload_mod_folder(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    local_mod_dir: Path,
+    mod_name: str | None = None,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> list[str]:
+    """Upload a staged mod directory strictly under ``<storage>/<data_slug>/mods/<mod_name>/``."""
+    src_root = Path(local_mod_dir)
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"Mod folder does not exist: {src_root}")
+    safe_name = _sanitize_single_segment(mod_name if mod_name is not None else src_root.name, label="mod name")
+
+    files = sorted(p for p in src_root.rglob("*") if p.is_file())
+    if not files:
+        raise ValueError(f"No mod files found inside {src_root}")
+
+    uploaded: list[str] = []
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        storage_root = _resolve_target_storage_root(ftp, cfg)
+        mod_root = _validate_remote_path(
+            f"{storage_root}/{data_slug}/mods/{safe_name}",
+            data_slug=data_slug,
+            write=True,
+        )
+        for local_file in files:
+            rel = local_file.relative_to(src_root).as_posix()
+            remote_file = _validate_remote_path(
+                f"{mod_root}/{rel}",
+                data_slug=data_slug,
+                write=True,
+            )
+            if progress_cb is not None:
+                progress_cb(f"upload mod {safe_name}/{rel}")
+            _upload_file(ftp, local_file, remote_file, progress_cb=progress_cb)
+            uploaded.append(remote_file)
+    return uploaded
+
+
+def _delete_ftp_tree(ftp: Any, target_dir: str, *, data_slug: str, mod_prefix: str) -> int:
+    safe_dir = _validate_remote_path(target_dir, data_slug=data_slug, write=True)
+    if safe_dir != mod_prefix and not safe_dir.startswith(mod_prefix + "/"):
+        raise ValueError(f"Refusing FTP delete outside mod directory {mod_prefix!r}: {safe_dir!r}")
+
+    removed = 0
+    for name, is_dir, _ in _ftp_list_entries(ftp, safe_dir):
+        if "/" in name or "\\" in name or name in (".", ".."):
+            continue
+        child = _validate_remote_path(f"{safe_dir}/{name}", data_slug=data_slug, write=True)
+        if is_dir:
+            removed += _delete_ftp_tree(ftp, child, data_slug=data_slug, mod_prefix=mod_prefix)
+            with suppress(ftplib.error_perm):
+                ftp.rmd(child)
+                removed += 1
+        else:
+            if _ftp_delete(ftp, child):
+                removed += 1
+    return removed
+
+
+def delete_remote_mod(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    mod_name: str,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> int:
+    """Recursively delete ``<storage>/<data_slug>/mods/<mod_name>`` without touching saves."""
+    safe_name = _sanitize_single_segment(mod_name, label="mod name")
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        storage_root = _resolve_target_storage_root(ftp, cfg)
+        mod_root = _validate_remote_path(
+            f"{storage_root}/{data_slug}/mods/{safe_name}",
+            data_slug=data_slug,
+            write=True,
+        )
+        removed = _delete_ftp_tree(ftp, mod_root, data_slug=data_slug, mod_prefix=mod_root)
+        with suppress(ftplib.error_perm):
+            ftp.rmd(mod_root)
+            removed += 1
+    return removed

@@ -773,3 +773,133 @@ print(json.dumps({
         windows_project_root=win_project,
         port_config=info.get("port_config") or {},
     )
+
+
+def _locate_appimage_project_rel(stage: Path) -> Path:
+    """Locate the relative project root inside an extracted ``squashfs-root`` directory."""
+    sq = stage / "squashfs-root"
+    share = sq / "usr" / "share"
+    if share.is_dir():
+        for child in sorted(share.iterdir()):
+            if (child / "builder" / "__init__.py").is_file() or (child / "port_config.json").is_file():
+                return child.relative_to(stage)
+    for init_py in sorted(sq.rglob("builder/__init__.py")):
+        return init_py.parent.parent.relative_to(stage)
+    for cfg_file in sorted(sq.rglob("port_config.json")):
+        return cfg_file.parent.relative_to(stage)
+    raise RuntimeError("No PS5 builder/ package or port_config.json found inside AppImage")
+
+
+def extract_appimage_linux(
+    appimage_path: Path,
+    *,
+    progress: ProgressCb | None = None,
+) -> ExtractedAppImage:
+    """Extract a Linux ``.AppImage`` natively via ``--appimage-extract`` with SHA-256 caching."""
+    appimage_path = Path(appimage_path).resolve()
+    if not appimage_path.is_file():
+        raise FileNotFoundError(f"AppImage not found: {appimage_path}")
+
+    digest = file_sha256(appimage_path)
+    cache_id = f"{_slug_from_name(appimage_path)}-{digest[:12]}"
+    apps_base = data_home() / "apps"
+    dest = apps_base / cache_id
+    meta_file = dest / "meta.json"
+
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            linux_root = Path(str(meta.get("linux_project_root", "")))
+            if (
+                str(linux_root)
+                and meta.get("appimage_sha256") == digest
+                and int(meta.get("schema_version", 1)) >= _EXTRACT_SCHEMA_VERSION
+                and (
+                    (linux_root / "builder" / "__init__.py").is_file()
+                    or (linux_root / "port_config.json").is_file()
+                )
+            ):
+                if progress:
+                    progress(95, f"[AppImage] Cached extraction ready ({cache_id}).")
+                return ExtractedAppImage(
+                    cache_id=cache_id,
+                    appimage_sha256=digest,
+                    slug=str(meta.get("slug", cache_id)),
+                    linux_project_root=str(linux_root),
+                    windows_project_root=linux_root,
+                    port_config=dict(meta.get("port_config") or {}),
+                )
+        except (OSError, ValueError):
+            pass
+
+    if progress:
+        progress(55, f"[AppImage] Extracting {appimage_path.name} on Linux...")
+
+    apps_base.mkdir(parents=True, exist_ok=True)
+    stage = apps_base / f"{cache_id}.staging"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+
+    try:
+        local_img = stage / "input.AppImage"
+        shutil.copyfile(appimage_path, local_img)
+        local_img.chmod(local_img.stat().st_mode | 0o755)
+        res = subprocess.run(
+            [str(local_img), "--appimage-extract"],
+            cwd=str(stage),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        local_img.unlink(missing_ok=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"--appimage-extract failed (rc={res.returncode}): {res.stdout}\n{res.stderr}"
+            )
+        if not (stage / "squashfs-root").is_dir():
+            raise RuntimeError("AppImage extraction produced no squashfs-root directory")
+
+        project_rel = _locate_appimage_project_rel(stage)
+        if dest.exists():
+            shutil.rmtree(dest)
+        stage.rename(dest)
+    except Exception:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    linux_project = dest / project_rel
+    cfg: dict[str, Any] = {}
+    cfg_path = linux_project / "port_config.json"
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+
+    slug = str(cfg.get("slug") or linux_project.name)
+    meta = {
+        "schema_version": _EXTRACT_SCHEMA_VERSION,
+        "cache_id": cache_id,
+        "appimage_sha256": digest,
+        "slug": slug,
+        "linux_project_root": str(linux_project),
+        "port_config": cfg,
+    }
+    meta_tmp = dest / "meta.json.tmp"
+    meta_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(meta_tmp, meta_file)
+
+    if progress:
+        progress(95, f"[AppImage] Ready: {slug}")
+    return ExtractedAppImage(
+        cache_id=cache_id,
+        appimage_sha256=digest,
+        slug=slug,
+        linux_project_root=str(linux_project),
+        windows_project_root=linux_project,
+        port_config=cfg,
+    )

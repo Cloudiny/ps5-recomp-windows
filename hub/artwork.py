@@ -1,0 +1,331 @@
+# ps5-recomp-windows — Single-image unified 24-bit RGB PS5 artwork compositor.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Generate 24-bit RGB PS5 title artwork (icon0.png, pic0.png, pic1.png) from a single cover."""
+
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from PIL import Image, ImageEnhance, ImageFilter, UnidentifiedImageError
+
+from hub import data_home
+from hub.catalog import set_custom_cover
+
+if TYPE_CHECKING:
+    from PyQt6.QtGui import QPixmap
+
+ARTWORK_SPECS: dict[str, tuple[int, int]] = {
+    "icon0.png": (512, 512),
+    "pic0.png": (1920, 1080),
+    "pic1.png": (1920, 1080),
+}
+
+OBSIDIAN_BG_RGB: tuple[int, int, int] = (7, 11, 20)  # #070b14
+_OBSIDIAN_BG_RGBA: tuple[int, int, int, int] = (*OBSIDIAN_BG_RGB, 255)
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")
+
+
+@dataclass
+class CoverFrameOptions:
+    """Single-image framing controls (pan/zoom, zero logo overlay fields)."""
+
+    fit_mode: Literal["cover", "contain"] = "cover"
+    zoom: float = 1.0
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+
+    def clamped(self) -> CoverFrameOptions:
+        """Return a copy with ``fit_mode``, ``zoom``, and offsets clamped to valid bounds."""
+        mode: Literal["cover", "contain"] = (
+            "contain" if str(self.fit_mode).strip().lower() == "contain" else "cover"
+        )
+        return CoverFrameOptions(
+            fit_mode=mode,
+            zoom=max(1.0, min(3.0, float(self.zoom))),
+            offset_x=max(-1.0, min(1.0, float(self.offset_x))),
+            offset_y=max(-1.0, min(1.0, float(self.offset_y))),
+        )
+
+
+def staged_artwork_dir(port_id: str) -> Path:
+    """Return the Hub's staged PS5 artwork directory for *port_id*."""
+    return data_home() / "artwork" / port_id
+
+
+def _load_cover_rgba(cover_path: Path | str) -> Image.Image:
+    """Open *cover_path* via Pillow and normalize to an in-memory ``RGBA`` image."""
+    p = Path(cover_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Cover image not found: {p}")
+    try:
+        with Image.open(p) as im:
+            im.load()
+            return im.convert("RGBA")
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Invalid or unsupported image file: {p}") from exc
+
+
+def _flatten_over_obsidian(img: Image.Image) -> Image.Image:
+    """Composite an RGBA image cleanly over the dark obsidian ``#070b14`` canvas."""
+    if img.mode != "RGBA":
+        return img.convert("RGB")
+    bg = Image.new("RGBA", img.size, _OBSIDIAN_BG_RGBA)
+    return Image.alpha_composite(bg, img).convert("RGB")
+
+
+def _paste_rgba_clipped(canvas: Image.Image, fg: Image.Image, px: int, py: int) -> None:
+    """Alpha-composite *fg* onto *canvas* at ``(px, py)``, clipping safely if oversized."""
+    cw, ch = canvas.size
+    fw, fh = fg.size
+    x0 = max(0, px)
+    y0 = max(0, py)
+    x1 = min(cw, px + fw)
+    y1 = min(ch, py + fh)
+    if x1 <= x0 or y1 <= y0:
+        return
+    sx0 = x0 - px
+    sy0 = y0 - py
+    cropped = fg.crop((sx0, sy0, sx0 + (x1 - x0), sy0 + (y1 - y0)))
+    canvas.alpha_composite(cropped, (x0, y0))
+
+
+def _compose_frame(
+    img: Image.Image,
+    target_size: tuple[int, int],
+    options: CoverFrameOptions | None = None,
+    *,
+    icon_boost: bool = False,
+) -> Image.Image:
+    """Compose *img* into a 24-bit RGB Pillow image of exact dimensions *target_size*."""
+    opts = (options or CoverFrameOptions()).clamped()
+    tw, th = max(1, int(target_size[0])), max(1, int(target_size[1]))
+    sw, sh = max(1, img.width), max(1, img.height)
+
+    if opts.fit_mode == "contain":
+        flat_bg_src = _flatten_over_obsidian(img)
+        bg_scale = max(tw / sw, th / sh)
+        bg_w = max(tw, int(round(sw * bg_scale)))
+        bg_h = max(th, int(round(sh * bg_scale)))
+        bg = flat_bg_src.resize((bg_w, bg_h), Image.Resampling.LANCZOS)
+        bx0 = (bg_w - tw) // 2
+        by0 = (bg_h - th) // 2
+        bg = bg.crop((bx0, by0, bx0 + tw, by0 + th))
+        bg = bg.filter(ImageFilter.GaussianBlur(radius=24))
+        bg = ImageEnhance.Brightness(bg).enhance(0.55).convert("RGBA")
+
+        fg_scale = min(tw / sw, th / sh) * opts.zoom
+        fg_w = max(1, int(round(sw * fg_scale)))
+        fg_h = max(1, int(round(sh * fg_scale)))
+        fg = img.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
+        if fg_w <= tw:
+            px = int(round((0.5 + 0.5 * opts.offset_x) * (tw - fg_w)))
+        else:
+            px = -int(round((0.5 + 0.5 * opts.offset_x) * (fg_w - tw)))
+        if fg_h <= th:
+            py = int(round((0.5 + 0.5 * opts.offset_y) * (th - fg_h)))
+        else:
+            py = -int(round((0.5 + 0.5 * opts.offset_y) * (fg_h - th)))
+        _paste_rgba_clipped(bg, fg, px, py)
+        return _flatten_over_obsidian(bg)
+
+    # Default "cover" mode: flatten alpha over #070b14 first to avoid transparent fringe.
+    flat_src = _flatten_over_obsidian(img)
+    effective_zoom = opts.zoom * (1.06 if icon_boost else 1.0)
+    scale = max(tw / sw, th / sh) * effective_zoom
+    rw = max(tw, int(round(sw * scale)))
+    rh = max(th, int(round(sh * scale)))
+    resized = flat_src.resize((rw, rh), Image.Resampling.LANCZOS)
+    max_dx = rw - tw
+    max_dy = rh - th
+    cx = max(0, min(max_dx, int(round((0.5 + 0.5 * opts.offset_x) * max_dx))))
+    cy = max(0, min(max_dy, int(round((0.5 + 0.5 * opts.offset_y) * max_dy))))
+    return resized.crop((cx, cy, cx + tw, cy + th)).convert("RGB")
+
+
+def _write_rgb_png_atomic(img: Image.Image, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, raw_tmp = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "wb") as fp:
+            img.convert("RGB").save(fp, format="PNG", optimize=True)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, raw_tmp = tempfile.mkstemp(
+            prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent)
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "wb") as out_fp, src.open("rb") as in_fp:
+            shutil.copyfileobj(in_fp, out_fp)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _looks_like_cover_path(val: str | Path) -> bool:
+    if isinstance(val, Path):
+        return True
+    s = str(val).strip()
+    if not s:
+        return False
+    if "/" in s or "\\" in s or "." in s:
+        return True
+    if s.lower().endswith(_IMAGE_SUFFIXES):
+        return True
+    return Path(s).exists()
+
+
+def render_preview_png(
+    cover_path: Path | str,
+    target_size: tuple[int, int],
+    *,
+    options: CoverFrameOptions | None = None,
+    icon_boost: bool = False,
+) -> bytes:
+    """Render an in-memory 24-bit RGB PNG preview without writing any disk files."""
+    src_rgba = _load_cover_rgba(cover_path)
+    frame = _compose_frame(src_rgba, target_size, options=options, icon_boost=icon_boost)
+    buf = io.BytesIO()
+    frame.convert("RGB").save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def render_preview_pixmap(
+    cover_path: Path | str,
+    width: int | tuple[int, int],
+    height: int | None = None,
+    options: CoverFrameOptions | None = None,
+    *,
+    icon_boost: bool = False,
+) -> "QPixmap":
+    """Render an offscreen-safe ``QPixmap`` preview from *cover_path* without disk writes."""
+    from PyQt6.QtCore import QCoreApplication
+    from PyQt6.QtGui import QPixmap
+    from PyQt6.QtWidgets import QApplication
+
+    if isinstance(width, tuple):
+        target_size = (int(width[0]), int(width[1]))
+    else:
+        target_size = (int(width), int(height if height is not None else width))
+
+    if QCoreApplication.instance() is None:
+        QApplication(["ps5-recomp-hub-artwork"])
+
+    png_bytes = render_preview_png(
+        cover_path, target_size, options=options, icon_boost=icon_boost
+    )
+    pm = QPixmap()
+    pm.loadFromData(png_bytes, "PNG")
+    return pm
+
+
+def generate_unified_artwork(
+    first: str | Path | None = None,
+    second: str | Path | None = None,
+    options: CoverFrameOptions | None = None,
+    *,
+    port_id: str | None = None,
+    cover_path: str | Path | None = None,
+    cover_image: str | Path | None = None,
+    out_dir: str | Path | None = None,
+    also_mirror_sce_sys: str | Path | None = None,
+    update_hub_cover: bool = True,
+) -> dict[str, Path]:
+    """Generate 24-bit RGB ``icon0.png``, ``pic0.png``, and ``pic1.png`` from one cover image.
+
+    Supports both direct ``generate_unified_artwork(cover_path, out_dir, options=...)``
+    and staged ``generate_unified_artwork(port_id, cover_image, options=..., ...)`` calls.
+    """
+    resolved_port_id = port_id
+    resolved_cover = cover_path if cover_path is not None else cover_image
+    resolved_out_dir = Path(out_dir) if out_dir is not None else None
+
+    if resolved_cover is None and first is not None:
+        if resolved_port_id is None and not _looks_like_cover_path(first) and second is not None:
+            resolved_port_id = str(first).strip()
+            resolved_cover = second
+        else:
+            resolved_cover = first
+            if resolved_out_dir is None and second is not None:
+                resolved_out_dir = Path(second)
+
+    if resolved_cover is None:
+        raise ValueError("cover_path / cover_image is required")
+
+    cover_file = Path(resolved_cover)
+    if resolved_out_dir is None:
+        if not resolved_port_id:
+            raise ValueError("out_dir or port_id is required")
+        resolved_out_dir = staged_artwork_dir(resolved_port_id)
+
+    src_rgba = _load_cover_rgba(cover_file)
+    written: dict[str, Path] = {}
+    for filename, size in ARTWORK_SPECS.items():
+        frame = _compose_frame(
+            src_rgba,
+            size,
+            options=options,
+            icon_boost=(filename == "icon0.png"),
+        )
+        dest = resolved_out_dir / filename
+        _write_rgb_png_atomic(frame, dest)
+        written[filename] = dest
+
+    if also_mirror_sce_sys is not None:
+        mirror_dir = Path(also_mirror_sce_sys)
+        if mirror_dir.is_dir():
+            for filename, src_file in written.items():
+                _copy_atomic(src_file, mirror_dir / filename)
+
+    if resolved_port_id and update_hub_cover:
+        set_custom_cover(resolved_port_id, cover_file)
+
+    return written
+
+
+def apply_port_cover(
+    port_id: str,
+    cover_path: Path | str,
+    options: CoverFrameOptions | None = None,
+    *,
+    also_mirror_sce_sys: Path | str | None = None,
+) -> dict[str, Path]:
+    """Generate staged PS5 artwork for *port_id* and sync Hub custom cover prefs."""
+    return generate_unified_artwork(
+        port_id=port_id,
+        cover_image=cover_path,
+        options=options,
+        out_dir=staged_artwork_dir(port_id),
+        also_mirror_sce_sys=also_mirror_sce_sys,
+        update_hub_cover=True,
+    )
+
+
+def clear_port_cover(port_id: str) -> None:
+    """Remove staged PS5 artwork for *port_id* and clear its custom Hub cover."""
+    staged = staged_artwork_dir(port_id)
+    if staged.exists():
+        shutil.rmtree(staged, ignore_errors=True)
+    set_custom_cover(port_id, None)

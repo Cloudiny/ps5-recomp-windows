@@ -15,9 +15,14 @@ Works 100% backwards-compatibly with EVERY existing Cloudiny Linux `.AppImage`!
 
 from __future__ import annotations
 
+import builtins
+import inspect
+import io
 import json
 import os
+import platform
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 from typing import Any
@@ -26,6 +31,17 @@ UNIVERSAL_MARKER = os.environ.get("PS5_UNIVERSAL_WSL_MARKER", "ps5recomp-hub-v2"
 UNIVERSAL_MARKER_PATH = Path(os.environ.get("PS5_UNIVERSAL_WSL_MARKER_PATH", "/etc/ps5recomp-hub-v2"))
 UNIVERSAL_SDK_DIR = Path(
     os.environ.get("PS5_UNIVERSAL_SDK_DIR", str(Path.home() / ".cache" / "ps5-kit-v1"))
+)
+
+HUB_PROGRESS_PREFIX = "__HUB_PROGRESS__ "
+HUB_RESULT_PREFIX = "__HUB_RESULT__ "
+HUB_CANCELLED_PREFIX = "__HUB_CANCELLED__ "
+
+_INTERACTIVE_PROMPT_MARKERS = (
+    "enter number",
+    "select game archive",
+    "choose an option",
+    "select dump",
 )
 
 
@@ -108,10 +124,445 @@ def run_supervisor(data: dict[str, Any], bridge_script: Path) -> int:
     )
 
 
+def _read_port_config(project_root: Path) -> dict[str, Any]:
+    cfg_path = project_root / "port_config.json"
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {}
+
+
+def _ensure_native_marker_file() -> Path:
+    if UNIVERSAL_MARKER_PATH.is_file():
+        try:
+            if UNIVERSAL_MARKER_PATH.read_text(encoding="ascii").strip() == UNIVERSAL_MARKER:
+                return UNIVERSAL_MARKER_PATH
+        except OSError:
+            pass
+    tmp_dir = Path(tempfile.gettempdir())
+    marker_file = tmp_dir / "ps5recomp-hub-v2-marker"
+    tmp_marker = tmp_dir / f".ps5recomp-hub-v2-marker.{os.getpid()}.tmp"
+    tmp_marker.write_text(f"{UNIVERSAL_MARKER}\n", encoding="ascii")
+    os.replace(tmp_marker, marker_file)
+    os.environ["PS5_UNIVERSAL_WSL_MARKER"] = UNIVERSAL_MARKER
+    os.environ["PS5_UNIVERSAL_WSL_MARKER_PATH"] = str(marker_file)
+    return marker_file
+
+
+def _patch_port_modules_hub(*, native_linux: bool = False) -> tuple[Any, Any, Any]:
+    """Patch any port family's ``builder`` modules in-memory for headless Hub execution."""
+    import builder
+    from builder import bundled_sdk, wsl_backend, wsl_entry
+
+    env_prefix = getattr(builder, "ENV_PREFIX", "")
+    if env_prefix and UNIVERSAL_SDK_DIR.is_dir():
+        os.environ[f"{env_prefix}_PS5_SDK_SRC"] = str(UNIVERSAL_SDK_DIR)
+        os.environ[f"{env_prefix}_APPIMAGE_ROOT"] = str(Path.cwd())
+
+    marker_path = _ensure_native_marker_file() if native_linux else UNIVERSAL_MARKER_PATH
+
+    if hasattr(wsl_backend, "MARKER"):
+        wsl_backend.MARKER = UNIVERSAL_MARKER
+    if hasattr(wsl_backend, "MARKER_PATH"):
+        wsl_backend.MARKER_PATH = str(marker_path)
+    if hasattr(wsl_entry, "MARKER"):
+        wsl_entry.MARKER = UNIVERSAL_MARKER
+    if hasattr(wsl_entry, "MARKER_PATH"):
+        wsl_entry.MARKER_PATH = str(marker_path)
+    if hasattr(wsl_entry, "IMAGE_MARKER_PATH"):
+        wsl_entry.IMAGE_MARKER_PATH = Path(marker_path)
+
+    def _shared_sdk(**_kwargs: Any) -> Path | None:
+        if (UNIVERSAL_SDK_DIR / "tools" / "bin" / "clang").is_file():
+            return UNIVERSAL_SDK_DIR
+        return None
+
+    bundled_sdk.installed_sdk = _shared_sdk
+    if hasattr(wsl_entry, "installed_sdk"):
+        wsl_entry.installed_sdk = _shared_sdk
+
+    if native_linux:
+        platform.release = lambda: "6.8.0-microsoft-standard-WSL2"  # type: ignore[assignment]
+        platform.machine = lambda: "x86_64"  # type: ignore[assignment]
+        if hasattr(wsl_entry, "convert"):
+            wsl_entry.convert = lambda _direction, path: str(path)
+        if hasattr(wsl_entry, "convert_win_to_wsl"):
+            wsl_entry.convert_win_to_wsl = lambda path, **_kw: str(path)
+        if hasattr(wsl_entry, "convert_cli_args"):
+            wsl_entry.convert_cli_args = lambda args, **_kw: list(args)
+        try:
+            from builder import wsl_supervisor
+
+            if hasattr(wsl_supervisor, "linux_path"):
+                wsl_supervisor.linux_path = lambda path: Path(path)
+        except ImportError:
+            pass
+
+    return builder, wsl_backend, wsl_entry
+
+
+def _detect_cancelled_prefixes(wsl_backend: Any) -> tuple[str, ...]:
+    prefixes: list[str] = []
+    try:
+        from builder import build_cancel
+
+        for attr in ("CANCELLED_PREFIX", "CANCELLED"):
+            val = getattr(build_cancel, attr, None)
+            if isinstance(val, str) and val and val not in prefixes:
+                prefixes.append(val)
+    except ImportError:
+        pass
+    for attr in ("CANCELLED_PREFIX", "CANCELLED"):
+        val = getattr(wsl_backend, attr, None)
+        if isinstance(val, str) and val and val not in prefixes:
+            prefixes.append(val)
+    if "__PS5_CANCELLED__ " not in prefixes:
+        prefixes.append("__PS5_CANCELLED__ ")
+    return tuple(prefixes)
+
+
+def _normalize_result_payload(
+    raw: Any,
+    *,
+    options: dict[str, Any],
+    port_config: dict[str, Any],
+) -> dict[str, Any]:
+    title_dir = str(options.get("title_dir") or "")
+    ffpkg_path: str | None = None
+    if isinstance(raw, str):
+        if raw.lower().endswith(".ffpkg"):
+            ffpkg_path = raw
+        elif raw.lower().endswith("eboot.bin") and not title_dir:
+            title_dir = str(Path(raw).parent)
+        elif not title_dir and raw:
+            title_dir = raw
+    if ffpkg_path is None and options.get("pack_ffpkg") and options.get("out_ffpkg"):
+        cand = str(options["out_ffpkg"])
+        if Path(cand).is_file():
+            ffpkg_path = cand
+    return {
+        "ok": True,
+        "title_dir": title_dir,
+        "ffpkg_path": ffpkg_path,
+        "port_config": port_config,
+        "raw": raw,
+    }
+
+
+def _estimate_cli_pct(line: str, current_pct: int) -> int:
+    lower = line.lower()
+    if any(tok in lower for tok in ("ffpkg", "sce_sys", "artwork", "pack")):
+        return max(current_pct, 85)
+    if any(tok in lower for tok in ("shader", "spirv", "pipeline")):
+        return max(current_pct, 70)
+    if any(tok in lower for tok in ("clang", "compile", "link", "eboot", "recomp")):
+        return max(current_pct, 40)
+    if any(tok in lower for tok in ("dump", "extract", "romfs", "exefs", "keys")):
+        return max(current_pct, 15)
+    return min(95, max(current_pct + 2, 10))
+
+
+class _HubLineTranslator:
+    """Line-buffered stdout interceptor normalizing legacy Family A/B/C lines to ``__HUB_*__``."""
+
+    def __init__(
+        self,
+        target: Any,
+        *,
+        progress_prefix: str | None = None,
+        result_prefix: str | None = None,
+        cancelled_prefixes: tuple[str, ...] = (),
+        options: dict[str, Any] | None = None,
+        port_config: dict[str, Any] | None = None,
+        cancel_file: Path | None = None,
+        family_c: bool = False,
+    ) -> None:
+        self._target = target
+        self._progress_prefix = progress_prefix
+        self._result_prefix = result_prefix
+        self._cancelled_prefixes = cancelled_prefixes
+        self._options = options or {}
+        self._port_config = port_config or {}
+        self._cancel_file = cancel_file
+        self._family_c = family_c
+        self._buf = ""
+        self._pct = 5
+        self.interactive_prompt_error: str | None = None
+        self.result_emitted = False
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        self._buf += data
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            self._emit_line(line.rstrip("\r"))
+        return len(data)
+
+    def flush(self) -> None:
+        if self._buf:
+            self._emit_line(self._buf.rstrip("\r"))
+            self._buf = ""
+        self._target.flush()
+
+    def _read_cancel_mode(self) -> str:
+        if self._cancel_file is not None and self._cancel_file.is_file():
+            try:
+                raw = self._cancel_file.read_text(encoding="ascii").strip()
+                if raw in ("keep", "discard", "clean"):
+                    return "clean" if raw == "discard" else raw
+            except OSError:
+                pass
+        return "keep"
+
+    def _emit_line(self, line: str) -> None:
+        if line.startswith((HUB_PROGRESS_PREFIX, HUB_RESULT_PREFIX, HUB_CANCELLED_PREFIX)):
+            if line.startswith(HUB_RESULT_PREFIX):
+                self.result_emitted = True
+            self._target.write(line + "\n")
+            self._target.flush()
+            return
+
+        if self._progress_prefix and line.startswith(self._progress_prefix):
+            try:
+                pct, msg = json.loads(line[len(self._progress_prefix) :])
+                self._pct = max(self._pct, int(pct))
+                self._target.write(
+                    HUB_PROGRESS_PREFIX + json.dumps({"pct": int(pct), "message": str(msg)}) + "\n"
+                )
+                self._target.flush()
+                return
+            except Exception:
+                pass
+
+        if self._result_prefix and line.startswith(self._result_prefix):
+            try:
+                raw = json.loads(line[len(self._result_prefix) :])
+                norm = _normalize_result_payload(
+                    raw, options=self._options, port_config=self._port_config
+                )
+                self.result_emitted = True
+                self._target.write(HUB_RESULT_PREFIX + json.dumps(norm) + "\n")
+                self._target.flush()
+                return
+            except Exception:
+                pass
+
+        for cp in self._cancelled_prefixes:
+            if line.startswith(cp):
+                raw_msg: Any
+                try:
+                    raw_msg = json.loads(line[len(cp) :])
+                except Exception:
+                    raw_msg = line[len(cp) :]
+                msg = raw_msg.get("message", str(raw_msg)) if isinstance(raw_msg, dict) else str(raw_msg)
+                self._target.write(
+                    HUB_CANCELLED_PREFIX
+                    + json.dumps({"mode": self._read_cancel_mode(), "message": msg})
+                    + "\n"
+                )
+                self._target.flush()
+                return
+
+        if self._family_c:
+            lower = line.lower()
+            if any(marker in lower for marker in _INTERACTIVE_PROMPT_MARKERS):
+                self.interactive_prompt_error = (
+                    f"Interactive prompt detected ({line}). Open Classic Builder ↗ to run this step interactively."
+                )
+            elif line.strip():
+                self._pct = _estimate_cli_pct(line, self._pct)
+                self._target.write(
+                    HUB_PROGRESS_PREFIX + json.dumps({"pct": self._pct, "message": line}) + "\n"
+                )
+
+        if line:
+            self._target.write(line + "\n")
+            self._target.flush()
+
+
+def _derive_family_c_cli_args(action: str, options: dict[str, Any]) -> list[str]:
+    if action == "check":
+        return ["--check"]
+    args: list[str] = []
+    title_dir = options.get("title_dir")
+    if title_dir:
+        args.extend(["--out", str(Path(str(title_dir)).parent)])
+    gp_raw = options.get("game_dir") or options.get("game_input")
+    gp = Path(str(gp_raw)) if gp_raw else None
+    if options.get("exefs_dir"):
+        args.extend(["--exefs", str(options["exefs_dir"])])
+    elif gp is not None and (gp / "exefs").is_dir():
+        args.extend(["--exefs", str(gp / "exefs")])
+    if options.get("romfs_dir"):
+        args.extend(["--romfs", str(options["romfs_dir"])])
+    elif gp is not None and (gp / "romfs").is_dir():
+        args.extend(["--romfs", str(gp / "romfs")])
+    if options.get("res"):
+        args.extend(["--res", str(options["res"])])
+    if options.get("hz"):
+        args.extend(["--hz", str(options["hz"])])
+    if options.get("frame_gen"):
+        args.extend(["--frame-gen", str(options["frame_gen"])])
+    if options.get("include_shaders"):
+        args.append("--pretranslate-shaders")
+    if not options.get("include_prompts", True):
+        args.append("--no-prompts")
+    if options.get("jobs"):
+        args.extend(["--jobs", str(options["jobs"])])
+    return args
+
+
+def run_hub_entry(action: str, payload: dict[str, Any], *, native_linux: bool = False) -> int:
+    _prepare_port_env(Path.cwd())
+    builder, wsl_backend, wsl_entry = _patch_port_modules_hub(native_linux=native_linux)
+    port_config = _read_port_config(Path.cwd())
+
+    options = dict(payload.get("options") if isinstance(payload.get("options"), dict) else payload)
+    sig = inspect.signature(wsl_entry.dispatch)
+    is_family_c = "cli_args" in sig.parameters
+
+    # Family B (orbitals) maps Hub 'ffpkg' requests to 'build' + pack_ffpkg=True
+    port_slug = str(port_config.get("slug") or getattr(builder, "PORT_SLUG", "") or "").lower()
+    title_id = str(port_config.get("title_id") or getattr(builder, "TITLE_ID", "") or "").upper()
+    if not is_family_c and action == "ffpkg" and (port_slug == "orbitals" or title_id == "PPSA99201"):
+        action = "build"
+        options["pack_ffpkg"] = True
+
+    progress_prefix = getattr(wsl_backend, "PROGRESS", None)
+    result_prefix = getattr(wsl_backend, "RESULT", None)
+    cancelled_prefixes = _detect_cancelled_prefixes(wsl_backend)
+
+    translator = _HubLineTranslator(
+        sys.stdout,
+        progress_prefix=progress_prefix,
+        result_prefix=result_prefix,
+        cancelled_prefixes=cancelled_prefixes,
+        options=options,
+        port_config=port_config,
+        family_c=is_family_c,
+    )
+
+    def _deny_input(prompt: str = "") -> str:
+        if prompt:
+            translator.write(prompt + "\n")
+        raise RuntimeError(
+            "Interactive terminal prompt requested; open Classic Builder ↗ to configure this dump."
+        )
+
+    orig_stdout = sys.stdout
+    orig_stdin = sys.stdin
+    orig_input = builtins.input
+    sys.stdout = translator  # type: ignore[assignment]
+    sys.stdin = io.StringIO("")
+    builtins.input = _deny_input
+    try:
+        if is_family_c:
+            raw_cli = payload.get("cli_args") or options.get("cli_args")
+            cli_args = [str(x) for x in raw_cli] if isinstance(raw_cli, list) else _derive_family_c_cli_args(action, options)
+            rc = int(wsl_entry.dispatch(cli_args))
+            translator.flush()
+            if translator.interactive_prompt_error:
+                raise RuntimeError(translator.interactive_prompt_error)
+            if rc != 0:
+                raise RuntimeError(f"Port builder exited with code {rc}")
+            norm = _normalize_result_payload(
+                {"returncode": rc}, options=options, port_config=port_config
+            )
+            orig_stdout.write(HUB_RESULT_PREFIX + json.dumps(norm) + "\n")
+            orig_stdout.flush()
+            return 0
+
+        raw_res = wsl_entry.dispatch(action, options)
+        translator.flush()
+        if not translator.result_emitted:
+            norm = _normalize_result_payload(raw_res, options=options, port_config=port_config)
+            orig_stdout.write(HUB_RESULT_PREFIX + json.dumps(norm) + "\n")
+            orig_stdout.flush()
+        return 0
+    finally:
+        sys.stdout = orig_stdout
+        sys.stdin = orig_stdin
+        builtins.input = orig_input
+
+
+def run_hub_supervisor(
+    action: str,
+    payload: dict[str, Any],
+    bridge_script: Path,
+    *,
+    native_linux: bool = False,
+) -> int:
+    _prepare_port_env(Path.cwd())
+    builder, wsl_backend, wsl_entry = _patch_port_modules_hub(native_linux=native_linux)
+    port_config = _read_port_config(Path.cwd())
+
+    options = dict(payload.get("options") if isinstance(payload.get("options"), dict) else payload)
+    cancel_file_raw = payload.get("cancel_file")
+    sig_entry = inspect.signature(wsl_entry.dispatch)
+    is_family_c = "cli_args" in sig_entry.parameters
+
+    # Family C or check/artwork or missing cancel_file runs directly via run_hub_entry
+    if is_family_c or not cancel_file_raw or action not in ("build", "ffpkg"):
+        return run_hub_entry(action, payload, native_linux=native_linux)
+
+    try:
+        from builder import wsl_supervisor
+    except ImportError:
+        return run_hub_entry(action, payload, native_linux=native_linux)
+
+    sig_sup = inspect.signature(wsl_supervisor.supervise)
+    supports_action = "action" in sig_sup.parameters
+    effective_action = action
+    if not supports_action and action == "ffpkg":
+        effective_action = "build"
+        options["pack_ffpkg"] = True
+
+    child_mode = "hub_linux_entry" if native_linux else "hub_entry"
+    child_cmd = [sys.executable, "-u", str(bridge_script), child_mode, effective_action]
+
+    if not native_linux and hasattr(wsl_supervisor, "linux_path"):
+        cancel_path = Path(wsl_supervisor.linux_path(str(cancel_file_raw)))
+    else:
+        cancel_path = Path(str(cancel_file_raw))
+    translator = _HubLineTranslator(
+        sys.stdout,
+        progress_prefix=getattr(wsl_backend, "PROGRESS", None),
+        result_prefix=getattr(wsl_backend, "RESULT", None),
+        cancelled_prefixes=_detect_cancelled_prefixes(wsl_backend),
+        options=options,
+        port_config=port_config,
+        cancel_file=cancel_path,
+        family_c=False,
+    )
+
+    sup_kwargs: dict[str, Any] = {"child_command": child_cmd}
+    if native_linux and "convert" in sig_sup.parameters:
+        sup_kwargs["convert"] = lambda p: Path(p)
+    if supports_action:
+        sup_kwargs["action"] = effective_action
+
+    orig_stdout = sys.stdout
+    sys.stdout = translator  # type: ignore[assignment]
+    try:
+        rc = int(wsl_supervisor.supervise(options, str(cancel_file_raw), **sup_kwargs))
+        translator.flush()
+        return rc
+    finally:
+        sys.stdout = orig_stdout
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
-        print("[err] Usage: wsl_entry_bridge.py <entry|supervisor> [action]", flush=True)
+        print(
+            "[err] Usage: wsl_entry_bridge.py <entry|supervisor|hub_entry|hub_supervisor|hub_linux> [action]",
+            flush=True,
+        )
         return 2
 
     mode = args[0]
@@ -128,6 +579,18 @@ def main(argv: list[str] | None = None) -> int:
             return run_entry(args[1], payload)
         if mode == "supervisor":
             return run_supervisor(payload, Path(__file__).resolve())
+        if mode == "hub_entry":
+            action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
+            return run_hub_entry(action, payload, native_linux=False)
+        if mode == "hub_linux_entry":
+            action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
+            return run_hub_entry(action, payload, native_linux=True)
+        if mode == "hub_supervisor":
+            action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
+            return run_hub_supervisor(action, payload, Path(__file__).resolve(), native_linux=False)
+        if mode == "hub_linux":
+            action = args[1] if len(args) >= 2 else str(payload.get("action", "build"))
+            return run_hub_supervisor(action, payload, Path(__file__).resolve(), native_linux=True)
         raise ValueError(f"Unknown bridge mode: {mode!r}")
     except Exception as exc:
         tb_lines = [ln for ln in traceback.format_exc().strip().splitlines() if ln.strip()]

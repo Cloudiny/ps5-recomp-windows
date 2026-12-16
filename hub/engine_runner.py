@@ -1,0 +1,645 @@
+# ps5-recomp-windows — Unified headless multi-family PS5 build runner & 6-stage mapper.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Headless Family A/B/C build orchestration across Windows WSL2 and native Linux."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+from hub import DISTRO, MARKER, MARKER_PATH, SHARED_SDK_LINUX_DIR, WSL_USER, data_home, hub_root
+from hub.artwork import staged_artwork_dir
+from hub.catalog import (
+    PortEntry,
+    cached_appimage_for,
+    download_appimage,
+    get_custom_cover,
+    resolve_latest_appimage,
+)
+from hub.ps5_ftp import (
+    PS5ConnectionConfig,
+    deploy_ffpkg,
+    deploy_title,
+    load_ps5_config,
+    resolve_data_slug,
+)
+from hub.wsl_runtime import (
+    ExtractedAppImage,
+    decode_wsl,
+    ensure_linux_ps5_kit,
+    extract_appimage_linux,
+    extract_appimage_windows,
+)
+
+BUILD_STAGES: tuple[str, ...] = (
+    "Engine",
+    "Dump",
+    "Build",
+    "Shaders",
+    "Pack",
+    "Deploy",
+)
+
+_HUB_PROGRESS_PREFIX = "__HUB_PROGRESS__ "
+_HUB_RESULT_PREFIX = "__HUB_RESULT__ "
+_HUB_CANCELLED_PREFIX = "__HUB_CANCELLED__ "
+
+_FAMILY_B_IDS: frozenset[str] = frozenset({"orbitals"})
+_FAMILY_C_IDS: frozenset[str] = frozenset({"totk"})
+
+
+@dataclass
+class BuildRequest:
+    """Parameters describing a headless build, readiness check, or FFPKG pack run."""
+
+    port: PortEntry
+    action: str = "build"  # "check" | "build" | "ffpkg" | "artwork"
+    game_path: Path | None = None
+    out_root: Path | None = None
+    exefs_dir: Path | None = None
+    romfs_dir: Path | None = None
+    res: str = "2560x1440"
+    hz: int = 60
+    frame_gen: str = "off"
+    fps_limit: str = "60"
+    scale: str = "75"
+    lang: str = "en-US"
+    fps_hud: bool = True
+    fps_hud_pos: str = "top-left"
+    include_shaders: bool = True
+    include_prompts: bool = True
+    prompts_layout: str = "western"
+    storage_root: str = "/mnt/ext1"
+    pack_ffpkg: bool = False
+    eboot_only: bool = False
+    jobs: int | None = None
+    auto_deploy: bool = False
+    fast_update: bool = False
+    ps5_config: PS5ConnectionConfig | None = None
+    extra_options: dict[str, Any] = field(default_factory=dict)
+    appimage_path: Path | None = None
+    extracted: ExtractedAppImage | None = None
+
+
+def classify_build_stage(pct: int, message: str) -> int:
+    """Map builder percentage and log message onto the 6-stage pipeline index (0..5)."""
+    lower = (message or "").lower()
+
+    if any(tok in lower for tok in ("deploy", "ps5_ftp", "uploading to ps5", "ftp")):
+        return 5
+    if any(tok in lower for tok in ("appimage", "wsl2", "wsl", "ps5-kit", "sdk", "readiness", "engine")):
+        return 0
+    if any(tok in lower for tok in ("shader", "spirv", "spir-v", "pipeline")):
+        return 3
+    if any(tok in lower for tok in ("ffpkg", "sce_sys", "artwork", "bc7", ".dds")) or (
+        "pack" in lower and "unpack" not in lower
+    ):
+        return 4
+    if any(tok in lower for tok in ("recomp", "clang", "compile", "link", "eboot", "ninja", "lift")):
+        return 2
+    if any(tok in lower for tok in ("dump", "extract", "romfs", "exefs", "nup", "game source")):
+        return 1
+
+    val = int(pct)
+    if val < 10:
+        return 0
+    if val < 25:
+        return 1
+    if val < 65:
+        return 2
+    if val < 82:
+        return 3
+    return 4
+
+
+def _detect_port_family(port: PortEntry, port_config: dict[str, Any] | None = None) -> str:
+    cfg = port_config or {}
+    explicit = str(cfg.get("family") or "").strip().upper()
+    if explicit in ("A", "B", "C"):
+        return explicit
+    pid = port.id.strip().lower()
+    tid = port.title_id.strip().upper()
+    if pid in _FAMILY_B_IDS or tid == "PPSA99201":
+        return "B"
+    if pid in _FAMILY_C_IDS or tid == "PPSA99199":
+        return "C"
+    return "A"
+
+
+def _default_build_out_root(port_id: str) -> Path:
+    base = hub_root() / "out" / port_id
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    except OSError:
+        fallback = data_home() / "builds" / port_id
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def normalize_port_options(
+    request: BuildRequest,
+    port_config: dict[str, Any] | None = None,
+    *,
+    custom_cover: Path | None = None,
+) -> dict[str, Any]:
+    """Normalize ``BuildRequest`` options for Family A, Family B (orbitals), and Family C (totk)."""
+    family = _detect_port_family(request.port, port_config)
+    out_root = Path(request.out_root) if request.out_root is not None else _default_build_out_root(request.port.id)
+    title_id = request.port.title_id.strip().upper() or "PPSA00000"
+    action = str(request.action or "build").strip().lower()
+    game_str = str(request.game_path) if request.game_path is not None else None
+    if request.game_path is not None and request.game_path.suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz"):
+        raise ValueError(
+            "Encrypted console package files (.nsp / .xci / .nsz / .xcz) are not supported. "
+            "Select your already-decrypted game dump folder (exefs/ + romfs/)."
+        )
+
+    cover = custom_cover if custom_cover is not None else get_custom_cover(request.port.id)
+    cover_str = str(cover) if cover is not None and Path(cover).is_file() else None
+
+    if family == "B":
+        # Orbitals rejects action="ffpkg", requires title_dir.name == "PPSA99201" even for "check",
+        # and reads game_input + shader_cache_dir.
+        norm_action = "build" if action == "ffpkg" else action
+        pack_ffpkg = bool(request.pack_ffpkg or action == "ffpkg")
+        opts: dict[str, Any] = {
+            "family": "B",
+            "action": norm_action,
+            "title_dir": str(out_root / title_id),
+            "shader_cache_dir": str(out_root / "shader_cache"),
+            "game_input": game_str,
+            "res": str(request.res),
+            "hz": int(request.hz),
+            "frame_gen": str(request.frame_gen),
+            "fps_hud": bool(request.fps_hud),
+            "fps_hud_pos": str(request.fps_hud_pos),
+            "include_shaders": bool(request.include_shaders),
+            "include_prompts": bool(request.include_prompts),
+            "pack_ffpkg": pack_ffpkg,
+            "out_ffpkg": str(out_root / f"{title_id}.ffpkg"),
+            "jobs": request.jobs,
+        }
+    elif family == "C":
+        title_dir = out_root / title_id
+        cli_args: list[str]
+        if action == "check":
+            cli_args = ["--check"]
+        else:
+            cli_args = ["--out", str(out_root)]
+            gp = Path(request.game_path) if request.game_path is not None else None
+            if request.exefs_dir is not None:
+                cli_args.extend(["--exefs", str(request.exefs_dir)])
+            elif gp is not None and (gp / "exefs").is_dir():
+                cli_args.extend(["--exefs", str(gp / "exefs")])
+            if request.romfs_dir is not None:
+                cli_args.extend(["--romfs", str(request.romfs_dir)])
+            elif gp is not None and (gp / "romfs").is_dir():
+                cli_args.extend(["--romfs", str(gp / "romfs")])
+            cli_args.extend(
+                [
+                    "--res",
+                    str(request.res),
+                    "--hz",
+                    str(int(request.hz)),
+                    "--frame-gen",
+                    str(request.frame_gen),
+                    "--fps-limit",
+                    str(request.fps_limit),
+                    "--scale",
+                    str(request.scale),
+                    "--lang",
+                    str(request.lang),
+                ]
+            )
+            if not request.include_prompts:
+                cli_args.append("--no-prompts")
+            if request.include_shaders:
+                cli_args.append("--pretranslate-shaders")
+            if request.jobs:
+                cli_args.extend(["--jobs", str(int(request.jobs))])
+            art_dir = staged_artwork_dir(request.port.id)
+            if (art_dir / "icon0.png").is_file():
+                cli_args.extend(["--art-dir", str(art_dir)])
+
+        opts = {
+            "family": "C",
+            "action": action,
+            "title_dir": str(title_dir),
+            "game_dir": game_str,
+            "game_input": game_str,
+            "cli_args": cli_args,
+        }
+    else:
+        # Family A: 7 ports requiring <TITLE_ID>-vulkan and pack_ffpkg
+        pack_ffpkg = bool(request.pack_ffpkg or action == "ffpkg")
+        ffpkg_path = str(out_root / f"{title_id}.ffpkg")
+        shader_dir = str(out_root / "shader_cache")
+        opts = {
+            "family": "A",
+            "action": action,
+            "title_dir": str(out_root / f"{title_id}-vulkan"),
+            "game_dir": game_str,
+            "game_input": game_str,
+            "shader_cache_dir": shader_dir,
+            "shaders_dir": shader_dir,
+            "res": str(request.res),
+            "hz": int(request.hz),
+            "frame_gen": str(request.frame_gen),
+            "fps_hud": bool(request.fps_hud),
+            "fps_hud_pos": str(request.fps_hud_pos),
+            "include_shaders": bool(request.include_shaders),
+            "include_prompts": bool(request.include_prompts),
+            "prompts_layout": str(request.prompts_layout),
+            "storage_root": str(request.storage_root),
+            "pack_ffpkg": pack_ffpkg,
+            "out_ffpkg": ffpkg_path,
+            "ffpkg_out": ffpkg_path,
+            "eboot_only": bool(request.eboot_only),
+            "jobs": request.jobs,
+        }
+
+    if cover_str is not None:
+        opts["cover_image"] = cover_str
+        opts["logo_image"] = None
+
+    if request.extra_options:
+        for k, v in request.extra_options.items():
+            if k != "family":
+                opts[k] = str(v) if isinstance(v, Path) else v
+    return opts
+
+
+def _resolve_bridge_path_for_wsl() -> str:
+    bridge_win = (Path(__file__).resolve().parent / "wsl_entry_bridge.py").resolve()
+    if sys.platform != "win32":
+        return str(bridge_win)
+    proc = subprocess.run(
+        [
+            "wsl.exe",
+            "-d",
+            DISTRO,
+            "-u",
+            WSL_USER,
+            "--cd",
+            "/",
+            "--exec",
+            "/usr/bin/wslpath",
+            "-u",
+            str(bridge_win),
+        ],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=30,
+        shell=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "Failed to convert bridge path via wslpath: "
+            + decode_wsl(proc.stdout)
+            + "\n"
+            + decode_wsl(proc.stderr)
+        )
+    return decode_wsl(proc.stdout).strip()
+
+
+def _write_cancel_file(cancel_file: Path, mode: str) -> None:
+    cancel_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cancel_file.with_suffix(".tmp")
+    tmp.write_text(mode, encoding="ascii")
+    os.replace(tmp, cancel_file)
+
+
+class EngineBuildWorker(QThread):
+    """Background worker orchestrating AppImage prep, headless build, cancel, and Stage 6 deploy."""
+
+    stage_changed = pyqtSignal(int, str)
+    progress = pyqtSignal(int, str)
+    log_line = pyqtSignal(str)
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal(str)
+
+    def __init__(self, request: BuildRequest, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.request = request
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._proc_done_event: threading.Event | None = None
+        self._cancel_file: Path | None = None
+        self._cancel_requested = False
+        self._cancel_mode = "keep"
+
+    def request_cancel(self, mode: str = "keep") -> None:
+        """Cancel the running build safely (``mode``: ``'keep'`` or ``'clean'``)."""
+        norm_mode = "clean" if mode in ("clean", "discard") else "keep"
+        file_mode = "discard" if norm_mode == "clean" else "keep"
+        with self._lock:
+            self._cancel_requested = True
+            self._cancel_mode = norm_mode
+            cfile = self._cancel_file
+            proc = self._proc
+            done_evt = self._proc_done_event
+
+        if cfile is not None:
+            try:
+                _write_cancel_file(cfile, file_mode)
+            except OSError:
+                pass
+
+        if sys.platform != "win32" and proc is not None and proc.poll() is None:
+            self._terminate_linux_process_group(proc.pid, done_evt)
+
+    def cancel(self, mode: str = "keep") -> None:
+        self.request_cancel(mode)
+
+    @staticmethod
+    def _terminate_linux_process_group(pid: int, done_event: threading.Event | None) -> None:
+        """Send SIGTERM to process group and escalate to SIGKILL after 3s (Linux only)."""
+        if sys.platform == "win32":
+            return
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            return
+
+        def _escalate() -> None:
+            if done_event is not None:
+                if done_event.wait(3.0):
+                    return
+            else:
+                time.sleep(3.0)
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        threading.Thread(target=_escalate, daemon=True).start()
+
+    def _resolve_extracted(self) -> ExtractedAppImage:
+        if self.request.extracted is not None:
+            return self.request.extracted
+
+        port = self.request.port
+        appimage = self.request.appimage_path
+        if appimage is None:
+            cached = cached_appimage_for(port.id)
+            if cached is not None:
+                appimage = cached[1]
+            else:
+                if not port.repo:
+                    raise RuntimeError(f"Port {port.id} has no GitHub repository configured.")
+                self.progress.emit(3, f"[Engine] Resolving latest {port.id} AppImage...")
+                asset = resolve_latest_appimage(port.repo)
+                appimage = download_appimage(
+                    port.id,
+                    asset,
+                    progress_cb=lambda p, m: self.progress.emit(max(3, min(35, p // 3)), m),
+                )
+
+        if sys.platform == "win32":
+            return extract_appimage_windows(
+                appimage,
+                progress=lambda p, m: self.progress.emit(p, m),
+            )
+
+        ensure_linux_ps5_kit(progress=lambda p, m: self.progress.emit(min(40, max(5, p // 3)), m))
+        return extract_appimage_linux(
+            appimage,
+            progress=lambda p, m: self.progress.emit(p, m),
+        )
+
+    def run(self) -> None:
+        current_stage = 0
+        self.stage_changed.emit(0, BUILD_STAGES[0])
+        self.progress.emit(2, f"[Engine] Preparing {self.request.port.name}...")
+
+        cancel_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        done_evt: threading.Event | None = None
+        try:
+            extracted = self._resolve_extracted()
+            norm = normalize_port_options(self.request, extracted.port_config)
+            action = str(norm["action"])
+
+            cancel_tmp_dir = tempfile.TemporaryDirectory(prefix="ps5hub-cancel-")
+            cancel_file = Path(cancel_tmp_dir.name) / "cancel.flag"
+            with self._lock:
+                self._cancel_file = cancel_file
+                already_cancelled = self._cancel_requested
+                cancel_mode = self._cancel_mode
+
+            if already_cancelled:
+                self.cancelled.emit("Build cancelled before starting.")
+                return
+
+            if sys.platform == "win32":
+                bridge_path = _resolve_bridge_path_for_wsl()
+                mode = "hub_supervisor" if action in ("build", "ffpkg") else "hub_entry"
+                cmd = [
+                    "wsl.exe",
+                    "--distribution",
+                    DISTRO,
+                    "--user",
+                    WSL_USER,
+                    "--cd",
+                    extracted.linux_project_root,
+                    "--exec",
+                    "/usr/bin/env",
+                    f"PS5_UNIVERSAL_WSL_MARKER={MARKER}",
+                    f"PS5_UNIVERSAL_WSL_MARKER_PATH={MARKER_PATH}",
+                    f"PS5_UNIVERSAL_SDK_DIR={SHARED_SDK_LINUX_DIR}",
+                    "/usr/bin/python3",
+                    "-u",
+                    bridge_path,
+                    mode,
+                    action,
+                ]
+                proc_env = None
+                proc_cwd = None
+            else:
+                bridge_path = str((Path(__file__).resolve().parent / "wsl_entry_bridge.py").resolve())
+                kit_dir = ensure_linux_ps5_kit()
+                cmd = [
+                    sys.executable,
+                    "-u",
+                    bridge_path,
+                    "hub_linux",
+                    action,
+                ]
+                proc_env = os.environ.copy()
+                proc_env["PS5_SDK_SRC"] = str(kit_dir)
+                proc_env["PS5_UNIVERSAL_SDK_DIR"] = str(kit_dir)
+                hub_parent = str(Path(__file__).resolve().parents[1])
+                existing_pp = proc_env.get("PYTHONPATH", "")
+                proc_env["PYTHONPATH"] = f"{hub_parent}:{existing_pp}" if existing_pp else hub_parent
+                proc_cwd = extracted.linux_project_root
+
+            stdin_payload = json.dumps(
+                {
+                    "action": action,
+                    "options": norm,
+                    "cancel_file": str(cancel_file),
+                    "cli_args": norm.get("cli_args"),
+                }
+            )
+
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "shell": False,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+                popen_kwargs["cwd"] = proc_cwd
+                popen_kwargs["env"] = proc_env
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            done_evt = threading.Event()
+            with self._lock:
+                self._proc = proc
+                self._proc_done_event = done_evt
+                if self._cancel_requested:
+                    _write_cancel_file(
+                        cancel_file, "discard" if cancel_mode == "clean" else "keep"
+                    )
+                    if sys.platform != "win32":
+                        self._terminate_linux_process_group(proc.pid, done_evt)
+
+            tail: deque[str] = deque(maxlen=60)
+            result_payload: dict[str, Any] | None = None
+            cancelled_payload: dict[str, Any] | None = None
+
+            with proc:
+                assert proc.stdin is not None and proc.stdout is not None
+                try:
+                    proc.stdin.write((stdin_payload + "\n").encode("utf-8"))
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+
+                for raw in proc.stdout:
+                    line = decode_wsl(raw) if sys.platform == "win32" else raw.decode("utf-8", errors="replace").rstrip()
+                    if not line:
+                        continue
+                    if line.startswith(_HUB_PROGRESS_PREFIX):
+                        try:
+                            pinfo = json.loads(line[len(_HUB_PROGRESS_PREFIX) :])
+                            pct = max(0, min(99, int(pinfo.get("pct", 0))))
+                            msg = str(pinfo.get("message", ""))
+                            next_stage = classify_build_stage(pct, msg)
+                            if next_stage != current_stage and next_stage < 5:
+                                current_stage = next_stage
+                                self.stage_changed.emit(current_stage, BUILD_STAGES[current_stage])
+                            self.progress.emit(pct, msg)
+                            if msg:
+                                self.log_line.emit(msg)
+                        except (ValueError, TypeError):
+                            pass
+                    elif line.startswith(_HUB_RESULT_PREFIX):
+                        try:
+                            result_payload = json.loads(line[len(_HUB_RESULT_PREFIX) :])
+                        except ValueError:
+                            pass
+                    elif line.startswith(_HUB_CANCELLED_PREFIX):
+                        try:
+                            cancelled_payload = json.loads(line[len(_HUB_CANCELLED_PREFIX) :])
+                        except ValueError:
+                            cancelled_payload = {"mode": self._cancel_mode, "message": "Build cancelled."}
+                    else:
+                        tail.append(line)
+                        self.log_line.emit(line)
+
+                proc.wait(timeout=15)
+                done_evt.set()
+            with self._lock:
+                self._proc = None
+                self._proc_done_event = None
+                was_cancelled = self._cancel_requested
+
+            if cancelled_payload is not None or was_cancelled:
+                msg = (
+                    str(cancelled_payload.get("message") or "Build cancelled.")
+                    if cancelled_payload
+                    else "Build cancelled by user."
+                )
+                self.cancelled.emit(msg)
+                return
+
+            if proc.returncode != 0 or result_payload is None:
+                detail = "\n".join(tail) or f"Builder failed with exit code {proc.returncode}."
+                self.failed.emit(detail)
+                return
+
+            if self.request.auto_deploy and action in ("build", "ffpkg"):
+                ps5_cfg = self.request.ps5_config or load_ps5_config()
+                self.stage_changed.emit(5, BUILD_STAGES[5])
+                self.progress.emit(95, "[Deploy] Uploading build to PS5 via FTP...")
+                data_slug = resolve_data_slug(
+                    self.request.port,
+                    result_payload.get("port_config") or extracted.port_config,
+                )
+                ffpkg_candidate: Path | None = None
+                ffpkg_raw = result_payload.get("ffpkg_path")
+                if ffpkg_raw and Path(str(ffpkg_raw)).is_file():
+                    ffpkg_candidate = Path(str(ffpkg_raw))
+                elif norm.get("pack_ffpkg") and norm.get("out_ffpkg"):
+                    host_cand = Path(str(norm["out_ffpkg"]))
+                    if host_cand.is_file():
+                        ffpkg_candidate = host_cand
+
+                if ffpkg_candidate is not None:
+                    summary = deploy_ffpkg(
+                        ps5_cfg,
+                        self.request.port.title_id,
+                        ffpkg_candidate,
+                        progress_cb=lambda m: self.log_line.emit(f"[ftp] {m}"),
+                    )
+                else:
+                    tdir_raw = result_payload.get("title_dir")
+                    tdir = (
+                        Path(str(tdir_raw))
+                        if tdir_raw and Path(str(tdir_raw)).is_dir()
+                        else Path(str(norm["title_dir"]))
+                    )
+                    summary = deploy_title(
+                        ps5_cfg,
+                        self.request.port.title_id,
+                        data_slug,
+                        tdir,
+                        fast_update=self.request.fast_update,
+                        progress_cb=lambda m: self.log_line.emit(f"[ftp] {m}"),
+                    )
+                result_payload["deploy_summary"] = summary
+
+            self.progress.emit(100, "Complete")
+            self.finished_ok.emit(result_payload)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            if done_evt is not None:
+                done_evt.set()
+            with self._lock:
+                self._proc = None
+                self._proc_done_event = None
+                self._cancel_file = None
+            if cancel_tmp_dir is not None:
+                cancel_tmp_dir.cleanup()
+
+
+EngineRunner = EngineBuildWorker

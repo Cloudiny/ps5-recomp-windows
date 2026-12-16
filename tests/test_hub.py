@@ -974,3 +974,317 @@ def test_ensure_wsl_7zip_installs_when_missing_and_tolerates_offline(
 
     monkeypatch.setattr(wrt, "_wsl", fake_wsl_offline)
     assert wrt.ensure_wsl_7zip("PS5RecompHub-v2") is False
+
+
+def test_home_workspace_switching_conditional_mods_and_live_cover_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    from PIL import Image
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+    from hub.console_ui import ConsoleHintBar
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        win.resize(1360, 840)
+        win.show()
+        app.processEvents()
+
+        # Preserves all existing attributes & exposes new console shell attributes
+        for attr in (
+            "_carousel",
+            "_stack",
+            "_grid_cards",
+            "_info_strip",
+            "_video_preview",
+            "_version_btn",
+            "_wsl_btn",
+            "_status_label",
+            "_active_worker",
+            "_root_stack",
+            "_workspace",
+            "_ps5_btn",
+            "_fullscreen_btn",
+            "_close_btn",
+            "_hint_bar",
+        ):
+            assert hasattr(win, attr), f"Missing attribute {attr}"
+
+        assert win._root_stack.currentIndex() == 0
+        assert win._hint_bar.hints() == ConsoleHintBar.HOME_HINTS_CAROUSEL
+
+        # open_port_workspace(fefw) -> index 1, workspace hints, Mods hidden
+        fefw = next(p for p in win._filtered_ports if p.id == "fefw")
+        win.open_port_workspace(fefw)
+        app.processEvents()
+        assert win._root_stack.currentIndex() == 1
+        assert win._workspace.current_port() is not None
+        assert win._workspace.current_port().id == "fefw"
+        assert win._workspace.is_mods_tab_visible() is False
+        assert win._hint_bar.hints() == ConsoleHintBar.WORKSPACE_HINTS_BY_TAB["build"]
+
+        # return_home() -> index 0, home hints
+        win.return_home()
+        app.processEvents()
+        assert win._root_stack.currentIndex() == 0
+        assert win._hint_bar.hints() == ConsoleHintBar.HOME_HINTS_CAROUSEL
+
+        # Carousel launch_requested(totk) -> enters workspace with Mods tab visible
+        totk = next(p for p in win._filtered_ports if p.id == "totk")
+        win._carousel.launch_requested.emit(totk)
+        app.processEvents()
+        assert win._root_stack.currentIndex() == 1
+        assert win._workspace.current_port().id == "totk"
+        assert win._workspace.is_mods_tab_visible() is True
+
+        # Esc from workspace returns home
+        win._workspace.keyPressEvent(
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        )
+        app.processEvents()
+        assert win._root_stack.currentIndex() == 0
+
+        # Enter key on focused Carousel card opens workspace
+        fefw_idx = next(i for i, p in enumerate(win._filtered_ports) if p.id == "fefw")
+        win._carousel.set_index(fefw_idx, animate=False)
+        win.keyPressEvent(
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+        )
+        app.processEvents()
+        assert win._root_stack.currentIndex() == 1
+        assert win._workspace.current_port().id == "fefw"
+
+        # Classic Builder button inside workspace delegates to _launch_port_classic
+        classic_calls: list[str] = []
+        monkeypatch.setattr(win, "_launch_port_classic", lambda p: classic_calls.append(p.id))
+        win._workspace._classic_btn.click()
+        app.processEvents()
+        assert classic_calls == ["fefw"]
+
+        # Live cover sync: applying 1-image cover in Artwork tab updates Carousel AND Grid cards
+        cover_png = tmp_path / "fefw_cover.png"
+        Image.new("RGBA", (600, 900), (40, 120, 220, 255)).save(cover_png, format="PNG")
+        win._workspace.set_current_tab("artwork")
+        win._workspace.set_artwork_cover_path(cover_png)
+        win._workspace._apply_artwork_cover()
+        app.processEvents()
+
+        carousel_card = win._carousel.card_for_port("fefw")
+        grid_card = next(gc for gc in win._grid_cards if gc.port.id == "fefw")
+        assert carousel_card is not None
+        assert carousel_card._cover_pixmap is not None and not carousel_card._cover_pixmap.isNull()
+        assert grid_card._cover_pixmap is not None and not grid_card._cover_pixmap.isNull()
+
+        # Resetting cover clears _cover_pixmap across views
+        win._workspace._reset_artwork_cover()
+        app.processEvents()
+        assert carousel_card._cover_pixmap is None
+        assert grid_card._cover_pixmap is None
+    finally:
+        win.close()
+
+
+def test_ps5_status_pill_and_fullscreen_cli_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+    from hub.catalog import set_start_fullscreen
+    from hub.ps5_ftp import PS5ConnectionConfig
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        assert "Connect PS5" in win._ps5_btn.text()
+
+        # Simulate saving PS5 config via PS5ConnectionDialog
+        class _FakePS5Dialog:
+            def __init__(self, *args, **kwargs):
+                self._cfg = PS5ConnectionConfig(host="10.0.0.195", port=2121, storage_root="/mnt/ext1")
+
+            def exec(self) -> int:
+                from hub.catalog import set_ps5_prefs
+                set_ps5_prefs(ip=self._cfg.host, port=self._cfg.port, storage=self._cfg.storage_root)
+                return 1
+
+            def connection_config(self) -> PS5ConnectionConfig:
+                return self._cfg
+
+        monkeypatch.setattr(gui, "PS5ConnectionDialog", _FakePS5Dialog)
+        win._ps5_btn.click()
+        app.processEvents()
+        assert "10.0.0.195" in win._ps5_btn.text()
+        assert win._workspace.ps5_config().host == "10.0.0.195"
+
+        # Fullscreen toggle via F11 and _fullscreen_btn
+        assert win.isFullScreen() is False
+        win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F11, Qt.KeyboardModifier.NoModifier))
+        app.processEvents()
+        assert win.isFullScreen() is True
+        win._fullscreen_btn.click()
+        app.processEvents()
+        assert win.isFullScreen() is False
+    finally:
+        win.close()
+
+    # CLI flags: --windowed, --fullscreen, and start_fullscreen pref
+    shown_modes: list[str] = []
+
+    class _MockWin:
+        def __init__(self, *, offline_preview: bool = False) -> None:
+            self.offline_preview = offline_preview
+
+        def show(self) -> None:
+            shown_modes.append("windowed")
+
+        def showFullScreen(self) -> None:
+            shown_modes.append("fullscreen")
+
+    monkeypatch.setattr(gui, "PS5RecompHubWindow", _MockWin)
+    monkeypatch.setattr(app, "exec", lambda: 0)
+
+    set_start_fullscreen(True)
+    gui.launch_hub(["ps5-hub"], offline_preview=True)
+    gui.launch_hub(["ps5-hub", "--fullscreen"], offline_preview=True)
+    gui.launch_hub(["ps5-hub"], offline_preview=False)
+    gui.launch_hub(["ps5-hub", "--windowed"], offline_preview=False)
+    set_start_fullscreen(False)
+    gui.launch_hub(["ps5-hub"], offline_preview=False)
+    gui.launch_hub(["ps5-hub", "--fullscreen"], offline_preview=False)
+
+    assert shown_modes == [
+        "windowed",
+        "fullscreen",
+        "fullscreen",
+        "windowed",
+        "windowed",
+        "fullscreen",
+    ]
+
+
+def test_close_event_guards_active_workspace_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+
+    QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+
+    busy_flag = {"busy": True}
+    shutdown_calls: list[bool] = []
+    monkeypatch.setattr(win._workspace, "is_busy", lambda: busy_flag["busy"])
+    orig_shutdown = win._workspace.shutdown_workers
+    monkeypatch.setattr(
+        win._workspace,
+        "shutdown_workers",
+        lambda *a, **kw: (shutdown_calls.append(True), orig_shutdown(*a, **kw))[-1],
+    )
+
+    assert win.close() is False
+    assert shutdown_calls == []
+    assert "workspace" in win._status_label.text().lower() or "progress" in win._status_label.text().lower()
+    assert not win._workspace._busy_banner.isHidden()
+    assert "progress" in win._workspace._busy_banner.text().lower() or "wait" in win._workspace._busy_banner.text().lower()
+
+    # Switching ports or returning home is also blocked with visible notice while build/write worker is active
+    fefw = next(p for p in win._filtered_ports if p.id == "fefw")
+    totk = next(p for p in win._filtered_ports if p.id == "totk")
+    busy_flag["busy"] = False
+    win.open_port_workspace(fefw)
+    assert win._root_stack.currentIndex() == 1
+    assert win._workspace.current_port().id == "fefw"
+
+    busy_flag["busy"] = True
+    win.return_home()
+    assert win._root_stack.currentIndex() == 1
+    assert not win._workspace._busy_banner.isHidden()
+
+    win.open_port_workspace(totk)
+    assert win._workspace.current_port().id == "fefw"
+
+    busy_flag["busy"] = False
+    assert win.close() is True
+    assert shutdown_calls == [True]
+
+
+def test_runtime_probe_forwarded_to_workspace_and_no_double_preview_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    from PIL import Image
+    from PyQt6.QtWidgets import QApplication
+    import hub.gui as gui
+    from hub.wsl_runtime import RuntimeStatus
+
+    app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        st = RuntimeStatus(
+            is_windows=True,
+            wsl_installed=True,
+            distro_ready=True,
+            sdk_ready=True,
+            rootfs_bundled=True,
+            sdk_bundled=True,
+            detail="WSL2 + Shared SDK Synced",
+        )
+        win._on_runtime_probed(st)
+        assert win._workspace._runtime_status_lbl.text() == "WSL2 + Shared SDK Synced"
+
+        fefw = next(p for p in win._filtered_ports if p.id == "fefw")
+        win.open_port_workspace(fefw)
+        cover_png = tmp_path / "cover.png"
+        Image.new("RGBA", (400, 600), (40, 120, 220, 255)).save(cover_png, format="PNG")
+        win._workspace.set_current_tab("artwork")
+        win._workspace.set_artwork_cover_path(cover_png)
+
+        import hub.game_workspace as gw
+
+        render_calls = {"count": 0}
+        orig_render = gw.render_preview_pixmap
+
+        def _counting_render(*args, **kwargs):
+            render_calls["count"] += 1
+            return orig_render(*args, **kwargs)
+
+        monkeypatch.setattr(gw, "render_preview_pixmap", _counting_render)
+        win._workspace._apply_artwork_cover()
+        app.processEvents()
+        # _apply_artwork_cover emits cover_updated -> _on_port_cover_changed must NOT re-render preview!
+        assert render_calls["count"] == 0
+
+        # Updating cover externally from Home should render the 3 previews exactly ONCE (3 calls, not 6)
+        cover_png2 = tmp_path / "cover2.png"
+        Image.new("RGBA", (400, 600), (220, 80, 40, 255)).save(cover_png2, format="PNG")
+        from hub.catalog import set_custom_cover
+        set_custom_cover("fefw", cover_png2)
+        win._on_port_cover_changed("fefw")
+        app.processEvents()
+        assert render_calls["count"] == 3
+    finally:
+        win.close()
