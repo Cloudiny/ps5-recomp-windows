@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
+
+from PIL import Image
 
 from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPixmap
@@ -57,7 +60,15 @@ def _format_size(size_bytes: int) -> str:
 def _rounded_pixmap(raw_bytes: bytes, w: int, h: int, radius: int = 8) -> QPixmap | None:
     pm = QPixmap()
     if not pm.loadFromData(raw_bytes):
-        return None
+        # Fallback through Pillow (handles WebP/AVIF on Windows Qt6 wheels lacking optional plugins)
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                buf = io.BytesIO()
+                im.convert("RGBA").save(buf, format="PNG")
+                if not pm.loadFromData(buf.getvalue(), "PNG"):
+                    return None
+        except Exception:
+            return None
     scaled = pm.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
     x = max(0, (scaled.width() - w) // 2)
     y = max(0, (scaled.height() - h) // 2)

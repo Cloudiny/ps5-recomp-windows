@@ -30,6 +30,7 @@ from hub import (
     __version__,
     data_home,
     hub_root,
+    urlopen_tls,
 )
 
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
@@ -235,7 +236,7 @@ def ensure_linux_ps5_kit(progress: ProgressCb | None = None) -> Path:
             headers={"User-Agent": USER_AGENT},
         )
         downloaded = 0
-        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+        with urlopen_tls(req, timeout=120) as resp, tmp.open("wb") as out:
             cl = resp.headers.get("Content-Length")
             total = int(cl) if cl and cl.isdigit() else 0
             while True:

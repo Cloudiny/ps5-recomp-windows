@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from hub import APP_NAME, CATALOG_URL, GITHUB_OWNER, HUB_ROOT, __version__, config_home, data_home
+from hub import APP_NAME, CATALOG_URL, GITHUB_OWNER, HUB_ROOT, __version__, config_home, data_home, urlopen_tls
 
 FALLBACK_CATALOG_PATH = HUB_ROOT / "hub" / "data" / "ports_fallback.json"
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
@@ -301,7 +301,7 @@ def record_cached_appimage(port_id: str, tag: str, path: Path) -> None:
 
 def _http_get_json(url: str, *, timeout: float = 8.0) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urlopen_tls(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -370,7 +370,7 @@ def fetch_youtube_thumb(youtube_id: str, *, timeout: float = 8.0) -> Path | None
     part = dest.with_name(f"{dest.name}.part")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_tls(req, timeout=timeout) as resp:
             data = resp.read(5 * 1024 * 1024)
         if len(data) < 2 or data[:2] != b"\xff\xd8":
             part.unlink(missing_ok=True)
@@ -471,7 +471,7 @@ def download_appimage(
     if asset.sha256_url:
         try:
             req = urllib.request.Request(asset.sha256_url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urlopen_tls(req, timeout=15) as r:
                 raw_sha = r.read().decode("ascii", errors="ignore").strip()
                 tok = raw_sha.split()[0].lower() if raw_sha else ""
                 if len(tok) == 64:
@@ -489,7 +489,7 @@ def download_appimage(
     req = urllib.request.Request(asset.url, headers={"User-Agent": USER_AGENT})
     downloaded = 0
     total = asset.size
-    with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:
+    with urlopen_tls(req, timeout=60) as resp, tmp.open("wb") as out:
         if total <= 0:
             cl = resp.headers.get("Content-Length")
             if cl and cl.isdigit():

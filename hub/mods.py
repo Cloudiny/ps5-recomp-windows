@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from hub import APP_NAME, DISTRO, WSL_USER, __version__, data_home
+from hub import APP_NAME, DISTRO, WSL_USER, __version__, data_home, urlopen_tls
 from hub.catalog import PortEntry
 from hub.wsl_runtime import decode_wsl, ensure_wsl_7zip
 
@@ -200,7 +200,7 @@ def fetch_mod_image_bytes(url: str, *, timeout: float = 8.0, max_bytes: int = 8 
     try:
         safe = _validate_http_url(url)
         req = urllib.request.Request(safe, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_tls(req, timeout=timeout) as resp:
             data = resp.read(max_bytes + 1)
             return data if len(data) <= max_bytes else None
     except Exception:
@@ -633,7 +633,7 @@ def _http_get_json(url: str, *, timeout: float = 12.0) -> Any:
         safe_url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urlopen_tls(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -841,7 +841,7 @@ def download_and_stage_mod(
         req = urllib.request.Request(dl_url, headers={"User-Agent": USER_AGENT})
         downloaded = 0
         total = int(fentry.get("_nFilesize") or 0)
-        with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out:
+        with urlopen_tls(req, timeout=timeout) as resp, tmp_path.open("wb") as out:
             if total <= 0:
                 cl = resp.headers.get("Content-Length")
                 if cl and cl.isdigit():

@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import os
+import ssl
 from pathlib import Path
+from typing import Any
 
 __version__ = "0.3.0"
 RUNTIME_ABI_VERSION = 2
@@ -84,3 +86,43 @@ def config_home() -> Path:
     if xdg:
         return Path(xdg) / APP_NAME
     return Path.home() / ".config" / APP_NAME
+
+
+_SSL_CTX_CACHE: ssl.SSLContext | None = None
+
+
+def http_ssl_context() -> ssl.SSLContext:
+    """Return a strict TLS ``SSLContext`` combining OS roots and bundled Mozilla CA roots.
+
+    Fresh Windows 10/11 LTSC installs with Windows Update disabled do not auto-fetch
+    third-party roots (e.g. USERTrust / Sectigo used by GameBanana CDN or Google Trust
+    Services). Loading ``hub/data/cacert.pem`` alongside OS roots keeps strict TLS
+    verification (``CERT_REQUIRED`` + hostname checks) working everywhere.
+    """
+    global _SSL_CTX_CACHE
+    if _SSL_CTX_CACHE is not None:
+        return _SSL_CTX_CACHE
+    ctx = ssl.create_default_context()
+    for candidate in (
+        hub_root() / "hub" / "data" / "cacert.pem",
+        HUB_ROOT / "hub" / "data" / "cacert.pem",
+    ):
+        if candidate.is_file():
+            try:
+                ctx.load_verify_locations(cafile=str(candidate))
+                break
+            except (ssl.SSLError, OSError):
+                continue
+    _SSL_CTX_CACHE = ctx
+    return ctx
+
+
+def urlopen_tls(req: Any, *, timeout: float = 15.0) -> Any:
+    """Open an HTTP(S) request using :func:`http_ssl_context` (safe with test mocks)."""
+    import urllib.request
+
+    ctx = http_ssl_context()
+    try:
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    except TypeError:
+        return urllib.request.urlopen(req, timeout=timeout)

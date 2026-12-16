@@ -477,13 +477,16 @@ def test_workspace_saves_logs_settings_and_offscreen_screenshots(
         ws.show()
         app.processEvents()
 
-        # Verify Saves & Logs controls + log viewer
+        # Verify Saves & Logs controls + Report Issue & Extract PS5 Logs (GitHub)
         saves_page = ws._tab_pages["saves"]
-        btn_texts = {b.text().lower() for b in saves_page.findChildren(QPushButton)}
+        btn_texts = {b.text().lower().replace("&&", "&") for b in saves_page.findChildren(QPushButton)}
         assert any("export save" in t for t in btn_texts)
         assert any("import save" in t for t in btn_texts)
         assert any("pull ps5 logs" in t for t in btn_texts)
-        assert len(saves_page.findChildren(QPlainTextEdit)) >= 1
+        assert any("extract logs (.zip)" in t for t in btn_texts)
+        assert any("open github issue" in t for t in btn_texts)
+        assert any("attach screenshots" in t for t in btn_texts)
+        assert len(saves_page.findChildren(QPlainTextEdit)) >= 2
 
         # Verify Settings tab is removed and remaining 4 tabs render > 15 KB crisp PNGs
         assert "settings" not in ws._tab_pages

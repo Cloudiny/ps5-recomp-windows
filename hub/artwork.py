@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from PIL import Image, ImageEnhance, ImageFilter, UnidentifiedImageError
 
-from hub import data_home
+from hub import data_home, urlopen_tls
 from hub.catalog import set_custom_cover
 
 if TYPE_CHECKING:
@@ -91,7 +91,7 @@ def fetch_cover_from_url(
     )
     buf = io.BytesIO()
     total = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urlopen_tls(req, timeout=timeout) as resp:
         while True:
             chunk = resp.read(65536)
             if not chunk:

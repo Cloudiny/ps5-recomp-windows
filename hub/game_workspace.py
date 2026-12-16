@@ -52,6 +52,7 @@ from hub.artwork import (
     source_cover_path,
     staged_artwork_dir,
 )
+from hub.bug_report import BugReportResult, create_bug_report_bundle
 from hub.catalog import (
     PortEntry,
     get_custom_cover,
@@ -165,6 +166,7 @@ class GameWorkspaceWidget(QWidget):
         self._build_worker: EngineBuildWorker | None = None
         self._gb_mods_cache: list[GameBananaMod] = []
         self._pulled_logs: list[RemoteLogFile] = []
+        self._issue_screenshots: list[Path] = []
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._apply_base_stylesheet()
@@ -601,6 +603,64 @@ class GameWorkspaceWidget(QWidget):
         lg_lay.addLayout(split, 1)
 
         lay.addWidget(logs_box, 1)
+
+        issue_box = QGroupBox("Report Issue && Extract PS5 Logs (GitHub)", page)
+        ib_lay = QVBoxLayout(issue_box)
+        ib_lay.setSpacing(8)
+        ib_hint = QLabel(
+            "Pulls PS5 runtime logs via FTP (100% read-only, saves excluded), sanitizes local IP/usernames, "
+            "bundles a diagnostic .zip + optional screenshots, and opens a pre-filled GitHub Issue.",
+            issue_box,
+        )
+        ib_hint.setWordWrap(True)
+        ib_hint.setStyleSheet("color: #9bb0cf; font-size: 11.5px;")
+        ib_lay.addWidget(ib_hint)
+
+        ib_lay.addWidget(QLabel("Issue Title", issue_box))
+        self._issue_title_edit = QLineEdit(issue_box)
+        self._issue_title_edit.setPlaceholderText("e.g. Black screen after intro cutscene in Chapter 1")
+        ib_lay.addWidget(self._issue_title_edit)
+
+        ib_lay.addWidget(QLabel("Description / Steps to Reproduce", issue_box))
+        self._issue_desc_edit = QPlainTextEdit(issue_box)
+        self._issue_desc_edit.setPlaceholderText(
+            "Describe what happened, what resolution/mode (.ffpkg or loose) you used, and how to reproduce it..."
+        )
+        self._issue_desc_edit.setMaximumHeight(92)
+        ib_lay.addWidget(self._issue_desc_edit)
+
+        shot_row = QHBoxLayout()
+        shot_row.setSpacing(8)
+        self._attach_shots_btn = QPushButton("Attach Screenshots...", issue_box)
+        self._attach_shots_btn.clicked.connect(self._attach_issue_screenshots)
+        self._clear_shots_btn = QPushButton("Clear", issue_box)
+        self._clear_shots_btn.clicked.connect(self._clear_issue_screenshots)
+        self._issue_shots_lbl = QLabel("No screenshots attached (optional)", issue_box)
+        self._issue_shots_lbl.setStyleSheet("color: #8ea6cb; font-size: 11.5px;")
+        shot_row.addWidget(self._attach_shots_btn)
+        shot_row.addWidget(self._clear_shots_btn)
+        shot_row.addWidget(self._issue_shots_lbl, 1)
+        ib_lay.addLayout(shot_row)
+
+        ib_btns = QHBoxLayout()
+        ib_btns.setSpacing(8)
+        self._extract_zip_btn = QPushButton("Extract Logs (.zip)", issue_box)
+        self._extract_zip_btn.clicked.connect(lambda: self._run_bug_report(open_github=False))
+        self._open_issue_btn = QPushButton("Extract Logs && Open GitHub Issue", issue_box)
+        self._open_issue_btn.setStyleSheet(
+            "QPushButton { background: rgba(245, 197, 66, 36); color: #fef3c7;"
+            "  border: 1px solid #f5c542; border-radius: 9px; padding: 7px 14px; font-weight: 800; }"
+            "QPushButton:hover { background: rgba(245, 197, 66, 80); color: #ffffff; }"
+        )
+        self._open_issue_btn.clicked.connect(lambda: self._run_bug_report(open_github=True))
+        self._issue_status_lbl = QLabel("", issue_box)
+        self._issue_status_lbl.setStyleSheet("color: #34d399; font-size: 11.5px; font-weight: 700;")
+        ib_btns.addWidget(self._extract_zip_btn)
+        ib_btns.addWidget(self._open_issue_btn)
+        ib_btns.addWidget(self._issue_status_lbl, 1)
+        ib_lay.addLayout(ib_btns)
+
+        lay.addWidget(issue_box)
         return page
 
     # ── Tab 4: Artwork (Strictly 1 Unified Cover Image) ──────────────────────
@@ -820,6 +880,9 @@ class GameWorkspaceWidget(QWidget):
         self._mods_browser.set_remote_mods_path_label(f"{self._ps5_cfg.storage_root}/{slug}/mods/")
         self._mods_browser.set_remote_mods([])
         self._artwork_banner.setVisible(False)
+        self._issue_screenshots.clear()
+        self._issue_shots_lbl.setText("No screenshots attached (optional)")
+        self._issue_status_lbl.clear()
 
         self._loading_port = True
         try:
@@ -1472,6 +1535,60 @@ class GameWorkspaceWidget(QWidget):
 
     def _open_logs_folder(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._logs_dest_dir())))
+
+    def _attach_issue_screenshots(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Attach Screenshots for GitHub Issue",
+            str(Path.home()),
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All Files (*)",
+        )
+        if not files:
+            return
+        for f in files:
+            p = Path(f)
+            if p.is_file() and p not in self._issue_screenshots:
+                self._issue_screenshots.append(p)
+        n = len(self._issue_screenshots)
+        self._issue_shots_lbl.setText(f"{n} screenshot(s) attached")
+
+    def _clear_issue_screenshots(self) -> None:
+        self._issue_screenshots.clear()
+        self._issue_shots_lbl.setText("No screenshots attached (optional)")
+
+    def _run_bug_report(self, *, open_github: bool) -> None:
+        if self._port is None or self.is_busy():
+            return
+        port = self._port
+        slug = resolve_data_slug(port, self._port_config)
+        title = self._issue_title_edit.text().strip()
+        desc = self._issue_desc_edit.toPlainText().strip()
+        shots = list(self._issue_screenshots)
+        self._issue_status_lbl.setText("Extracting sanitized PS5 logs & building diagnostic .zip...")
+
+        def _on_ok(res: BugReportResult) -> None:
+            self._issue_status_lbl.setText(
+                f"✓ Saved {res.zip_path.name} ({len(res.collected_logs)} log(s), {len(res.attached_images)} screenshot(s))."
+            )
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(res.zip_path.parent)))
+            if open_github and res.issue_url:
+                QDesktopServices.openUrl(QUrl(res.issue_url))
+
+        self._run_task(
+            lambda cb: create_bug_report_bundle(
+                port,
+                self._ps5_cfg,
+                data_slug=slug,
+                issue_title=title,
+                description=desc,
+                screenshots=shots,
+                progress_cb=cb,
+                ftp_factory=self._ftp_factory,
+            ),
+            on_ok=_on_ok,
+            on_err=lambda e: self._issue_status_lbl.setText(f"Bug report failed: {e}"),
+            on_msg=self._issue_status_lbl.setText,
+        )
 
     # ── Artwork Handlers (Strictly 1 Image) ──────────────────────────────────
 
