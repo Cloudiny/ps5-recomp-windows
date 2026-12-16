@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Any, Callable
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
@@ -484,6 +485,8 @@ class SixStageProgressBar(QFrame):
         self._percent = 0
         self._state = "idle"  # idle | running | complete | cancelled | failed
         self._pulse_phase = 0.0
+        self._start_ts: float | None = None
+        self._last_eta_sec: int = -1
 
         self._pulse_timer = QTimer(self)
         self._pulse_timer.setInterval(32)
@@ -549,6 +552,14 @@ class SixStageProgressBar(QFrame):
         self._status_lbl.setStyleSheet("color: #9eb3d2; font-size: 11.5px; font-weight: 600;")
         meta_row.addWidget(self._status_lbl, 1)
 
+        self._eta_lbl = QLabel("", self)
+        self._eta_lbl.setVisible(False)
+        self._eta_lbl.setStyleSheet(
+            "background: rgba(255,255,255,10); color: #cbd9f0; border: 1px solid rgba(255,255,255,20);"
+            "border-radius: 8px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
+        )
+        meta_row.addWidget(self._eta_lbl)
+
         self._cancel_btn = QPushButton("Cancel", self)
         self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._cancel_btn.setEnabled(False)
@@ -576,11 +587,48 @@ class SixStageProgressBar(QFrame):
         root.addLayout(meta_row)
         self._render_nodes()
 
+    @staticmethod
+    def _fmt_duration(seconds: float) -> str:
+        s = max(0, int(round(seconds)))
+        mins, sec = divmod(s, 60)
+        hrs, mins = divmod(mins, 60)
+        if hrs > 0:
+            return f"{hrs}h {mins:02d}m"
+        if mins > 0:
+            return f"{mins}m {sec:02d}s"
+        return f"{sec}s"
+
+    def _update_eta_label(self, *, force: bool = False) -> None:
+        if self._start_ts is None:
+            self._eta_lbl.setVisible(False)
+            self._eta_lbl.clear()
+            return
+        elapsed = max(0.0, time.monotonic() - self._start_ts)
+        sec_int = int(elapsed)
+        if not force and sec_int == self._last_eta_sec:
+            return
+        self._last_eta_sec = sec_int
+        if self._state == "complete":
+            self._eta_lbl.setText(f"Finished in {self._fmt_duration(elapsed)}")
+            self._eta_lbl.setVisible(True)
+            return
+        if self._state != "running":
+            self._eta_lbl.setText(f"Elapsed {self._fmt_duration(elapsed)}")
+            self._eta_lbl.setVisible(True)
+            return
+        if 3 <= self._percent < 100 and elapsed >= 2.0:
+            rem = elapsed * (100.0 - float(self._percent)) / float(self._percent)
+            self._eta_lbl.setText(f"Elapsed {self._fmt_duration(elapsed)} · Est. ~{self._fmt_duration(rem)} left")
+        else:
+            self._eta_lbl.setText(f"Elapsed {self._fmt_duration(elapsed)} · Estimating...")
+        self._eta_lbl.setVisible(True)
+
     def _on_pulse_tick(self) -> None:
         if self._state != "running":
             self._stop_pulse()
             return
         self._pulse_phase = (self._pulse_phase + 0.14) % (2.0 * math.pi)
+        self._update_eta_label(force=False)
         self._render_nodes()
 
     def _start_pulse(self) -> None:
@@ -617,8 +665,11 @@ class SixStageProgressBar(QFrame):
         if message:
             self._status_lbl.setText(message)
         if active:
+            if self._start_ts is None:
+                self._start_ts = time.monotonic()
             self._cancel_btn.setVisible(True)
             self._cancel_btn.setEnabled(True)
+            self._update_eta_label(force=True)
             self._start_pulse()
         else:
             self._cancel_btn.setVisible(False)
@@ -635,8 +686,11 @@ class SixStageProgressBar(QFrame):
             self._status_lbl.setText(message)
         if self._state != "running":
             self._state = "running"
+        if self._start_ts is None:
+            self._start_ts = time.monotonic()
         self._cancel_btn.setVisible(True)
         self._cancel_btn.setEnabled(True)
+        self._update_eta_label(force=True)
         self._start_pulse()
         self._render_nodes()
 
@@ -648,6 +702,7 @@ class SixStageProgressBar(QFrame):
         self._status_lbl.setText(message or "Complete")
         self._cancel_btn.setVisible(False)
         self._cancel_btn.setEnabled(False)
+        self._update_eta_label(force=True)
         self._stop_pulse()
         self._render_nodes()
 
@@ -656,6 +711,7 @@ class SixStageProgressBar(QFrame):
         self._status_lbl.setText(message or "Cancelled")
         self._cancel_btn.setVisible(False)
         self._cancel_btn.setEnabled(False)
+        self._update_eta_label(force=True)
         self._stop_pulse()
         self._render_nodes()
 
@@ -664,6 +720,7 @@ class SixStageProgressBar(QFrame):
         self._status_lbl.setText(message or "Failed")
         self._cancel_btn.setVisible(False)
         self._cancel_btn.setEnabled(False)
+        self._update_eta_label(force=True)
         self._stop_pulse()
         self._render_nodes()
 
@@ -671,8 +728,12 @@ class SixStageProgressBar(QFrame):
         self._state = "idle"
         self._stage_idx = 0
         self._percent = 0
+        self._start_ts = None
+        self._last_eta_sec = -1
         self._pct_badge.setText("0%")
         self._status_lbl.setText("Idle — Ready to build or deploy")
+        self._eta_lbl.setVisible(False)
+        self._eta_lbl.clear()
         self._cancel_btn.setVisible(False)
         self._cancel_btn.setEnabled(False)
         self._stop_pulse()

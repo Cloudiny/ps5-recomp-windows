@@ -413,6 +413,13 @@ class GameWorkspaceWidget(QWidget):
         self._out_btn.clicked.connect(self._browse_out_dir)
         p_grid.addWidget(self._out_btn, 1, 2, 1, 2)
 
+        self._out_disk_hint_lbl = QLabel(
+            "Tip: Output drive speed directly impacts build time — use an internal SSD / NVMe (avoid slow HDDs or USB drives).",
+            paths_box,
+        )
+        self._out_disk_hint_lbl.setStyleSheet("color: #93c5fd; font-size: 11px; font-weight: 600;")
+        p_grid.addWidget(self._out_disk_hint_lbl, 2, 0, 1, 4)
+
         lay.addWidget(paths_box)
 
         opts_box = QGroupBox("PS5 Build && Deployment Options", page)

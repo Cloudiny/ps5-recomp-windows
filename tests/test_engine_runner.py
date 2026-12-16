@@ -70,6 +70,12 @@ def test_build_stages_and_classify_build_stage_all_six_stages() -> None:
     # Stage 2: Build
     assert classify_build_stage(35, "Lifting Switch executable via recomp") == 2
     assert classify_build_stage(52, "Compiling C++ with clang and linking eboot.bin") == 2
+    # Regression: subsdk / Lifting sdk / /dump/ output paths MUST NOT bounce back to Engine (0) or Dump (1)
+    assert classify_build_stage(15, "[lift] Lifting sdk @ 0x7500000000 (50 shards)...") == 2
+    assert classify_build_stage(15, "[ok] subsdk1: 15 TUs (built=15, cached=0) -> libfefw_subsdk1.a (11.2 MiB) in 79.9s") == 2
+    assert classify_build_stage(15, "[lifted] Cross-compiling 6 PS5 lifted archives -> /mnt/f/fefw/dump/out/fefw/.work-PPSA99206/ps5_libs...") == 2
+    # Regression: "PS5 build pipeline" must NOT falsely jump to Shaders (3)
+    assert classify_build_stage(12, "[2/7] Running PS5FefwBuilder PS5 build pipeline...") != 3
 
     # Stage 3: Shaders
     assert classify_build_stage(70, "Translating Maxwell shaders to SPIR-V pipeline") == 3

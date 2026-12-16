@@ -99,17 +99,38 @@ def classify_build_stage(pct: int, message: str) -> int:
 
     if any(tok in lower for tok in ("deploy", "ps5_ftp", "uploading to ps5", "ftp")):
         return 5
-    if any(tok in lower for tok in ("appimage", "wsl2", "wsl", "ps5-kit", "sdk", "readiness", "engine")):
+    if any(
+        tok in lower
+        for tok in ("[appimage]", "[sdk]", "[wsl]", "appimage", "wsl2", "ps5-kit", "readiness", "engine")
+    ):
         return 0
-    if any(tok in lower for tok in ("shader", "spirv", "spir-v", "pipeline")):
+    if any(tok in lower for tok in ("shader", "spirv", "spir-v", "pretranslat")):
         return 3
     if any(tok in lower for tok in ("ffpkg", "sce_sys", "artwork", "bc7", ".dds")) or (
         "pack" in lower and "unpack" not in lower
     ):
         return 4
-    if any(tok in lower for tok in ("recomp", "clang", "compile", "link", "eboot", "ninja", "lift")):
+    if any(
+        tok in lower
+        for tok in (
+            "[lift]",
+            "[lifted]",
+            "lifting ",
+            "cross-compil",
+            "tus (built=",
+            "recomp",
+            "clang",
+            "compile",
+            "link",
+            "eboot",
+            "ninja",
+        )
+    ):
         return 2
-    if any(tok in lower for tok in ("dump", "extract", "romfs", "exefs", "nup", "game source")):
+    if any(
+        tok in lower
+        for tok in ("resolving game dump", "game dump", "game source", "decompressing", "extract", "romfs", "exefs", ".nup")
+    ):
         return 1
 
     val = int(pct)
@@ -551,7 +572,7 @@ class EngineBuildWorker(QThread):
                             pct = max(0, min(99, int(pinfo.get("pct", 0))))
                             msg = str(pinfo.get("message", ""))
                             next_stage = classify_build_stage(pct, msg)
-                            if next_stage != current_stage and next_stage < 5:
+                            if next_stage > current_stage and next_stage < 5:
                                 current_stage = next_stage
                                 self.stage_changed.emit(current_stage, BUILD_STAGES[current_stage])
                             self.progress.emit(pct, msg)

@@ -207,14 +207,17 @@ def test_six_stage_progress_bar_stages_alias_and_zero_idle_cpu() -> None:
         assert bar.is_animating() is False
 
         bar.set_stage(2, "Recompiling C++", active=True)
-        bar.set_progress(45, "Compiling modules")
+        bar._start_ts = time.monotonic() - 120.0
+        bar.set_progress(40, "Compiling modules")
         assert bar.stage_index() == 2
-        assert bar.percent() == 45
+        assert bar.percent() == 40
+        assert "Est." in bar._eta_lbl.text() and "left" in bar._eta_lbl.text()
         assert bar._pulse_timer.isActive() is True
         assert bar.is_animating() is True
 
         bar.set_complete("Build finished")
         assert bar.percent() == 100
+        assert "Finished in" in bar._eta_lbl.text()
         assert bar._pulse_timer.isActive() is False
         assert bar.is_animating() is False
 
@@ -817,9 +820,10 @@ def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
     try:
         ws.set_port(totk)
 
-        # Pack .ffpkg checkbox shows clear visible note to leave unchecked for fast eboot.bin updates
+        # Pack .ffpkg checkbox & Output Folder show clear visible tips (fast updates + SSD/NVMe speed)
         ffpkg_note = (ws._ffpkg_check.text() + " " + ws._ffpkg_hint_lbl.text()).lower()
         assert "unchecked" in ffpkg_note and "fast" in ffpkg_note
+        assert "ssd" in ws._out_disk_hint_lbl.text().lower() and "hdd" in ws._out_disk_hint_lbl.text().lower()
 
         # mode="none" with existing saves MUST NOT display "Installed (none)"
         ws._on_ps5_title_detected(
