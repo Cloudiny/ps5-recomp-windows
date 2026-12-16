@@ -418,7 +418,7 @@ class _LocalTestFTPServer(socketserver.ThreadingTCPServer):
     def port(self) -> int:
         return int(self.server_address[1])
 
-    def config(self, storage_root: str = "auto") -> PS5ConnectionConfig:
+    def config(self, storage_root: str = "/data") -> PS5ConnectionConfig:
         return PS5ConnectionConfig(host=self.host, port=self.port, storage_root=storage_root, timeout=5.0)
 
     def record_command(self, cmd: str, arg: str) -> None:
@@ -478,13 +478,18 @@ def test_config_roundtrip_and_resolve_data_slug(tmp_path: Path, monkeypatch: pyt
     default_cfg = load_ps5_config()
     assert default_cfg.host == ""
     assert default_cfg.port == 2121
-    assert default_cfg.storage_root == "auto"
+    assert default_cfg.storage_root == "/data"
 
     save_ps5_config(PS5ConnectionConfig(host="192.168.1.77", port=2122, storage_root="/mnt/ext1"))
     loaded = load_ps5_config()
     assert loaded.host == "192.168.1.77"
     assert loaded.port == 2122
     assert loaded.storage_root == "/mnt/ext1"
+    # Legacy "auto" or USB storage root must normalize safely to Internal SSD (/data)
+    catalog.save_prefs(ps5_storage="/mnt/usb0")
+    assert load_ps5_config().storage_root == "/data"
+    catalog.save_prefs(ps5_storage="auto")
+    assert load_ps5_config().storage_root == "/data"
     assert list(catalog.prefs_path().parent.glob("*.tmp")) == []
 
     port = PortEntry.from_dict(
@@ -501,24 +506,24 @@ def test_config_roundtrip_and_resolve_data_slug(tmp_path: Path, monkeypatch: pyt
 
 
 def test_probe_ps5_connection_uses_pasv_and_priority_order() -> None:
-    assert SUPPORTED_STORAGE_ROOTS == ("/mnt/ext1", "/data", "/mnt/ext0", "/mnt/usb0")
+    assert SUPPORTED_STORAGE_ROOTS == ("/data", "/mnt/ext1")
 
     with _LocalTestFTPServer() as srv:
-        srv.vfs.mkdir_p("/mnt/ext1")
         srv.vfs.mkdir_p("/data")
-        srv.vfs.mkdir_p("/mnt/usb0")
-        # /mnt/ext0 intentionally absent
+        srv.vfs.mkdir_p("/mnt/ext1")
+        srv.vfs.mkdir_p("/mnt/usb0")  # USB must never be probed or exposed
 
         status = probe_ps5_connection(srv.config())
         assert isinstance(status, list)
         assert isinstance(status, PS5ConnectionStatus)
-        assert list(status) == ["/mnt/ext1", "/data", "/mnt/usb0"]
+        assert list(status) == ["/data", "/mnt/ext1"]
         assert status.connected is True
 
         cmds = [c for c, _ in srv.commands]
         assert "PASV" in cmds
         cwd_targets = [arg for cmd, arg in srv.commands if cmd == "CWD" and arg in SUPPORTED_STORAGE_ROOTS]
-        assert cwd_targets == ["/mnt/ext1", "/data", "/mnt/ext0", "/mnt/usb0"]
+        assert cwd_targets == ["/data", "/mnt/ext1"]
+        assert not any(arg == "/mnt/usb0" for _, arg in srv.commands)
 
 
 def test_detect_installed_title_loose_ffpkg_and_none() -> None:
@@ -646,7 +651,7 @@ def test_deploy_ffpkg_with_progress(tmp_path: Path) -> None:
         srv.vfs.mkdir_p("/mnt/ext1")
         progress_msgs: list[str] = []
         summary = deploy_ffpkg(
-            srv.config(),
+            srv.config(storage_root="/mnt/ext1"),
             "PPSA99206",
             ffpkg,
             progress_cb=progress_msgs.append,
@@ -941,25 +946,26 @@ def test_remote_mods_list_upload_delete_and_save_isolation(tmp_path: Path) -> No
     with _LocalTestFTPServer(dele_returns_226=True) as srv:
         srv.vfs.mkdir_p("/mnt/ext1")
         srv.vfs.write_file("/mnt/ext1/fefw-ps5/saves/default/slot0.sav", b"SAFE_SAVE")
+        m2_cfg = srv.config(storage_root="/mnt/ext1")
 
-        uploaded = upload_mod_folder(srv.config(), "fefw-ps5", mod_dir, "hd_textures")
+        uploaded = upload_mod_folder(m2_cfg, "fefw-ps5", mod_dir, "hd_textures")
         assert "/mnt/ext1/fefw-ps5/mods/hd_textures/info.txt" in uploaded
         assert "/mnt/ext1/fefw-ps5/mods/hd_textures/romfs/tex/hero.bin" in uploaded
 
-        mods = list_remote_mods(srv.config(), "fefw-ps5")
+        mods = list_remote_mods(m2_cfg, "fefw-ps5")
         assert [m["name"] for m in mods] == ["hd_textures"]
         assert mods[0]["is_dir"] is True
 
-        removed = delete_remote_mod(srv.config(), "fefw-ps5", "hd_textures")
+        removed = delete_remote_mod(m2_cfg, "fefw-ps5", "hd_textures")
         assert removed >= 2
-        assert list_remote_mods(srv.config(), "fefw-ps5") == []
+        assert list_remote_mods(m2_cfg, "fefw-ps5") == []
         assert srv.vfs.read_file("/mnt/ext1/fefw-ps5/saves/default/slot0.sav") == b"SAFE_SAVE"
 
         for bad_mod in ["", ".", "..", "../saves", "a/b", "a\\b"]:
             with pytest.raises(ValueError):
-                upload_mod_folder(srv.config(), "fefw-ps5", mod_dir, bad_mod)
+                upload_mod_folder(m2_cfg, "fefw-ps5", mod_dir, bad_mod)
             with pytest.raises(ValueError):
-                delete_remote_mod(srv.config(), "fefw-ps5", bad_mod)
+                delete_remote_mod(m2_cfg, "fefw-ps5", bad_mod)
 
 
 def test_deploy_title_cleans_stale_dds_in_title_sce_sys(tmp_path: Path) -> None:

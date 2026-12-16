@@ -175,6 +175,19 @@ def set_custom_cover(port_id: str, cover_path: Path | None) -> None:
     _update_prefs(_mutate)
 
 
+DEFAULT_PS5_STORAGE = "/data"
+ALLOWED_PS5_STORAGE_ROOTS: tuple[str, ...] = ("/data", "/mnt/ext1")
+
+
+def normalize_ps5_storage(raw: str | None) -> str:
+    """Normalize stored PS5 drive selection to Internal SSD (``/data``) or M.2 SSD (``/mnt/ext1``)."""
+    val = str(raw or "").strip()
+    if not val or val.lower() == "auto":
+        return DEFAULT_PS5_STORAGE
+    norm = "/" + val.strip("/")
+    return norm if norm in ALLOWED_PS5_STORAGE_ROOTS else DEFAULT_PS5_STORAGE
+
+
 def get_ps5_prefs() -> dict[str, Any]:
     """Return global PS5 FTP connection settings from ``prefs.json``."""
     prefs = load_prefs()
@@ -186,7 +199,7 @@ def get_ps5_prefs() -> dict[str, Any]:
         port = 2121
     if port <= 0 or port > 65535:
         port = 2121
-    storage = str(prefs.get("ps5_storage", "auto") or "auto").strip() or "auto"
+    storage = normalize_ps5_storage(prefs.get("ps5_storage"))
     return {
         "ps5_ip": ip,
         "ps5_port": port,
@@ -207,7 +220,7 @@ def set_ps5_prefs(
         if port is not None:
             data["ps5_port"] = int(port)
         if storage is not None:
-            data["ps5_storage"] = str(storage).strip() or "auto"
+            data["ps5_storage"] = normalize_ps5_storage(storage)
 
     _update_prefs(_mutate)
 

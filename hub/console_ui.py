@@ -32,9 +32,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub.catalog import get_ps5_prefs, set_ps5_prefs
+from hub.catalog import get_ps5_prefs, normalize_ps5_storage, set_ps5_prefs
 from hub.engine_runner import BUILD_STAGES
-from hub.ps5_ftp import PS5ConnectionConfig, SUPPORTED_STORAGE_ROOTS, probe_ps5_connection
+from hub.ps5_ftp import (
+    DEFAULT_STORAGE_ROOT,
+    PS5ConnectionConfig,
+    STORAGE_ROOT_LABELS,
+    SUPPORTED_STORAGE_ROOTS,
+    probe_ps5_connection,
+)
 
 DUALSENSE_COLORS: dict[str, str] = {
     "cross": "#7cb8ff",
@@ -236,12 +242,6 @@ class ConsoleHintBar(QFrame):
             ("L1/R1", "Switch Tab"),
             ("○", "Back Home"),
         ],
-        "settings": [
-            ("✕", "Save Settings"),
-            ("△", "Test PS5 FTP"),
-            ("L1/R1", "Switch Tab"),
-            ("○", "Back Home"),
-        ],
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -310,7 +310,6 @@ class ConsoleTabBar(QWidget):
         ("mods", "Mods"),
         ("saves", "Saves && Logs"),
         ("artwork", "Artwork"),
-        ("settings", "Settings"),
     )
 
     tab_changed = pyqtSignal(str)
@@ -829,7 +828,9 @@ class PS5ConnectionDialog(QDialog):
         prefs = get_ps5_prefs()
         initial_host = config.host if config is not None else str(prefs.get("ps5_ip", ""))
         initial_port = config.port if config is not None else int(prefs.get("ps5_port", 2121))
-        initial_storage = config.storage_root if config is not None else str(prefs.get("ps5_storage", "auto"))
+        initial_storage = normalize_ps5_storage(
+            config.storage_root if config is not None else prefs.get("ps5_storage")
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
@@ -855,12 +856,12 @@ class PS5ConnectionDialog(QDialog):
 
         grid.addWidget(QLabel("Storage Drive:", self), 2, 0)
         self.storage_combo = QComboBox(self)
-        self.storage_combo.addItems(["auto", *SUPPORTED_STORAGE_ROOTS])
-        idx = self.storage_combo.findText(initial_storage)
-        if idx >= 0:
-            self.storage_combo.setCurrentIndex(idx)
-        else:
-            self.storage_combo.setCurrentIndex(0)
+        for root_path in SUPPORTED_STORAGE_ROOTS:
+            label = STORAGE_ROOT_LABELS.get(root_path, root_path)
+            if root_path == DEFAULT_STORAGE_ROOT:
+                label = f"{label} — Default"
+            self.storage_combo.addItem(label, root_path)
+        self.select_storage_root(initial_storage)
         grid.addWidget(self.storage_combo, 2, 1)
 
         root.addLayout(grid)
@@ -888,11 +889,19 @@ class PS5ConnectionDialog(QDialog):
         btn_row.addWidget(self.save_btn)
         root.addLayout(btn_row)
 
+    def select_storage_root(self, storage_root: str) -> None:
+        norm = normalize_ps5_storage(storage_root)
+        idx = self.storage_combo.findData(norm)
+        self.storage_combo.setCurrentIndex(idx if idx >= 0 else 0)
+
     def connection_config(self) -> PS5ConnectionConfig:
+        raw_storage = self.storage_combo.currentData()
+        if not raw_storage:
+            raw_storage = self.storage_combo.currentText()
         return PS5ConnectionConfig(
             host=self.host_input.text().strip(),
             port=int(self.port_input.value()),
-            storage_root=self.storage_combo.currentText().strip() or "auto",
+            storage_root=normalize_ps5_storage(str(raw_storage)),
         )
 
     def is_probing(self) -> bool:

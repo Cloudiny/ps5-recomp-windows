@@ -93,8 +93,13 @@ def test_atomic_prefs_helpers_roundtrip_and_concurrency(
     assert catalog.get_ps5_prefs() == {
         "ps5_ip": "",
         "ps5_port": 2121,
-        "ps5_storage": "auto",
+        "ps5_storage": "/data",
     }
+    # Legacy "auto" or USB storage values normalize safely to Internal SSD (/data)
+    catalog.save_prefs(ps5_storage="auto")
+    assert catalog.get_ps5_prefs()["ps5_storage"] == "/data"
+    catalog.save_prefs(ps5_storage="/mnt/usb0")
+    assert catalog.get_ps5_prefs()["ps5_storage"] == "/data"
     catalog.set_ps5_prefs(ip="192.168.1.55", port=2121, storage="/mnt/ext1")
     assert catalog.get_ps5_prefs() == {
         "ps5_ip": "192.168.1.55",
@@ -348,3 +353,52 @@ def test_render_preview_pixmap_and_png_offscreen(
 
     # Must not write staged artwork files to disk
     assert not (Path(tmp_path / "data") / "PS5RecompHub" / "artwork").exists()
+
+
+def test_fetch_cover_from_url_downloads_validates_and_rejects_bad_schemes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.server
+    import threading
+
+    _isolate_env(tmp_path, monkeypatch)
+    from hub.artwork import fetch_cover_from_url
+
+    src_png = _make_rgba_test_cover(tmp_path / "remote_cover.png")
+    payload = src_png.read_bytes()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/cover.png":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"not-an-image")
+
+        def log_message(self, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thr = threading.Thread(target=server.serve_forever, daemon=True)
+    thr.start()
+    try:
+        saved = fetch_cover_from_url(f"http://127.0.0.1:{port}/cover.png", "totk")
+        assert saved.is_file()
+        with Image.open(saved) as im:
+            assert im.size == (800, 1200)
+
+        with pytest.raises(ValueError, match="image"):
+            fetch_cover_from_url(f"http://127.0.0.1:{port}/bad.txt", "totk")
+
+        with pytest.raises(ValueError, match="http"):
+            fetch_cover_from_url("file:///etc/passwd", "totk")
+    finally:
+        server.shutdown()
+        server.server_close()

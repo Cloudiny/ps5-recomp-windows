@@ -2667,19 +2667,21 @@ class PS5RecompHubWindow(QMainWindow):
         roots: list[str] | None = None,
         error: str = "",
     ) -> None:
+        storage_short = "M.2" if cfg.storage_root == "/mnt/ext1" else "SSD"
+        storage_desc = "M.2 Expansion SSD (/mnt/ext1)" if cfg.storage_root == "/mnt/ext1" else "Internal SSD (/data)"
         if not cfg.host:
-            dot, text = "#7cb8ff", "Connect PS5"
-            tip = "Configure PlayStation 5 FTP connection"
+            dot, text = "#7cb8ff", f"Connect PS5 ({storage_short})"
+            tip = f"Configure PlayStation 5 FTP connection · Target storage: {storage_desc}"
         elif connected is True:
-            dot, text = "#38d39f", f"PS5 {cfg.host}"
-            extra = f" ({', '.join(roots)})" if roots else ""
-            tip = f"PS5 FTP connected at {cfg.host}:{cfg.port}{extra}"
+            dot, text = "#38d39f", f"PS5 {cfg.host} · {storage_short}"
+            extra = f" · detected: {', '.join(roots)}" if roots else ""
+            tip = f"PS5 FTP connected at {cfg.host}:{cfg.port} · Target: {storage_desc}{extra}"
         elif connected is False:
-            dot, text = "#f5c542", f"PS5 {cfg.host}"
-            tip = f"PS5 FTP unreachable at {cfg.host}:{cfg.port}: {error}"
+            dot, text = "#f5c542", f"PS5 {cfg.host} · {storage_short}"
+            tip = f"PS5 FTP unreachable at {cfg.host}:{cfg.port} · Target: {storage_desc} · {error}"
         else:
-            dot, text = "#7cb8ff", f"PS5 {cfg.host}"
-            tip = f"Configured PS5 FTP: {cfg.host}:{cfg.port} (click to configure or test)"
+            dot, text = "#7cb8ff", f"PS5 {cfg.host} · {storage_short}"
+            tip = f"Configured PS5 FTP: {cfg.host}:{cfg.port} · Target: {storage_desc} (click to configure or test)"
         self._ps5_btn.setText(f"● {text}")
         self._ps5_btn.setToolTip(tip)
         self._ps5_btn.setStyleSheet(

@@ -8,6 +8,8 @@ import io
 import os
 import shutil
 import tempfile
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -56,6 +58,66 @@ class CoverFrameOptions:
 def staged_artwork_dir(port_id: str) -> Path:
     """Return the Hub's staged PS5 artwork directory for *port_id*."""
     return data_home() / "artwork" / port_id
+
+
+def fetch_cover_from_url(
+    url: str,
+    port_id: str,
+    *,
+    timeout: float = 20.0,
+    max_bytes: int = 25 * 1024 * 1024,
+) -> Path:
+    """Download a cover image from an ``http://``/``https://`` URL, validate via Pillow, and save locally."""
+    raw_url = str(url or "").strip()
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Only http:// and https:// image URLs are supported: {raw_url!r}")
+
+    req = urllib.request.Request(
+        raw_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) PS5RecompHub/0.3",
+            "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+        },
+    )
+    buf = io.BytesIO()
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Remote cover image exceeds {max_bytes // (1024 * 1024)} MiB limit.")
+            buf.write(chunk)
+
+    if total == 0:
+        raise ValueError("Remote URL returned an empty response (not a valid image).")
+
+    buf.seek(0)
+    try:
+        with Image.open(buf) as im:
+            im.load()
+            rgba = im.convert("RGBA")
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Downloaded URL is not a valid image: {raw_url}") from exc
+
+    target = staged_artwork_dir(port_id) / "fetched_cover.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, raw_tmp = tempfile.mkstemp(prefix=".fetched_cover.", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "wb") as fp:
+            rgba.save(fp, format="PNG", optimize=True)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _load_cover_rgba(cover_path: Path | str) -> Image.Image:

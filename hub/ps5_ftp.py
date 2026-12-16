@@ -20,14 +20,17 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from hub import data_home
-from hub.catalog import PortEntry, load_prefs, save_prefs
+from hub.catalog import DEFAULT_PS5_STORAGE, PortEntry, load_prefs, normalize_ps5_storage, save_prefs
 
+DEFAULT_STORAGE_ROOT: str = DEFAULT_PS5_STORAGE
 SUPPORTED_STORAGE_ROOTS: tuple[str, ...] = (
-    "/mnt/ext1",
     "/data",
-    "/mnt/ext0",
-    "/mnt/usb0",
+    "/mnt/ext1",
 )
+STORAGE_ROOT_LABELS: dict[str, str] = {
+    "/data": "Internal SSD (/data)",
+    "/mnt/ext1": "M.2 Expansion SSD (/mnt/ext1)",
+}
 
 MAX_REMOTE_LOG_BYTES = 16 * 1024 * 1024  # 16 MiB
 SIZE_SKIP_MIN_BYTES = 65536  # 64 KiB
@@ -56,7 +59,7 @@ class PS5ConnectionConfig:
 
     host: str = ""
     port: int = 2121
-    storage_root: str = "auto"
+    storage_root: str = DEFAULT_STORAGE_ROOT
     timeout: float = 20.0
     username: str = "anonymous"
     password: str = ""
@@ -163,7 +166,7 @@ def load_ps5_config() -> PS5ConnectionConfig:
         port = 2121
     if port <= 0 or port > 65535:
         port = 2121
-    storage_root = str(prefs.get("ps5_storage", "auto") or "auto").strip() or "auto"
+    storage_root = normalize_ps5_storage(prefs.get("ps5_storage"))
     return PS5ConnectionConfig(host=host, port=port, storage_root=storage_root)
 
 
@@ -172,7 +175,7 @@ def save_ps5_config(cfg: PS5ConnectionConfig) -> None:
     save_prefs(
         ps5_ip=cfg.host.strip(),
         ps5_port=int(cfg.port),
-        ps5_storage=(cfg.storage_root or "auto").strip(),
+        ps5_storage=normalize_ps5_storage(cfg.storage_root),
     )
 
 
@@ -463,19 +466,14 @@ def _probe_roots_with_ftp(ftp: Any) -> list[str]:
 
 
 def _resolve_target_storage_root(ftp: Any, cfg: PS5ConnectionConfig) -> str:
-    req = (cfg.storage_root or "auto").strip()
-    if req and req.lower() != "auto":
-        return _normalize_storage_root(req)
-    roots = _probe_roots_with_ftp(ftp)
-    if not roots:
-        raise RuntimeError(
-            f"No writable PS5 storage roots found among {SUPPORTED_STORAGE_ROOTS}"
-        )
-    return roots[0]
+    req = (cfg.storage_root or "").strip()
+    if not req or req.lower() == "auto":
+        return DEFAULT_STORAGE_ROOT
+    return _normalize_storage_root(req)
 
 
 def _candidate_roots(cfg: PS5ConnectionConfig) -> list[str]:
-    req = (cfg.storage_root or "auto").strip()
+    req = (cfg.storage_root or "").strip()
     if req and req.lower() != "auto":
         norm = _normalize_storage_root(req)
         return [norm, *(r for r in SUPPORTED_STORAGE_ROOTS if r != norm)]

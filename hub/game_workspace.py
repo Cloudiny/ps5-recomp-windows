@@ -46,6 +46,7 @@ from hub.artwork import (
     CoverFrameOptions,
     apply_port_cover,
     clear_port_cover,
+    fetch_cover_from_url,
     render_preview_pixmap,
     staged_artwork_dir,
 )
@@ -54,12 +55,8 @@ from hub.catalog import (
     get_custom_cover,
     get_port_paths,
     get_ps5_prefs,
-    get_start_fullscreen,
-    load_prefs,
-    save_prefs,
+    normalize_ps5_storage,
     set_port_paths,
-    set_ps5_prefs,
-    set_start_fullscreen,
 )
 from hub.console_ui import (
     ConsoleHintBar,
@@ -78,9 +75,10 @@ from hub.mods import (
     stage_local_mod,
 )
 from hub.ps5_ftp import (
+    DEFAULT_STORAGE_ROOT,
     PS5ConnectionConfig,
     RemoteLogFile,
-    SUPPORTED_STORAGE_ROOTS,
+    STORAGE_ROOT_LABELS,
     delete_remote_mod,
     deploy_appmeta,
     deploy_ffpkg,
@@ -97,7 +95,7 @@ from hub.ps5_ftp import (
     save_ps5_config,
     upload_mod_folder,
 )
-from hub.wsl_runtime import RuntimeStatus, ensure_linux_ps5_kit, ensure_shared_sdk, probe_runtime_status
+from hub.wsl_runtime import RuntimeStatus, probe_runtime_status
 
 _DETACHED_WORKSPACE_WORKERS: set[QThread] = set()
 
@@ -157,6 +155,7 @@ class GameWorkspaceWidget(QWidget):
         self._ps5_cfg: PS5ConnectionConfig = load_ps5_config()
         self._loading_port = False
         self._port_session_id: int = 0
+        self._mods_loaded_session_id: int = -1
 
         self._workers: list[QThread] = []
         self._write_workers: set[QThread] = set()
@@ -369,7 +368,6 @@ class GameWorkspaceWidget(QWidget):
             ("mods", self._create_mods_tab),
             ("saves", self._create_saves_tab),
             ("artwork", self._create_artwork_tab),
-            ("settings", self._create_settings_tab),
         ]
         for key, fn in builders:
             page = fn()
@@ -384,7 +382,7 @@ class GameWorkspaceWidget(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(10)
 
-        paths_box = QGroupBox("Decrypted Game Dump", page)
+        paths_box = QGroupBox("Decrypted Game Dump && Output Folder", page)
         p_grid = QGridLayout(paths_box)
         p_grid.setSpacing(8)
 
@@ -400,18 +398,15 @@ class GameWorkspaceWidget(QWidget):
         p_grid.addWidget(self._dump_dir_btn, 0, 2)
         p_grid.addWidget(self._dump_nup_btn, 0, 3)
 
-        p_grid.addWidget(QLabel("Build Output:", paths_box), 1, 0)
-        self._out_summary_lbl = QLabel(str(default_output_root()), paths_box)
-        self._out_summary_lbl.setStyleSheet(
-            "color: #9eb3d2; font-size: 11.5px; padding: 3px 6px;"
-            "background: rgba(12, 18, 32, 160); border: 1px solid rgba(255, 255, 255, 18); border-radius: 7px;"
-        )
-        self._out_summary_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        p_grid.addWidget(self._out_summary_lbl, 1, 1)
-        self._change_out_btn = QPushButton("Change in Settings", paths_box)
-        self._change_out_btn.setToolTip("Open Settings to change the global Output Folder for all ports.")
-        self._change_out_btn.clicked.connect(self._open_output_settings)
-        p_grid.addWidget(self._change_out_btn, 1, 2, 1, 2)
+        p_grid.addWidget(QLabel("Output Folder:", paths_box), 1, 0)
+        self._out_edit = QLineEdit(paths_box)
+        self._out_edit.setPlaceholderText(str(default_output_root()))
+        self._out_edit.setToolTip("Destination folder for compiled PS5 files and .ffpkg packages.")
+        self._out_edit.textChanged.connect(self._persist_port_paths)
+        p_grid.addWidget(self._out_edit, 1, 1)
+        self._out_btn = QPushButton("Browse Folder...", paths_box)
+        self._out_btn.clicked.connect(self._browse_out_dir)
+        p_grid.addWidget(self._out_btn, 1, 2, 1, 2)
 
         lay.addWidget(paths_box)
 
@@ -438,29 +433,30 @@ class GameWorkspaceWidget(QWidget):
         self._hud_check.setChecked(True)
         self._prompts_check = QCheckBox("PlayStation Prompts", opts_box)
         self._prompts_check.setChecked(True)
-        self._shaders_check = QCheckBox("Pre-compiled Shaders", opts_box)
-        self._shaders_check.setChecked(True)
         self._ffpkg_check = QCheckBox("Pack .ffpkg (Single File)", opts_box)
         self._ffpkg_check.setToolTip("Package the PS5 build into a single .ffpkg image instead of a loose title folder.")
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
         self._auto_deploy_check.setToolTip("Automatically upload the completed build to your configured PS5 over FTP.")
 
-        o_grid.addWidget(self._hud_check, 1, 0, 1, 2)
-        o_grid.addWidget(self._prompts_check, 1, 2, 1, 2)
-        o_grid.addWidget(self._shaders_check, 1, 4, 1, 2)
-        o_grid.addWidget(self._ffpkg_check, 2, 0, 1, 2)
-        o_grid.addWidget(self._auto_deploy_check, 2, 2, 1, 4)
+        o_grid.addWidget(self._hud_check, 1, 0, 1, 3)
+        o_grid.addWidget(self._prompts_check, 1, 3, 1, 3)
+        o_grid.addWidget(self._ffpkg_check, 2, 0, 1, 3)
+        o_grid.addWidget(self._auto_deploy_check, 2, 3, 1, 3)
 
         lay.addWidget(opts_box)
 
         ps5_row = QHBoxLayout()
         ps5_row.setSpacing(8)
-        self._ps5_status_badge = QLabel("PS5 Status: Not probed yet", page)
+        self._ps5_status_badge = QLabel("PS5 Target: Not configured · Internal SSD (/data)", page)
         self._ps5_status_badge.setStyleSheet(
             "background: rgba(16, 24, 42, 220); color: #a9bee0;"
             "border: 1px solid rgba(255, 255, 255, 26); border-radius: 10px; padding: 6px 12px;"
         )
         ps5_row.addWidget(self._ps5_status_badge, 1)
+        self._ps5_setup_btn = QPushButton("PS5 Setup...", page)
+        self._ps5_setup_btn.setToolTip("Configure PS5 IP, FTP port, and target SSD (Internal SSD or M.2 SSD).")
+        self._ps5_setup_btn.clicked.connect(self._open_ps5_dialog)
+        ps5_row.addWidget(self._ps5_setup_btn)
         self._detect_ps5_btn = QPushButton("Detect on PS5", page)
         self._detect_ps5_btn.clicked.connect(self._detect_ps5_title)
         ps5_row.addWidget(self._detect_ps5_btn)
@@ -559,7 +555,8 @@ class GameWorkspaceWidget(QWidget):
         gb_lay = QVBoxLayout(gb_box)
         gb_search_row = QHBoxLayout()
         self._gb_search_edit = QLineEdit(gb_box)
-        self._gb_search_edit.setPlaceholderText("Search GameBanana RomFS mods...")
+        self._gb_search_edit.setPlaceholderText("Filter GameBanana RomFS mods (press Enter or Search)...")
+        self._gb_search_edit.returnPressed.connect(self._search_gamebanana)
         self._gb_search_btn = QPushButton("Search GameBanana", gb_box)
         self._gb_search_btn.clicked.connect(self._search_gamebanana)
         gb_search_row.addWidget(self._gb_search_edit, 1)
@@ -567,13 +564,13 @@ class GameWorkspaceWidget(QWidget):
         gb_lay.addLayout(gb_search_row)
 
         self._gb_results_list = QListWidget(gb_box)
-        self._gb_results_list.setMaximumHeight(150)
-        gb_lay.addWidget(self._gb_results_list)
+        self._gb_results_list.setMinimumHeight(175)
+        gb_lay.addWidget(self._gb_results_list, 1)
 
         self._gb_install_btn = QPushButton("Download && Stage Selected Mod", gb_box)
         self._gb_install_btn.clicked.connect(self._install_selected_gb_mod)
         gb_lay.addWidget(self._gb_install_btn)
-        lay.addWidget(gb_box)
+        lay.addWidget(gb_box, 1)
 
         return page
 
@@ -662,13 +659,18 @@ class GameWorkspaceWidget(QWidget):
         pick_row = QHBoxLayout()
         pick_row.addWidget(QLabel("Cover Image:", src_box))
         self._cover_path_edit = QLineEdit(src_box)
-        self._cover_path_edit.setPlaceholderText("Select a single PNG / JPG / WEBP cover image...")
+        self._cover_path_edit.setPlaceholderText("Local PNG / JPG / WEBP path or paste https:// image URL and click Fetch URL...")
         self._cover_path_edit.textChanged.connect(self.refresh_artwork_preview)
+        self._cover_path_edit.returnPressed.connect(self._on_cover_edit_return)
         pick_row.addWidget(self._cover_path_edit, 1)
-        self._pick_cover_btn = QPushButton("Choose Cover Image...", src_box)
+        self._fetch_cover_btn = QPushButton("Fetch URL", src_box)
+        self._fetch_cover_btn.setToolTip("Download the image from the pasted http(s):// URL and load live previews.")
+        self._fetch_cover_btn.clicked.connect(lambda _chk=False: self._fetch_artwork_url())
+        self._pick_cover_btn = QPushButton("Choose File...", src_box)
         self._pick_cover_btn.clicked.connect(self._browse_cover_image)
         self._reset_artwork_btn = QPushButton("Reset to Default", src_box)
         self._reset_artwork_btn.clicked.connect(self._reset_artwork_cover)
+        pick_row.addWidget(self._fetch_cover_btn)
         pick_row.addWidget(self._pick_cover_btn)
         pick_row.addWidget(self._reset_artwork_btn)
         s_lay.addLayout(pick_row)
@@ -723,11 +725,14 @@ class GameWorkspaceWidget(QWidget):
             ("PS5 pic0.png (1920×1080)", self._preview_hero_lbl),
         ):
             col = QVBoxLayout()
+            col.setSpacing(8)
+            col.addStretch(1)
             cap = QLabel(title, prev_box)
             cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cap.setStyleSheet("color: #9eb3d2; font-size: 11px; font-weight: 700;")
-            col.addWidget(cap)
-            col.addWidget(lbl, 1, Qt.AlignmentFlag.AlignCenter)
+            col.addWidget(cap, 0, Qt.AlignmentFlag.AlignHCenter)
+            col.addWidget(lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+            col.addStretch(1)
             pv_lay.addLayout(col)
 
         lay.addWidget(prev_box, 1)
@@ -757,78 +762,6 @@ class GameWorkspaceWidget(QWidget):
         )
         return lbl
 
-    # ── Tab 5: Settings ──────────────────────────────────────────────────────
-
-    def _create_settings_tab(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(10)
-
-        ps5_box = QGroupBox("Global PS5 Connection", page)
-        pg = QGridLayout(ps5_box)
-        pg.setSpacing(8)
-        pg.addWidget(QLabel("PS5 IP / Host:", ps5_box), 0, 0)
-        self._settings_ip_edit = QLineEdit(ps5_box)
-        pg.addWidget(self._settings_ip_edit, 0, 1)
-        pg.addWidget(QLabel("Port:", ps5_box), 0, 2)
-        self._settings_port_spin = QSpinBox(ps5_box)
-        self._settings_port_spin.setRange(1, 65535)
-        self._settings_port_spin.setValue(2121)
-        pg.addWidget(self._settings_port_spin, 0, 3)
-
-        pg.addWidget(QLabel("Storage Drive:", ps5_box), 1, 0)
-        self._settings_storage_combo = QComboBox(ps5_box)
-        self._settings_storage_combo.addItems(["auto", *SUPPORTED_STORAGE_ROOTS])
-        pg.addWidget(self._settings_storage_combo, 1, 1)
-
-        self._settings_save_ps5_btn = QPushButton("Save PS5 Settings", ps5_box)
-        self._settings_save_ps5_btn.clicked.connect(self._save_settings_ps5)
-        self._settings_test_ps5_btn = QPushButton("Test Connection && Detect Drives", ps5_box)
-        self._settings_test_ps5_btn.clicked.connect(self._test_settings_ps5)
-        self._open_ps5_dialog_btn = QPushButton("PS5 Connection Dialog...", ps5_box)
-        self._open_ps5_dialog_btn.clicked.connect(self._open_ps5_dialog)
-        pg.addWidget(self._settings_save_ps5_btn, 1, 2)
-        pg.addWidget(self._settings_test_ps5_btn, 1, 3)
-        pg.addWidget(self._open_ps5_dialog_btn, 2, 0, 1, 2)
-        self._settings_ps5_status = QLabel("", ps5_box)
-        self._settings_ps5_status.setStyleSheet("color: #9eb3d2; font-size: 11.5px;")
-        pg.addWidget(self._settings_ps5_status, 2, 2, 1, 2)
-        lay.addWidget(ps5_box)
-
-        hub_box = QGroupBox("Hub Display && Global Defaults", page)
-        hg = QGridLayout(hub_box)
-        hg.setSpacing(8)
-        hg.addWidget(QLabel("Output Folder:", hub_box), 0, 0)
-        self._default_out_edit = QLineEdit(hub_box)
-        self._default_out_edit.setPlaceholderText(str(default_output_root()))
-        self._default_out_edit.setToolTip(
-            "Global parent folder for PS5 builds (each game is saved under <Output Folder>/<port_id>)."
-        )
-        self._default_out_edit.textChanged.connect(self._save_default_out_root)
-        hg.addWidget(self._default_out_edit, 0, 1)
-        self._default_out_btn = QPushButton("Browse...", hub_box)
-        self._default_out_btn.clicked.connect(self._browse_default_out_dir)
-        hg.addWidget(self._default_out_btn, 0, 2)
-
-        self._fullscreen_check = QCheckBox("Start in Fullscreen Console Mode", hub_box)
-        self._fullscreen_check.toggled.connect(self._on_fullscreen_pref_toggled)
-        hg.addWidget(self._fullscreen_check, 1, 0, 1, 3)
-        lay.addWidget(hub_box)
-
-        rt_box = QGroupBox("Shared Runtime && ps5-kit-v1", page)
-        rt_lay = QHBoxLayout(rt_box)
-        self._runtime_status_lbl = QLabel("Checking runtime...", rt_box)
-        self._runtime_status_lbl.setWordWrap(True)
-        self._repair_runtime_btn = QPushButton("Check / Repair Runtime && SDK", rt_box)
-        self._repair_runtime_btn.clicked.connect(self._repair_runtime_sdk)
-        rt_lay.addWidget(self._runtime_status_lbl, 1)
-        rt_lay.addWidget(self._repair_runtime_btn)
-        lay.addWidget(rt_box)
-
-        lay.addStretch(1)
-        return page
-
     # ── Public API & State Sync ──────────────────────────────────────────────
 
     def current_port(self) -> PortEntry | None:
@@ -837,16 +770,29 @@ class GameWorkspaceWidget(QWidget):
     def ps5_config(self) -> PS5ConnectionConfig:
         return self._ps5_cfg
 
+    def _storage_label(self) -> str:
+        root = normalize_ps5_storage(self._ps5_cfg.storage_root)
+        return STORAGE_ROOT_LABELS.get(root, root)
+
+    def _refresh_ps5_target_badge(self) -> None:
+        storage_txt = self._storage_label()
+        if self._ps5_cfg.host:
+            host_txt = f"{self._ps5_cfg.host}:{self._ps5_cfg.port}"
+        else:
+            host_txt = "Not configured (click PS5 Setup...)"
+        tid = f" · {self._port.title_id}" if self._port is not None else ""
+        self._ps5_status_badge.setText(f"PS5 Target: {host_txt} · {storage_txt}{tid}")
+
     def set_ps5_config(self, cfg: PS5ConnectionConfig) -> None:
-        self._ps5_cfg = cfg
-        self._loading_port = True
-        try:
-            self._settings_ip_edit.setText(cfg.host)
-            self._settings_port_spin.setValue(int(cfg.port) if 1 <= int(cfg.port) <= 65535 else 2121)
-            idx = self._settings_storage_combo.findText(cfg.storage_root or "auto")
-            self._settings_storage_combo.setCurrentIndex(max(0, idx))
-        finally:
-            self._loading_port = False
+        self._ps5_cfg = PS5ConnectionConfig(
+            host=cfg.host.strip(),
+            port=int(cfg.port) if 1 <= int(cfg.port) <= 65535 else 2121,
+            storage_root=normalize_ps5_storage(cfg.storage_root),
+            timeout=cfg.timeout,
+            username=cfg.username,
+            password=cfg.password,
+        )
+        self._refresh_ps5_target_badge()
 
     def is_mods_tab_visible(self) -> bool:
         return self._tab_bar.is_tab_visible("mods")
@@ -867,9 +813,21 @@ class GameWorkspaceWidget(QWidget):
             self._tab_stack.setCurrentIndex(idx)
         self._hint_bar.set_mode("workspace", tab_key=key)
         self.hints_changed.emit(self._hint_bar.hints())
+        if (
+            key == "mods"
+            and self._port is not None
+            and not self._offline_preview
+            and self._mods_loaded_session_id != self._port_session_id
+        ):
+            self._mods_loaded_session_id = self._port_session_id
+            if resolve_gamebanana_game_id(self._port, self._port_config) > 0:
+                self._search_gamebanana()
+            if self._ps5_cfg.host:
+                self._refresh_remote_mods()
 
     def set_port(self, port: PortEntry, port_config: dict[str, Any] | None = None) -> None:
         self._port_session_id += 1
+        self._mods_loaded_session_id = -1
         self._port = port
         self._port_config = dict(port_config) if port_config else {}
         self.clear_busy_notice()
@@ -883,22 +841,30 @@ class GameWorkspaceWidget(QWidget):
         gb_id = resolve_gamebanana_game_id(port, self._port_config)
         self._gb_search_btn.setEnabled(gb_id > 0)
         self._gb_install_btn.setEnabled(gb_id > 0)
+        self._gb_mods_cache.clear()
+        self._gb_results_list.clear()
+        self._remote_mods_list.clear()
+        self._gb_search_edit.clear()
 
         self._loading_port = True
         try:
             saved = get_port_paths(port.id)
             self._dump_edit.setText(saved["dump_path"])
+            saved_out = saved["out_root"].strip()
+            if saved_out and is_ephemeral_mount_path(saved_out):
+                saved_out = ""
+            self._out_edit.setPlaceholderText(str(default_output_root() / port.id))
+            self._out_edit.setText(saved_out)
 
             custom_cover = get_custom_cover(port.id)
             self._cover_path_edit.setText(str(custom_cover) if custom_cover else "")
         finally:
             self._loading_port = False
 
-        self._refresh_out_summary()
         self._refresh_staged_mods_list()
         self.refresh_artwork_preview()
         self._progress_bar.reset()
-        self._ps5_status_badge.setText(f"PS5 Status: Ready ({port.title_id})")
+        self._refresh_ps5_target_badge()
         self.set_current_tab("build")
         self.update()
 
@@ -925,27 +891,16 @@ class GameWorkspaceWidget(QWidget):
             cfg = PS5ConnectionConfig(
                 host=str(prefs.get("ps5_ip", "")),
                 port=int(prefs.get("ps5_port", 2121)),
-                storage_root=str(prefs.get("ps5_storage", "auto")),
+                storage_root=normalize_ps5_storage(prefs.get("ps5_storage")),
             )
             self.set_ps5_config(cfg)
-            saved_out = str(load_prefs().get("default_out_root", "") or "").strip()
-            if saved_out and is_ephemeral_mount_path(saved_out):
-                saved_out = ""
-            self._default_out_edit.setPlaceholderText(str(default_output_root()))
-            self._default_out_edit.setText(saved_out)
-            self._fullscreen_check.setChecked(get_start_fullscreen())
+            self._out_edit.setPlaceholderText(str(default_output_root()))
         finally:
             self._loading_port = False
-        self._refresh_out_summary()
-
-        if self._offline_preview:
-            self._runtime_status_lbl.setText("Offline preview mode — runtime check skipped.")
-        else:
-            self._runtime_status_lbl.setText("Checking runtime in background...")
 
     def set_runtime_status(self, status: RuntimeStatus) -> None:
-        """Update the Settings runtime status label from an asynchronous probe."""
-        self._runtime_status_lbl.setText(status.detail)
+        """Accept asynchronous runtime probe updates from the parent Hub window."""
+        self._last_runtime_status = status
 
     def show_busy_notice(self, message: str) -> None:
         """Display a prominent inline notice inside the workspace while an operation is active."""
@@ -1063,17 +1018,14 @@ class GameWorkspaceWidget(QWidget):
     def _persist_port_paths(self) -> None:
         if self._loading_port or self._port is None:
             return
+        raw_out = self._out_edit.text().strip()
+        if raw_out and is_ephemeral_mount_path(raw_out):
+            raw_out = ""
         set_port_paths(
             self._port.id,
             dump_path=self._dump_edit.text().strip(),
+            out_root=raw_out,
         )
-
-    def _open_output_settings(self) -> None:
-        self.set_current_tab("settings")
-        self._default_out_edit.setFocus()
-
-    def _refresh_out_summary(self) -> None:
-        self._out_summary_lbl.setText(str(self._resolved_out_root()))
 
     def _browse_dump_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -1094,12 +1046,20 @@ class GameWorkspaceWidget(QWidget):
         if chosen:
             self._dump_edit.setText(chosen)
 
+    def _browse_out_dir(self) -> None:
+        start_dir = self._out_edit.text().strip()
+        if not start_dir or is_ephemeral_mount_path(start_dir):
+            start_dir = str(default_output_root())
+        chosen = QFileDialog.getExistingDirectory(self, "Select Output Folder", start_dir)
+        if chosen:
+            self._out_edit.setText(chosen)
+
     def _toggle_build_log(self, checked: bool) -> None:
         self._build_log.setVisible(checked)
         self._log_toggle_btn.setText("Hide Build Log" if checked else "Show Build Log")
 
     def _resolved_out_root(self) -> Path:
-        raw = self._default_out_edit.text().strip()
+        raw = self._out_edit.text().strip()
         if raw and is_ephemeral_mount_path(raw):
             raw = ""
         base = Path(raw) if raw else default_output_root()
@@ -1141,7 +1101,8 @@ class GameWorkspaceWidget(QWidget):
             frame_gen=self._fg_combo.currentText(),
             fps_hud=self._hud_check.isChecked(),
             include_prompts=self._prompts_check.isChecked(),
-            include_shaders=self._shaders_check.isChecked(),
+            include_shaders=True,
+            storage_root=normalize_ps5_storage(self._ps5_cfg.storage_root),
             pack_ffpkg=self._ffpkg_check.isChecked(),
             eboot_only=False,
             auto_deploy=self._auto_deploy_check.isChecked(),
@@ -1174,7 +1135,7 @@ class GameWorkspaceWidget(QWidget):
 
     def _detect_ps5_title(self) -> None:
         if self._port is None or not self._ps5_cfg.host:
-            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP in Settings first.")
+            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
             return
         port = self._port
         slug = resolve_data_slug(port, self._port_config)
@@ -1209,7 +1170,7 @@ class GameWorkspaceWidget(QWidget):
         if self._port is None or self.is_busy():
             return
         if not self._ps5_cfg.host:
-            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP in Settings first.")
+            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
             return
         port = self._port
         title_dir = self._resolved_title_dir()
@@ -1238,7 +1199,7 @@ class GameWorkspaceWidget(QWidget):
         if self._port is None or self.is_busy():
             return
         if not self._ps5_cfg.host:
-            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP in Settings first.")
+            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
             return
         port = self._port
         ffpkg = self._resolved_out_root() / f"{port.title_id}.ffpkg"
@@ -1515,17 +1476,53 @@ class GameWorkspaceWidget(QWidget):
         ).clamped()
 
     def _browse_cover_image(self) -> None:
+        start = self._cover_path_edit.text().strip()
+        if start.lower().startswith(("http://", "https://")) or not start:
+            start = str(Path.home())
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Select Single Cover Image",
-            self._cover_path_edit.text() or str(Path.home()),
+            start,
             "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All Files (*)",
         )
         if chosen:
             self._cover_path_edit.setText(chosen)
 
+    def _on_cover_edit_return(self) -> None:
+        raw = self._cover_path_edit.text().strip()
+        if raw.lower().startswith(("http://", "https://")):
+            self._fetch_artwork_url()
+
+    def _fetch_artwork_url(self, *, then_apply: bool = False, then_deploy: bool = False) -> None:
+        if self._port is None or self.is_busy():
+            return
+        raw = self._cover_path_edit.text().strip()
+        if not raw.lower().startswith(("http://", "https://")):
+            self._artwork_status_lbl.setText("Paste a valid http:// or https:// image URL first.")
+            return
+        port_id = self._port.id
+        self._artwork_status_lbl.setText("Downloading cover image from URL...")
+
+        def _on_fetched(local_path: Path) -> None:
+            self._cover_path_edit.setText(str(local_path))
+            self.refresh_artwork_preview()
+            self._artwork_status_lbl.setText("Fetched cover image — previews updated.")
+            if then_apply:
+                self._apply_artwork_cover()
+            elif then_deploy:
+                self._deploy_artwork_to_ps5()
+
+        self._run_task(
+            lambda _cb: fetch_cover_from_url(raw, port_id),
+            on_ok=_on_fetched,
+            on_err=lambda e: self._artwork_status_lbl.setText(f"URL fetch failed: {e}"),
+        )
+
     def refresh_artwork_preview(self) -> None:
         raw = self._cover_path_edit.text().strip()
+        if raw.lower().startswith(("http://", "https://")):
+            self._artwork_status_lbl.setText("URL detected — click Fetch URL (or press Enter) to download & preview.")
+            return
         if not raw or not Path(raw).is_file():
             self._preview_card_lbl.setPixmap(QPixmap())
             self._preview_card_lbl.setText("2:3 Hub Card")
@@ -1551,8 +1548,11 @@ class GameWorkspaceWidget(QWidget):
         if self._port is None:
             return
         raw = self._cover_path_edit.text().strip()
+        if raw.lower().startswith(("http://", "https://")):
+            self._fetch_artwork_url(then_apply=True)
+            return
         if not raw or not Path(raw).is_file():
-            self._artwork_status_lbl.setText("Select a valid cover image file first.")
+            self._artwork_status_lbl.setText("Select a valid cover image file or fetch an image URL first.")
             return
         opts = self._artwork_options()
         sce_sys = self._resolved_title_dir() / "sce_sys"
@@ -1578,12 +1578,15 @@ class GameWorkspaceWidget(QWidget):
     def _deploy_artwork_to_ps5(self) -> None:
         if self._port is None or self.is_busy():
             return
+        raw = self._cover_path_edit.text().strip()
+        if raw.lower().startswith(("http://", "https://")):
+            self._fetch_artwork_url(then_deploy=True)
+            return
         if not self._ps5_cfg.host:
-            self._artwork_status_lbl.setText("Configure PS5 IP in Settings first.")
+            self._artwork_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
         port = self._port
         art_dir = staged_artwork_dir(port.id)
-        raw = self._cover_path_edit.text().strip()
         if raw and Path(raw).is_file():
             try:
                 sce_sys = self._resolved_title_dir() / "sce_sys"
@@ -1603,81 +1606,15 @@ class GameWorkspaceWidget(QWidget):
             write=True,
         )
 
-    # ── Settings Handlers ────────────────────────────────────────────────────
-
-    def _save_settings_ps5(self) -> None:
-        cfg = PS5ConnectionConfig(
-            host=self._settings_ip_edit.text().strip(),
-            port=int(self._settings_port_spin.value()),
-            storage_root=self._settings_storage_combo.currentText().strip() or "auto",
-        )
-        set_ps5_prefs(ip=cfg.host, port=cfg.port, storage=cfg.storage_root)
-        save_ps5_config(cfg)
-        self._ps5_cfg = cfg
-        self._settings_ps5_status.setText("PS5 settings saved.")
-        self.ps5_config_changed.emit(cfg)
-
-    def _test_settings_ps5(self) -> None:
-        self._save_settings_ps5()
-        if not self._ps5_cfg.host:
-            self._settings_ps5_status.setText("Enter your PS5 IP first.")
-            return
-        self._settings_ps5_status.setText(f"Probing {self._ps5_cfg.host}:{self._ps5_cfg.port}...")
-        self._run_task(
-            lambda _cb: self._probe_fn(self._ps5_cfg),
-            on_ok=lambda roots: self._settings_ps5_status.setText(
-                "Connected: " + (", ".join(roots) if roots else "no mounts")
-            ),
-            on_err=lambda e: self._settings_ps5_status.setText(f"Failed: {e}"),
-        )
+    # ── Global PS5 Setup Dialog ──────────────────────────────────────────────
 
     def _open_ps5_dialog(self) -> None:
         dlg = PS5ConnectionDialog(probe_fn=self._probe_fn, config=self._ps5_cfg, parent=self)
         if dlg.exec():
             cfg = dlg.connection_config()
+            save_ps5_config(cfg)
             self.set_ps5_config(cfg)
             self.ps5_config_changed.emit(cfg)
-
-    def _browse_default_out_dir(self) -> None:
-        start_dir = self._default_out_edit.text().strip()
-        if not start_dir or is_ephemeral_mount_path(start_dir):
-            start_dir = str(default_output_root())
-        chosen = QFileDialog.getExistingDirectory(self, "Select Output Folder", start_dir)
-        if chosen:
-            self._default_out_edit.setText(chosen)
-
-    def _save_default_out_root(self) -> None:
-        if self._loading_port:
-            return
-        raw = self._default_out_edit.text().strip()
-        if raw and is_ephemeral_mount_path(raw):
-            raw = ""
-        save_prefs(default_out_root=raw)
-        self._refresh_out_summary()
-
-    def _on_fullscreen_pref_toggled(self, checked: bool) -> None:
-        if not self._loading_port:
-            set_start_fullscreen(checked)
-
-    def _repair_runtime_sdk(self) -> None:
-        if self.is_busy():
-            return
-        self._runtime_status_lbl.setText("Checking / repairing runtime & ps5-kit-v1...")
-
-        def _do_repair(cb: Callable[[str], None]) -> str:
-            if sys.platform == "win32":
-                ensure_shared_sdk(progress=lambda _p, m: cb(m))
-            else:
-                ensure_linux_ps5_kit(progress=lambda _p, m: cb(m))
-            return probe_runtime_status().detail
-
-        self._run_task(
-            _do_repair,
-            on_ok=self._runtime_status_lbl.setText,
-            on_err=lambda e: self._runtime_status_lbl.setText(f"Runtime check failed: {e}"),
-            on_msg=self._runtime_status_lbl.setText,
-            write=True,
-        )
 
     def _on_classic_clicked(self) -> None:
         if self._port is not None:

@@ -81,7 +81,7 @@ class BuildRequest:
     include_shaders: bool = True
     include_prompts: bool = True
     prompts_layout: str = "western"
-    storage_root: str = "/mnt/ext1"
+    storage_root: str = "/data"
     pack_ffpkg: bool = False
     eboot_only: bool = False
     jobs: int | None = None
@@ -169,6 +169,14 @@ def normalize_port_options(
 
     cover = custom_cover if custom_cover is not None else get_custom_cover(request.port.id)
     cover_str = str(cover) if cover is not None and Path(cover).is_file() else None
+
+    storage_root = str(
+        (request.ps5_config.storage_root if request.ps5_config is not None else "")
+        or request.storage_root
+        or "/data"
+    ).strip()
+    if storage_root not in ("/data", "/mnt/ext1"):
+        storage_root = "/data"
 
     if family == "B":
         # Orbitals rejects action="ffpkg", requires title_dir.name == "PPSA99201" even for "check",
@@ -263,7 +271,7 @@ def normalize_port_options(
             "include_shaders": bool(request.include_shaders),
             "include_prompts": bool(request.include_prompts),
             "prompts_layout": str(request.prompts_layout),
-            "storage_root": str(request.storage_root),
+            "storage_root": storage_root,
             "pack_ffpkg": pack_ffpkg,
             "out_ffpkg": ffpkg_path,
             "ffpkg_out": ffpkg_path,

@@ -171,8 +171,9 @@ def test_console_tab_bar_hides_mods_and_step_tab_skips_hidden() -> None:
         assert tabs.step_tab(-1) == "build"
         assert tabs.current_key() == "build"
 
-        # Wrap backwards from first visible tab to last visible tab
-        assert tabs.step_tab(-1) == "settings"
+        # Wrap backwards from first visible tab to last visible tab (artwork — no settings tab)
+        assert "settings" not in tabs.visible_tab_keys()
+        assert tabs.step_tab(-1) == "artwork"
         assert tabs.step_tab(+1) == "build"
         assert "mods" not in seen
 
@@ -254,14 +255,21 @@ def test_ps5_connection_dialog_loads_saves_and_probes(isolated_env: Path) -> Non
         assert cfg0.port == 2121
         assert cfg0.storage_root == "/mnt/ext1"
 
+        # Storage combo only exposes Internal SSD (/data) and M.2 SSD (/mnt/ext1) — NO auto, NO USB
+        combo_data = [dlg.storage_combo.itemData(i) for i in range(dlg.storage_combo.count())]
+        combo_texts = [dlg.storage_combo.itemText(i).lower() for i in range(dlg.storage_combo.count())]
+        assert combo_data == ["/data", "/mnt/ext1"]
+        assert not any("auto" in t or "usb" in t for t in combo_texts)
+
         dlg.host_input.setText("10.0.0.88")
         dlg.port_input.setValue(2222)
-        dlg.storage_combo.setCurrentText("/data")
+        dlg.select_storage_root("/data")
 
         dlg.test_connection()
         _pump_until(lambda: len(probed_configs) == 1 and not dlg.is_probing())
         assert probed_configs[0].host == "10.0.0.88"
         assert probed_configs[0].port == 2222
+        assert probed_configs[0].storage_root == "/data"
         assert "/mnt/ext1" in dlg.status_label.text()
 
         dlg.accept()
@@ -338,20 +346,16 @@ def test_workspace_build_tab_paths_classic_signal_and_is_busy(isolated_env: Path
         assert ws.findChild(SixStageProgressBar) is not None
 
         ws._dump_edit.setText(str(dump_dir))
-        ws._default_out_edit.setText(str(out_dir.parent))
+        ws._out_edit.setText(str(out_dir))
         app.processEvents()
 
         saved_paths = catalog.get_port_paths("fefw")
         assert saved_paths["dump_path"] == str(dump_dir)
-        assert catalog.load_prefs().get("default_out_root") == str(out_dir.parent)
-        assert str(out_dir) in ws._out_summary_lbl.text()
+        assert saved_paths["out_root"] == str(out_dir)
 
-        # Build & Deploy has no duplicate Output Folder QLineEdit; "Change in Settings" jumps to Settings tab
-        assert not hasattr(ws, "_out_edit")
-        assert len(ws._tab_pages["build"].findChildren(QLineEdit)) == 1
-        ws._change_out_btn.click()
-        assert ws.current_tab_key() == "settings"
-        ws.set_current_tab("build")
+        # Settings tab removed; Output Folder lives directly next to Decrypted Dump on Build & Deploy
+        assert "settings" not in ws._tab_pages
+        assert ws._resolved_out_root() == out_dir
 
         classic_ports: list[object] = []
         ws.classic_builder_requested.connect(classic_ports.append)
@@ -380,7 +384,7 @@ def test_workspace_build_tab_paths_classic_signal_and_is_busy(isolated_env: Path
     try:
         ws2.set_port(fefw)
         assert ws2._dump_edit.text() == str(dump_dir)
-        assert ws2._default_out_edit.text() == str(out_dir.parent)
+        assert ws2._out_edit.text() == str(out_dir)
         assert ws2._resolved_out_root() == out_dir
     finally:
         ws2.shutdown_workers()
@@ -479,18 +483,11 @@ def test_workspace_saves_logs_settings_and_offscreen_screenshots(
         assert any("pull ps5 logs" in t for t in btn_texts)
         assert len(saves_page.findChildren(QPlainTextEdit)) >= 1
 
-        # Verify Settings controls + Start Fullscreen persistence
-        settings_page = ws._tab_pages["settings"]
-        settings_btns = {b.text().lower() for b in settings_page.findChildren(QPushButton)}
-        assert any("ps5" in t or "connection" in t for t in settings_btns)
-        assert isinstance(ws._default_out_edit, QLineEdit)
-        assert catalog.get_start_fullscreen() is False
-        ws._fullscreen_check.setChecked(True)
-        app.processEvents()
-        assert catalog.get_start_fullscreen() is True
+        # Verify Settings tab is removed and remaining 4 tabs render > 15 KB crisp PNGs
+        assert "settings" not in ws._tab_pages
+        assert ws._tab_bar.visible_tab_keys() == ["build", "mods", "saves", "artwork"]
 
-        # Render offscreen screenshots across all 5 tabs and verify > 15 KB crisp PNGs
-        for tab_key in ("build", "mods", "saves", "artwork", "settings"):
+        for tab_key in ("build", "mods", "saves", "artwork"):
             assert ws.set_current_tab(tab_key) is True
             app.processEvents()
             snap = ws.grab()
@@ -565,14 +562,14 @@ def test_workspace_no_sync_probe_on_init_out_root_session_id_and_artwork_polish(
             detail="PS5RecompHub-v2 + ps5-kit-v1 ready (async)",
         )
         ws.set_runtime_status(st)
-        assert ws._runtime_status_lbl.text() == "PS5RecompHub-v2 + ps5-kit-v1 ready (async)"
 
-        # 2. _start_build passes out_root=self._resolved_out_root() from single Settings default
+        # 2. _start_build passes out_root, selected PS5 storage_root, and ALWAYS include_shaders=True
         fefw = _catalog_port("fefw")
         totk = _catalog_port("totk")
         ws.set_port(fefw)
+        ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.99", port=2121, storage_root="/mnt/ext1"))
         parent_out = tmp_path / "custom_out"
-        ws._default_out_edit.setText(str(parent_out))
+        ws._out_edit.setText(str(parent_out))
         captured_reqs: list[Any] = []
 
         class _FakeBuildWorker(QThread):
@@ -595,6 +592,9 @@ def test_workspace_no_sync_probe_on_init_out_root_session_id_and_artwork_polish(
         assert len(captured_reqs) == 1
         assert captured_reqs[0].out_root == parent_out / "fefw"
         assert captured_reqs[0].eboot_only is False
+        assert captured_reqs[0].include_shaders is True
+        assert captured_reqs[0].storage_root == "/mnt/ext1"
+        assert not hasattr(ws, "_shaders_check")
 
         # 3. Monotonic _port_session_id discards stale _run_task callbacks after set_port()
         ws._build_worker = None
@@ -692,8 +692,8 @@ def test_workspace_no_duplicate_controls_smart_deploy_and_appimage_output_root(
     assert hub.default_output_root() == fake_home / "PS5RecompBuilds"
     assert "/tmp/.mount_" not in str(_default_build_out_root("fefw"))
 
-    # Even a stale saved /tmp/.mount_* default_out_root must be sanitized away
-    catalog.save_prefs(default_out_root="/tmp/.mount_PS5RecOld/usr/share/ps5-recomp-hub/out")
+    # Even a stale saved /tmp/.mount_* out_root must be sanitized away
+    catalog.set_port_paths("fefw", out_root="/tmp/.mount_PS5RecOld/usr/share/ps5-recomp-hub/out")
 
     fefw = _catalog_port("fefw")
     title_calls: list[bool] = []
@@ -702,7 +702,7 @@ def test_workspace_no_duplicate_controls_smart_deploy_and_appimage_output_root(
     class _FakeDeploySummary:
         def __init__(self, mode: str) -> None:
             self.uploaded = ["eboot.bin"]
-            self.storage_root = "/mnt/ext1"
+            self.storage_root = "/data"
             self.mode = mode
 
     def fake_deploy_title(cfg, title_id, slug, title_dir, *, fast_update=False, **kwargs):
@@ -719,21 +719,22 @@ def test_workspace_no_duplicate_controls_smart_deploy_and_appimage_output_root(
     ws = GameWorkspaceWidget(offline_preview=True)
     try:
         ws.set_port(fefw)
-        assert ws._default_out_edit.text() == ""
-        assert "/tmp/.mount_" not in ws._default_out_edit.placeholderText()
+        assert ws._out_edit.text() == ""
+        assert "/tmp/.mount_" not in ws._out_edit.placeholderText()
         assert ws._resolved_out_root() == fake_home / "PS5RecompBuilds" / "fefw"
 
-        # 2. No duplicate eboot.bin Only checkbox or separate Deploy .ffpkg button
+        # 2. No duplicate eboot.bin Only checkbox, no Pre-compiled Shaders checkbox, no separate Deploy .ffpkg button
         assert not hasattr(ws, "_eboot_only_check")
+        assert not hasattr(ws, "_shaders_check")
         assert not hasattr(ws, "_deploy_ffpkg_btn")
         build_btn_texts = [b.text().lower() for b in ws._tab_pages["build"].findChildren(QPushButton)]
         assert not any("deploy .ffpkg" in t for t in build_btn_texts)
         assert any("eboot.bin" in t for t in build_btn_texts)
 
         # 3. Smart Deploy to PS5 (FTP) vs Send eboot.bin (Fast Update)
-        ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.50", port=2121))
+        ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.50", port=2121, storage_root="/data"))
         custom_out = tmp_path / "builds"
-        ws._default_out_edit.setText(str(custom_out))
+        ws._out_edit.setText(str(custom_out))
         app.processEvents()
 
         # Default (Pack .ffpkg unchecked) -> full folder deploy_title(fast_update=False)
@@ -755,6 +756,60 @@ def test_workspace_no_duplicate_controls_smart_deploy_and_appimage_output_root(
         ws._deploy_btn.click()
         _pump_until(lambda: len(ffpkg_calls) == 1 and not ws.is_busy())
         assert ffpkg_calls == [ffpkg_file]
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+
+def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
+    isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    import hub.game_workspace as gw
+    from hub.game_workspace import GameWorkspaceWidget
+    from hub.mods import GameBananaMod
+
+    totk = _catalog_port("totk")
+    gb_queries: list[tuple[int, str]] = []
+
+    def fake_fetch_mods_page(game_id: int, *, page: int = 1, search: str = "", **kwargs):
+        gb_queries.append((game_id, search))
+        return (
+            [GameBananaMod(mod_id=101, name="Linkle Mod", author="TestAuthor", downloads=4200)],
+            1,
+        )
+
+    fetched_urls: list[str] = []
+    downloaded_png = _make_cover_png(tmp_path / "fetched.png", (200, 50, 90, 255))
+
+    def fake_fetch_cover_from_url(url: str, port_id: str, **kwargs) -> Path:
+        fetched_urls.append(url)
+        return downloaded_png
+
+    monkeypatch.setattr(gw, "fetch_mods_page", fake_fetch_mods_page)
+    monkeypatch.setattr(gw, "fetch_cover_from_url", fake_fetch_cover_from_url)
+    monkeypatch.setattr(gw, "probe_runtime_status", lambda: None)
+
+    ws = GameWorkspaceWidget(offline_preview=False)
+    try:
+        ws.set_port(totk)
+        # Opening Mods tab MUST auto-fetch GameBanana mods immediately without clicking Search
+        assert ws.set_current_tab("mods") is True
+        _pump_until(lambda: len(gb_queries) == 1 and ws._gb_results_list.count() == 1 and not ws.is_busy())
+        assert gb_queries == [(7617, "")]
+        assert "Linkle Mod" in ws._gb_results_list.item(0).text()
+
+        # Artwork tab MUST allow fetching an internet cover image URL
+        assert ws.set_current_tab("artwork") is True
+        assert hasattr(ws, "_fetch_cover_btn")
+        ws._cover_path_edit.setText("https://assets.nintendo.com/image/upload/example_cover.png")
+        ws._fetch_cover_btn.click()
+        _pump_until(lambda: ws._cover_path_edit.text() == str(downloaded_png) and not ws.is_busy())
+        assert fetched_urls == ["https://assets.nintendo.com/image/upload/example_cover.png"]
+        assert ws._cover_path_edit.text() == str(downloaded_png)
+        assert not ws._preview_card_lbl.pixmap().isNull()
+        assert not ws._preview_icon_lbl.pixmap().isNull()
+        assert not ws._preview_hero_lbl.pixmap().isNull()
     finally:
         ws.shutdown_workers()
         ws.close()

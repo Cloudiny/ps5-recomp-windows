@@ -1254,7 +1254,8 @@ def test_runtime_probe_forwarded_to_workspace_and_no_double_preview_render(
             detail="WSL2 + Shared SDK Synced",
         )
         win._on_runtime_probed(st)
-        assert win._workspace._runtime_status_lbl.text() == "WSL2 + Shared SDK Synced"
+        assert win._wsl_btn.toolTip() == "WSL2 + Shared SDK Synced"
+        assert win._workspace._last_runtime_status is st
 
         fefw = next(p for p in win._filtered_ports if p.id == "fefw")
         win.open_port_workspace(fefw)
