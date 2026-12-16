@@ -531,6 +531,226 @@ def test_bridge_hub_supervisor_end_to_end_stages_caches_and_syncs(tmp_path: Path
     assert src_main.stat().st_mtime == 1_600_000_000
 
 
+# ---------------------------------------------------------------- stage state / review fixes
+def _build_payload(root_win: str, action: str = "build", game: str | None = None) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "title_dir": root_win + "\\PPSA99206-vulkan",
+        "shader_cache_dir": root_win + "\\shader_cache",
+        "out_ffpkg": root_win + "\\PPSA99206.ffpkg",
+    }
+    if game:
+        opts["game_dir"] = opts["game_input"] = game
+    return {"action": action, "cancel_file": "C:\\Temp\\hub\\cancel.flag", "options": opts}
+
+
+def _accel(payload: dict[str, Any], lines: list[str], free: int = 500 * GIB) -> wsl_accel.AccelContext:
+    return wsl_accel.accelerate_payload(
+        str(payload["action"]), payload, slug="fefw", distro=DISTRO,
+        emit=lambda p, m: lines.append(m), disk_usage=_free(free),
+    )
+
+
+def test_output_folder_switch_clears_stale_stage_but_keeps_work(fake_mnt: Path) -> None:
+    (fake_mnt / "d").mkdir()
+    (fake_mnt / "e").mkdir()
+    stage = wsl_accel.CACHE_ROOT / "staging" / "fefw"
+    lines: list[str] = []
+    ctx1 = _accel(_build_payload("D:\\out1"), lines)
+    assert ctx1.plan is not None
+    _mk(stage / "PPSA99206-vulkan" / "eboot.bin", b"ONE")
+    _mk(stage / "PPSA99206-vulkan" / "old_only.txt", b"stale")
+    _mk(stage / ".work-PPSA99206" / "a.o", b"obj")
+    assert wsl_accel.finish_staging(ctx1, emit=lambda p, m: lines.append(m))
+    assert (fake_mnt / "d" / "out1" / "PPSA99206-vulkan" / "old_only.txt").is_file()
+
+    lines.clear()
+    ctx2 = _accel(_build_payload("E:\\out2"), lines)
+    assert ctx2.plan is not None
+    assert any("clearing stale staged files" in m for m in lines)
+    assert not (stage / "PPSA99206-vulkan").exists()
+    assert (stage / ".work-PPSA99206" / "a.o").is_file()  # compile cache survives
+    _mk(stage / "PPSA99206-vulkan" / "eboot.bin", b"TWO")
+    assert wsl_accel.finish_staging(ctx2, emit=lambda p, m: lines.append(m))
+    out2 = fake_mnt / "e" / "out2" / "PPSA99206-vulkan"
+    assert (out2 / "eboot.bin").read_bytes() == b"TWO"
+    assert not (out2 / "old_only.txt").exists()
+    assert (fake_mnt / "d" / "out1" / "PPSA99206-vulkan" / "eboot.bin").read_bytes() == b"ONE"
+
+
+def test_staged_then_direct_then_ffpkg_falls_back_to_direct(fake_mnt: Path) -> None:
+    stage = wsl_accel.CACHE_ROOT / "staging" / "fefw"
+    lines: list[str] = []
+    ctx1 = _accel(_build_payload("F:\\out"), lines)
+    _mk(stage / "PPSA99206-vulkan" / "eboot.bin", b"STAGED")
+    assert wsl_accel.finish_staging(ctx1, emit=lambda p, m: None)
+    # A packaging run right after the staged build may use the stage.
+    assert _accel(_build_payload("F:\\out", "ffpkg"), []).plan is not None
+    wsl_accel.finish_staging(_accel(_build_payload("F:\\out"), []), emit=lambda p, m: None)
+
+    lines.clear()
+    direct = _accel(_build_payload("F:\\out"), lines, free=1 * GIB)  # forced direct build
+    assert direct.plan is None
+    assert wsl_accel.load_stage_state(stage)["mode"] == "direct"
+
+    lines.clear()
+    pack = _accel(_build_payload("F:\\out", "ffpkg"), lines)
+    assert pack.plan is None
+    assert pack.payload["options"]["title_dir"] == "F:\\out\\PPSA99206-vulkan"
+    assert [m for m in lines if m.startswith("[staging] ")] == [
+        "[staging] Building directly in F:\\out (the staged build is missing or out of date for this output folder)."
+    ]
+
+    # The next staged build clears the stale stage before building.
+    lines.clear()
+    assert _accel(_build_payload("F:\\out"), lines).plan is not None
+    assert any("clearing stale staged files" in m for m in lines)
+    assert not (stage / "PPSA99206-vulkan" / "eboot.bin").exists()
+
+
+def test_sync_keeps_newer_real_files_not_produced_by_this_build(fake_mnt: Path) -> None:
+    stage = wsl_accel.CACHE_ROOT / "staging" / "fefw"
+    real = fake_mnt / "f" / "out" / "PPSA99206-vulkan"
+    ctx1 = _accel(_build_payload("F:\\out"), [])
+    _mk(stage / "PPSA99206-vulkan" / "eboot.bin", b"OLD-EBOOT", 1_600_000_000)
+    _mk(stage / "PPSA99206-vulkan" / "param.json", b"{}", 1_600_000_000)
+    assert wsl_accel.finish_staging(ctx1, emit=lambda p, m: None)
+
+    future = __import__("time").time() + 100
+    _mk(real / "eboot.bin", b"USER-EDITED", future)  # changed outside the Hub after the sync
+    _mk(real / "param.json", b'{"user": 1}', future)
+
+    lines: list[str] = []
+    ctx2 = _accel(_build_payload("F:\\out"), lines)
+    assert ctx2.plan is not None and not any("clearing" in m for m in lines)
+    _mk(stage / "PPSA99206-vulkan" / "param.json", b'{"rebuilt": 1}')  # produced by this build
+    assert wsl_accel.finish_staging(ctx2, emit=lambda p, m: lines.append(m))
+    assert (real / "eboot.bin").read_bytes() == b"USER-EDITED"
+    assert "[sync] kept newer PPSA99206-vulkan/eboot.bin in F:\\out (changed outside this build)" in lines
+    assert (real / "param.json").read_bytes() == b'{"rebuilt": 1}'
+
+
+def test_staging_evicts_least_recently_used_other_ports(fake_mnt: Path) -> None:
+    base = wsl_accel.CACHE_ROOT / "staging"
+    for name, used in (("old-a", 1.0), ("recent-b", 2.0)):
+        wsl_accel.save_stage_state(base / name, {"real_root": "/x", "mode": "staged", "last_used": used})
+    lines: list[str] = []
+    assert _accel(_build_payload("F:\\out"), lines).plan is not None
+    assert sorted(p.name for p in base.iterdir()) == ["fefw", "recent-b"]
+    assert any(m.startswith("[staging] Evicted staged build cache for old-a") for m in lines)
+
+
+def test_dump_cache_is_not_used_for_ffpkg(fake_mnt: Path) -> None:
+    _mk(fake_mnt / "f" / "dump" / "exefs" / "main", b"M")
+    lines: list[str] = []
+    ctx = _accel(_build_payload("F:\\out", "ffpkg", game="F:\\dump"), lines)
+    assert not any(m.startswith("[cache]") for m in lines)
+    assert ctx.payload["options"]["game_dir"] == "F:\\dump"
+    assert not (wsl_accel.CACHE_ROOT / "dumps").exists()
+
+
+def test_empty_dirs_are_mirrored_by_sync_and_dump_cache(fake_mnt: Path, tmp_path: Path) -> None:
+    src = tmp_path / "stage"
+    (src / "T" / "sce_module").mkdir(parents=True)
+    _mk(src / "T" / "eboot.bin", b"E")
+    wsl_accel.sync_tree(src, tmp_path / "real", emit=lambda p, m: None, label="x")
+    assert (tmp_path / "real" / "T" / "sce_module").is_dir()
+
+    dump = fake_mnt / "f" / "dump"
+    (dump / "romfs" / "empty").mkdir(parents=True)
+    _mk(dump / "exefs" / "main", b"M")
+    res = wsl_accel.prepare_dump_cache([(dump, ".")], slug="fefw", emit=lambda p, m: None, disk_usage=_free(100 * GIB))
+    assert res is not None and (res["."] / "romfs" / "empty").is_dir()
+    # second run (nothing to copy) must not prune the mirrored empty dir
+    wsl_accel.prepare_dump_cache([(dump, ".")], slug="fefw", emit=lambda p, m: None, disk_usage=_free(100 * GIB))
+    assert (res["."] / "romfs" / "empty").is_dir()
+
+
+def test_windows_drive_paths_compare_case_insensitively(fake_mnt: Path) -> None:
+    opts = {"title_dir": "F:\\Out\\PPSA99206-vulkan", "out_ffpkg": "f:\\OUT\\PPSA99206.ffpkg"}
+    new, plan = wsl_accel.plan_output_staging(opts, None, slug="fefw", distro=DISTRO)
+    assert plan is not None
+    assert new["out_ffpkg"] == _unc(plan.stage_root / "PPSA99206.ffpkg")
+
+
+def test_finish_staging_sweeps_partial_copy_leftovers(fake_mnt: Path) -> None:
+    stage = wsl_accel.CACHE_ROOT / "staging" / "fefw"
+    real = fake_mnt / "f" / "out"
+    _mk(real / "PPSA99206-vulkan" / ".eboot.bin.hubsync-part", b"half")
+    ctx = _accel(_build_payload("F:\\out"), [])
+    _mk(stage / "PPSA99206-vulkan" / "eboot.bin", b"E")
+    assert wsl_accel.finish_staging(ctx, emit=lambda p, m: None)
+    assert not list(real.rglob("*.hubsync-part"))
+
+
+def _bridge_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WSL_DISTRO_NAME", DISTRO)
+    monkeypatch.delenv(wsl_accel.ACTIVE_ENV, raising=False)
+    monkeypatch.delenv(wsl_accel.RESULT_FILE_ENV, raising=False)
+    monkeypatch.setattr(wsl_accel, "_disk_usage", _free(500 * GIB))
+
+
+def _result_print(title: str) -> None:
+    print(wsl_entry_bridge.HUB_RESULT_PREFIX + json.dumps({"ok": True, "title_dir": title}), flush=True)
+
+
+def test_bridge_cancel_during_sync_reports_cancelled_without_result(
+    fake_mnt: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bridge_setup(monkeypatch)
+    stage = wsl_accel.CACHE_ROOT / "staging" / "fefw"
+
+    def fake_run(payload: dict[str, Any]) -> int:
+        _mk(stage / "PPSA99206-vulkan" / "eboot.bin", b"E")
+        _result_print(payload["options"]["title_dir"])
+        _mk(fake_mnt / "c" / "Temp" / "hub" / "cancel.flag", b"keep")  # user cancels during sync
+        return 0
+
+    rc = wsl_entry_bridge._run_accelerated("build", _build_payload("F:\\out"), fake_run, port_slug="fefw")
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 0
+    assert not any(ln.startswith("__HUB_RESULT__ ") for ln in out)
+    cancelled = [json.loads(ln[len("__HUB_CANCELLED__ "):]) for ln in out if ln.startswith("__HUB_CANCELLED__ ")]
+    assert cancelled and cancelled[0]["mode"] == "keep" and "WSL cache" in cancelled[0]["message"]
+    assert not (fake_mnt / "f" / "out" / "PPSA99206-vulkan" / "eboot.bin").exists()
+
+
+def test_bridge_failed_build_forwards_rewritten_result_without_sync(
+    fake_mnt: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bridge_setup(monkeypatch)
+
+    def fake_run(payload: dict[str, Any]) -> int:
+        _result_print(payload["options"]["title_dir"])
+        return 3
+
+    rc = wsl_entry_bridge._run_accelerated("build", _build_payload("F:\\out"), fake_run, port_slug="fefw")
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 3
+    results = [json.loads(ln[len("__HUB_RESULT__ "):]) for ln in out if ln.startswith("__HUB_RESULT__ ")]
+    assert results == [{"ok": True, "title_dir": "F:\\out\\PPSA99206-vulkan"}]
+    assert not any("[sync]" in ln for ln in out)
+    assert not (fake_mnt / "f" / "out").exists()
+
+
+def test_bridge_nested_child_writes_result_only_to_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result_file = tmp_path / "result.txt"
+    monkeypatch.setenv(wsl_accel.ACTIVE_ENV, "1")
+    monkeypatch.setenv(wsl_accel.RESULT_FILE_ENV, str(result_file))
+
+    def fake_run(payload: dict[str, Any]) -> int:
+        print("builder log line", flush=True)
+        _result_print("\\\\wsl.localhost\\X\\stage\\T")
+        return 0
+
+    assert wsl_entry_bridge._run_accelerated("build", {"options": {}}, fake_run, port_slug="x") == 0
+    out = capsys.readouterr().out
+    assert "builder log line" in out and "__HUB_RESULT__" not in out
+    assert result_file.read_text(encoding="utf-8").startswith("__HUB_RESULT__ ")
+    assert json.loads(result_file.read_text(encoding="utf-8")[len("__HUB_RESULT__ "):])["title_dir"].endswith("T")
+
+
 # ---------------------------------------------------------------- classifier
 def test_classifier_maps_sync_and_cache_tokens() -> None:
     assert classify_build_stage(90, "[sync] Copying build output to F:\\ftp\\dump\\out (10 files, 5.0 MiB)...") == 4
@@ -540,6 +760,17 @@ def test_classifier_maps_sync_and_cache_tokens() -> None:
     assert t.stage == 1
     t.update(90, "[sync] Copying build output to F:\\out (1 files, 1.0 MiB)...")
     assert t.stage == 4
+
+
+def test_classifier_staging_lines_never_jump_ahead() -> None:
+    msg = "[staging] Building directly in F:\\ftp\\deploy\\pack\\out (only 1.0 GiB free on the WSL disk)."
+    assert classify_build_stage(9, msg) == 1
+    t = BuildProgressTracker()
+    t.update(9, msg)
+    assert t.stage == 1
+    t.update(55, "Compiling eboot.bin with clang")
+    t.update(9, "[staging] Evicted staged build cache for ftp-deploy (keeping the most recent ports only).")
+    assert t.stage == 2  # stays put, never regresses or jumps to Deploy
 
 
 # ---------------------------------------------------------------- engine relocation
@@ -563,8 +794,16 @@ def win_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
     return state
 
 
-def _install_wsl(monkeypatch: pytest.MonkeyPatch, state: dict[str, Any], *, move_rc: int, move_out: str = "") -> None:
-    def fake_wsl(*args: Any, timeout: int = 120) -> _Proc:
+def _install_wsl(
+    monkeypatch: pytest.MonkeyPatch,
+    state: dict[str, Any],
+    *,
+    move_rc: int,
+    move_out: str = "",
+    export_fails: bool = False,
+    import_fails_at: Path | None = None,
+) -> None:
+    def fake_wsl(*args: Any, timeout: int = 120, timeout_msg: str | None = None) -> _Proc:
         a = [str(x) for x in args]
         state["calls"].append(a)
         if a[:1] == ["--manage"] and "--move" in a:
@@ -572,9 +811,11 @@ def _install_wsl(monkeypatch: pytest.MonkeyPatch, state: dict[str, Any], *, move
                 state["base"] = Path(a[3])
             return _Proc(move_rc, move_out)
         if a[:1] == ["--export"]:
-            Path(a[2]).write_bytes(b"tar")
-            return _Proc(0)
+            Path(a[2]).write_bytes(b"partial" if export_fails else b"tar")
+            return _Proc(1, "Export failed: disk full") if export_fails else _Proc(0)
         if a[:1] == ["--import"]:
+            if import_fails_at is not None and a[2] == str(import_fails_at):
+                return _Proc(1, "Import failed")
             state["base"] = Path(a[2])
             return _Proc(0)
         if "/bin/cat" in a:
@@ -601,7 +842,8 @@ def test_move_wsl_distro_uses_manage_move(
     assert new == target
     cmds = win_runtime["calls"]
     assert cmds[0] == ["--terminate", wsl_runtime.DISTRO]
-    assert cmds[1] == ["--manage", wsl_runtime.DISTRO, "--move", str(target)]
+    assert cmds[1] == ["--terminate", wsl_runtime.DISTRO]  # re-terminated right before the move
+    assert cmds[2] == ["--manage", wsl_runtime.DISTRO, "--move", str(target)]
     assert not any(c[:1] in (["--export"], ["--unregister"], ["--import"]) for c in cmds)
     assert any("/bin/cat" in c for c in cmds)  # verified marker
     assert msgs
@@ -630,6 +872,47 @@ def test_move_wsl_distro_genuine_move_failure_never_unregisters(
     with pytest.raises(RuntimeError, match="failed"):
         wsl_runtime.move_wsl_distro(tmp_path / "ssd" / "engine", None, build_running=False)
     assert not any(c[0] in ("--export", "--unregister", "--import") for c in win_runtime["calls"])
+
+
+_UNSUPPORTED = "Invalid command line argument: --manage\nUsage: wsl.exe"
+
+
+def test_move_wsl_distro_fallback_requires_twice_the_disk(
+    tmp_path: Path, win_runtime: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (win_runtime["base"] / "ext4.vhdx").unlink()
+    monkeypatch.setattr(wsl_runtime, "wsl_disk_usage", lambda distro=wsl_runtime.DISTRO: 20 * GIB)
+    monkeypatch.setattr(wsl_runtime.shutil, "disk_usage", lambda p: (100 * GIB, 0, 40 * GIB))  # >30, <50
+    _install_wsl(monkeypatch, win_runtime, move_rc=1, move_out=_UNSUPPORTED)
+    with pytest.raises(RuntimeError, match="2x engine disk"):
+        wsl_runtime.move_wsl_distro(tmp_path / "ssd" / "engine", None, build_running=False)
+    assert not any(c[0] in ("--export", "--unregister", "--import") for c in win_runtime["calls"])
+
+
+def test_move_wsl_distro_export_failure_removes_partial_archive_and_never_unregisters(
+    tmp_path: Path, win_runtime: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_wsl(monkeypatch, win_runtime, move_rc=1, move_out=_UNSUPPORTED, export_fails=True)
+    target = tmp_path / "ssd" / "engine"
+    with pytest.raises(RuntimeError, match="Exporting the build engine failed"):
+        wsl_runtime.move_wsl_distro(target, None, build_running=False)
+    assert not list(target.glob("*.tar"))
+    assert not any(c[0] in ("--unregister", "--import") for c in win_runtime["calls"])
+
+
+def test_move_wsl_distro_import_failure_restores_old_location(
+    tmp_path: Path, win_runtime: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "ssd" / "engine"
+    old = win_runtime["base"]
+    _install_wsl(monkeypatch, win_runtime, move_rc=1, move_out=_UNSUPPORTED, import_fails_at=target)
+    with pytest.raises(RuntimeError, match="restored at its previous location"):
+        wsl_runtime.move_wsl_distro(target, None, build_running=False)
+    imports = [c for c in win_runtime["calls"] if c[0] == "--import"]
+    assert [c[2] for c in imports] == [str(target), str(old)]
+    assert imports[1][3] == imports[0][3]  # restored from the same export archive
+    assert win_runtime["base"] == old and win_runtime["uid_set"] == 1000
+    assert Path(imports[0][3]).is_file()  # archive kept as a backup after a failed move
 
 
 def test_move_wsl_distro_refuses_insufficient_space_and_running_build(

@@ -99,6 +99,10 @@ def classify_build_stage(pct: int, message: str) -> int:
     lower = (message or "").lower()
 
     # Hub WSL acceleration lines carry user paths (which may contain any token), so match first.
+    # "[staging]" lines are preparation notes emitted right after the dump cache: map them to
+    # Dump (1) so a path containing "ftp"/"deploy"/"pack" can never jump the badge ahead.
+    if "[staging]" in lower:
+        return 1
     if "[sync]" in lower:
         return 4
     if "[cache]" in lower:

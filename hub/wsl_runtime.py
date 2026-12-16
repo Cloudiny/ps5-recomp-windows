@@ -116,7 +116,7 @@ def resolve_bundled_sdk(base_root: Path | None = None) -> tuple[Path, Path]:
     return root / "project" / SDK_ARCHIVE, root / "project" / f"{SDK_ARCHIVE}.sha256"
 
 
-def _wsl(*args: Any, timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
+def _wsl(*args: Any, timeout: int = 120, timeout_msg: str | None = None) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
             ["wsl.exe", *map(str, args)],
@@ -133,13 +133,16 @@ def _wsl(*args: Any, timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            "WSL2 did not respond in time. Verify Windows virtualization is enabled; "
-            "no personal WSL distributions were modified."
+            timeout_msg
+            or (
+                "WSL2 did not respond in time. Verify Windows virtualization is enabled; "
+                "no personal WSL distributions were modified."
+            )
         ) from exc
 
 
-def _checked(*args: Any, timeout: int = 120) -> str:
-    proc = _wsl(*args, timeout=timeout)
+def _checked(*args: Any, timeout: int = 120, timeout_msg: str | None = None) -> str:
+    proc = _wsl(*args, timeout=timeout, timeout_msg=timeout_msg)
     if proc.returncode:
         out = decode_wsl(proc.stdout)
         err = decode_wsl(proc.stderr)
@@ -631,7 +634,12 @@ def move_wsl_distro(
 
     Tries ``wsl --manage <distro> --move``; on WSL builds without it, falls back to
     export -> unregister -> import (the export archive is kept until the new location
-    is verified, and is re-imported at the old location if anything fails).
+    is verified, and is re-imported at the old location if anything fails). The fallback
+    needs room for the archive too (about 2x the disk size + 10 GiB).
+
+    Limitation: "--move is unsupported" is detected from WSL's English messages; on a
+    localized WSL an unsupported option is reported as a normal move failure (nothing is
+    unregistered).
     """
     if not _is_windows():
         raise NotImplementedError("Moving the build engine is only available on Windows.")
@@ -665,8 +673,13 @@ def move_wsl_distro(
     report(5, f"Stopping the build engine ({distro})...")
     _wsl("--terminate", distro, timeout=120)
 
+    slow_msg = (
+        "Moving the build engine took longer than 4 hours and was stopped waiting. "
+        "Check the target drive, then reopen Build Engine Location."
+    )
     report(10, f"Moving the build engine to {target}...")
-    moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600)
+    _wsl("--terminate", distro, timeout=120)  # again, right before the move (a probe may have woken it)
+    moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600, timeout_msg=slow_msg)
     if moved.returncode == 0:
         report(90, "Verifying the build engine at its new location...")
         if not _verify_engine(distro):
@@ -678,19 +691,35 @@ def move_wsl_distro(
     if not _MOVE_UNSUPPORTED_RE.search(detail):
         raise RuntimeError(f"Moving the build engine failed (rc={moved.returncode}): {detail}")
 
-    # Fallback for WSL versions without `--manage --move`.
+    # Fallback for WSL versions without `--manage --move`: the export archive and the new disk
+    # coexist on the target drive, so require room for both.
+    fallback_needed = 2 * vhdx_size + _MOVE_FREE_MARGIN
+    free = int(shutil.disk_usage(_existing_ancestor(target))[2])
+    if free < fallback_needed:
+        raise RuntimeError(
+            f"This WSL version cannot move disks directly and needs {fallback_needed / 1024**3:.1f} GiB "
+            f"(2x engine disk + 10 GiB) on {target.anchor or target}; only {free / 1024**3:.1f} GiB free "
+            "space available. Nothing was changed. Update WSL (wsl --update) or free up space."
+        )
     target.mkdir(parents=True, exist_ok=True)
     archive = target / f"{distro}-export.tar"
     report(15, "This WSL version cannot move disks directly; exporting the build engine (this can take a while)...")
-    _checked("--export", distro, archive, timeout=4 * 3600)
-    if not archive.is_file() or archive.stat().st_size == 0:
-        raise RuntimeError("Exporting the build engine failed; nothing was changed.")
+    try:
+        _checked("--export", distro, archive, timeout=4 * 3600, timeout_msg=slow_msg)
+        if not archive.is_file() or archive.stat().st_size == 0:
+            raise RuntimeError("the export archive is empty")
+    except Exception as exc:
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"Exporting the build engine failed ({exc}); nothing was changed.") from exc
 
     report(55, "Unregistering the build engine at the old location...")
     _checked("--unregister", distro, timeout=600)
     report(65, f"Importing the build engine at {target}...")
     try:
-        _checked("--import", distro, target, archive, "--version", "2", timeout=4 * 3600)
+        _checked("--import", distro, target, archive, "--version", "2", timeout=4 * 3600, timeout_msg=slow_msg)
         uid = int(_checked("-d", distro, "-u", "root", "--exec", "id", "-u", WSL_USER).strip())
         _set_default_uid(uid, distro)
         if not _verify_engine(distro):
@@ -700,7 +729,7 @@ def move_wsl_distro(
         restored = False
         try:
             _wsl("--unregister", distro, timeout=600)
-            _checked("--import", distro, current, archive, "--version", "2", timeout=4 * 3600)
+            _checked("--import", distro, current, archive, "--version", "2", timeout=4 * 3600, timeout_msg=slow_msg)
             uid = int(_checked("-d", distro, "-u", "root", "--exec", "id", "-u", WSL_USER).strip())
             _set_default_uid(uid, distro)
             restored = _verify_engine(distro)

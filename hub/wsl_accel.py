@@ -13,6 +13,9 @@ Runs inside the Hub's WSL distro (stdlib only). Two independent accelerations:
   re-copied). The source dump is only ever opened for reading.
 
 Never used by the native Linux Hub (``hub_linux`` bridge modes).
+
+Limitations: symlinked directories inside the output or dump are not followed (symlinked
+files are copied as regular files).
 """
 
 from __future__ import annotations
@@ -40,12 +43,14 @@ DUMP_FREE_MARGIN = 20 * GIB
 STAGING_MIN_FREE = 20 * GIB
 COPY_BUF = 8 * MIB
 _CANCEL_EVERY_CHUNKS = 32
-_MTIME_TOLERANCE_S = 1.0
+_MTIME_TOLERANCE_S = 2.0  # FAT32/exFAT store mtimes with 2 s resolution
 
 OUTPUT_KEYS: tuple[str, ...] = ("title_dir", "shader_cache_dir", "shaders_dir", "out_ffpkg", "ffpkg_out")
 OUTPUT_FLAGS: tuple[str, ...] = ("--out",)
 DUMP_FLAGS: tuple[str, ...] = ("--exefs", "--romfs")
-SYNC_EXCLUDES: tuple[str, ...] = (".work-*", ".build-session.json", "*.hubsync-part")
+STAGE_STATE_NAME = ".hub-stage.json"
+MAX_OTHER_STAGES = 1  # keep the current port's stage + 1 most recently used other port
+SYNC_EXCLUDES: tuple[str, ...] = (".work-*", ".build-session.json", "*.hubsync-part", STAGE_STATE_NAME)
 
 Emit = Callable[[int, str], None]
 CancelCheck = Callable[[], bool]
@@ -95,12 +100,19 @@ def is_drvfs_path(raw: Any) -> bool:
 
 
 def _relative_to(linux_path: str | None, root: Path) -> PurePosixPath | None:
+    """Relative path of *linux_path* under *root* (case-insensitive for Windows drive paths)."""
     if linux_path is None:
         return None
+    path, base = PurePosixPath(linux_path), PurePosixPath(str(root))
     try:
-        return PurePosixPath(linux_path).relative_to(PurePosixPath(str(root)))
+        return path.relative_to(base)
     except ValueError:
+        pass
+    if not (is_drvfs_path(str(base)) and is_drvfs_path(str(path))) or len(path.parts) < len(base.parts):
         return None
+    if all(a.casefold() == b.casefold() for a, b in zip(path.parts, base.parts)):
+        return PurePosixPath(*path.parts[len(base.parts) :])
+    return None
 
 
 def wsl_unc(linux_path: Path | str, distro: str) -> str:
@@ -181,12 +193,18 @@ def _walk_files(
     *,
     excludes: tuple[str, ...] = (),
     skip_dirs: frozenset[str] = frozenset(),
+    dirs_out: list[PurePosixPath] | None = None,
 ) -> list[tuple[PurePosixPath, Path, os.stat_result]]:
+    """Files under *root* (symlinked directories are listed but not followed)."""
     out: list[tuple[PurePosixPath, Path, os.stat_result]] = []
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = sorted(
             d for d in dirs if not _excluded(d, excludes) and os.path.join(dirpath, d) not in skip_dirs
         )
+        if dirs_out is not None:
+            for d in dirs:
+                if not os.path.islink(os.path.join(dirpath, d)):
+                    dirs_out.append(PurePosixPath((Path(dirpath) / d).relative_to(root).as_posix()))
         for name in sorted(files):
             if _excluded(name, excludes):
                 continue
@@ -204,6 +222,7 @@ class SyncStats:
     total: int = 0
     copied: int = 0
     skipped: int = 0
+    kept_newer: int = 0
     bytes_copied: int = 0
     cancelled: bool = False
 
@@ -216,11 +235,19 @@ def sync_tree(
     label: str,
     cancel_check: CancelCheck | None = None,
     excludes: tuple[str, ...] = SYNC_EXCLUDES,
+    keep_newer_than: float | None = None,
+    built_since: float | None = None,
 ) -> SyncStats:
-    """Incrementally mirror *src* into *dst* (skip same size+mtime, never delete in *dst*)."""
+    """Incrementally mirror *src* into *dst* (skip same size+mtime, never delete in *dst*).
+
+    With *keep_newer_than* (time of the last successful sync), a destination file modified
+    after that time is never overwritten by a staged file that this build did not produce
+    (staged mtime older than *built_since*).
+    """
     stats = SyncStats()
     pending: list[tuple[PurePosixPath, Path, os.stat_result]] = []
-    for rel, full, st in _walk_files(src, excludes=excludes):
+    src_dirs: list[PurePosixPath] = []
+    for rel, full, st in _walk_files(src, excludes=excludes, dirs_out=src_dirs):
         stats.total += 1
         target = dst / rel
         try:
@@ -228,9 +255,19 @@ def sync_tree(
             if dst_st.st_size == st.st_size and abs(dst_st.st_mtime - st.st_mtime) <= _MTIME_TOLERANCE_S:
                 stats.skipped += 1
                 continue
+            if (
+                keep_newer_than is not None
+                and dst_st.st_mtime > keep_newer_than + _MTIME_TOLERANCE_S
+                and (built_since is None or st.st_mtime < built_since - _MTIME_TOLERANCE_S)
+            ):
+                stats.kept_newer += 1
+                emit(86, f"[sync] kept newer {rel} in {label} (changed outside this build)")
+                continue
         except OSError:
             pass
         pending.append((rel, full, st))
+    for rel_dir in src_dirs:
+        (dst / rel_dir).mkdir(parents=True, exist_ok=True)
 
     total_bytes = sum(st.st_size for _r, _f, st in pending)
     if not pending:
@@ -259,7 +296,8 @@ def sync_tree(
         emit(95, f"[sync] Cancelled after {stats.copied} of {len(pending)} files.")
         return stats
 
-    emit(95, f"[sync] Done: {stats.copied} copied, {stats.skipped} unchanged -> {label}")
+    kept = f", {stats.kept_newer} newer kept" if stats.kept_newer else ""
+    emit(95, f"[sync] Done: {stats.copied} copied, {stats.skipped} unchanged{kept} -> {label}")
     return stats
 
 
@@ -273,6 +311,8 @@ class StagingPlan:
     stage_root: Path
     distro: str
     windows_style: bool
+    synced_at: float = 0.0
+    build_started: float = 0.0
 
     def ref(self, linux_path: Path) -> str:
         return wsl_unc(linux_path, self.distro)
@@ -285,6 +325,72 @@ class StagingPlan:
             return self.user_root
         sep = "\\" if self.windows_style else "/"
         return self.user_root.rstrip("\\/") + sep + sep.join(rel.parts)
+
+
+# Stage state (``<stage_root>/.hub-stage.json``): which real output folder the stage mirrors,
+# the time of the last successful sync and whether a direct (non-staged) build ran since.
+def load_stage_state(stage_root: Path) -> dict[str, Any]:
+    return _load_manifest(stage_root / STAGE_STATE_NAME)
+
+
+def save_stage_state(stage_root: Path, state: dict[str, Any]) -> None:
+    stage_root.mkdir(parents=True, exist_ok=True)
+    _write_manifest(stage_root / STAGE_STATE_NAME, state)
+
+
+def mark_direct_build(slug: str) -> None:
+    """Record that output was written directly (not via the stage) so the stage is stale."""
+    stage_root = CACHE_ROOT / "staging" / safe_slug(slug)
+    state = load_stage_state(stage_root)
+    if state:
+        state["mode"] = "direct"
+        save_stage_state(stage_root, state)
+
+
+def _clear_stage(stage_root: Path) -> None:
+    """Remove everything in the stage except ``.work-*`` caches and the state file."""
+    for child in stage_root.iterdir():
+        if child.name.startswith(".work-") or child.name == STAGE_STATE_NAME:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def _stage_has_output(stage_root: Path) -> bool:
+    if not stage_root.is_dir():
+        return False
+    return any(not c.name.startswith(".work-") and c.name != STAGE_STATE_NAME for c in stage_root.iterdir())
+
+
+def _evict_old_stages(current: Path, emit: Emit) -> None:
+    """Keep the current port's stage plus the most recently used other one."""
+    base = current.parent
+    if not base.is_dir():
+        return
+
+    def last_used(d: Path) -> float:
+        state = load_stage_state(d)
+        try:
+            return float(state.get("last_used") or d.stat().st_mtime)
+        except (OSError, TypeError, ValueError):
+            return 0.0
+
+    others = sorted((d for d in base.iterdir() if d.is_dir() and d != current), key=last_used, reverse=True)
+    for d in others[MAX_OTHER_STAGES:]:
+        emit(9, f"[staging] Evicted staged build cache for {d.name} (keeping the most recent ports only).")
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _sweep_partial_copies(root: Path) -> None:
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            if name.startswith(".") and name.endswith(".hubsync-part"):
+                try:
+                    os.unlink(os.path.join(dirpath, name))
+                except OSError:
+                    pass
 
 
 def _cli_flag_value(cli: list[str] | None, flag: str) -> str | None:
@@ -434,12 +540,17 @@ def prepare_dump_cache(
     skip = frozenset(str(p) for p in skip_dirs)
 
     files: dict[str, tuple[Path, os.stat_result]] = {}
+    src_dirs: set[str] = set()
     for src, rel in entries:
         if src.is_file():
             files[str(PurePosixPath(rel))] = (src, src.stat())
         elif src.is_dir():
-            for sub, full, st in _walk_files(src, skip_dirs=skip):
+            sub_dirs: list[PurePosixPath] = []
+            if rel != ".":
+                src_dirs.add(str(PurePosixPath(rel)))
+            for sub, full, st in _walk_files(src, skip_dirs=skip, dirs_out=sub_dirs):
                 files[str(PurePosixPath(rel) / sub)] = (full, st)
+            src_dirs.update(str(PurePosixPath(rel) / d) for d in sub_dirs)
         else:
             emit(6, f"[cache] Game dump not found ({src}); reading it directly.")
             return None
@@ -496,8 +607,11 @@ def prepare_dump_cache(
             full.unlink()
             removed += 1
     for dirpath, _dirs, _files in sorted(os.walk(cache), key=lambda t: len(t[0]), reverse=True):
-        if dirpath != str(cache) and not os.listdir(dirpath):
+        rel_dir = Path(dirpath).relative_to(cache).as_posix()
+        if dirpath != str(cache) and rel_dir not in src_dirs and not os.listdir(dirpath):
             os.rmdir(dirpath)
+    for rel_dir in src_dirs:  # mirror empty source directories too
+        (cache / rel_dir).mkdir(parents=True, exist_ok=True)
 
     valid = {r: [files[r][1].st_size, files[r][1].st_mtime_ns] for r in files if r not in set(to_copy)}
 
@@ -616,6 +730,11 @@ def accelerate_payload(
 ) -> AccelContext:
     """Return a copy of the bridge payload with dump cache + output staging applied when useful."""
     if action not in ("build", "ffpkg"):
+        if action == "artwork":
+            opts = payload.get("options") if isinstance(payload.get("options"), dict) else payload
+            root_raw = output_root_raw(opts, None)
+            if root_raw and is_drvfs_path(root_raw):
+                mark_direct_build(slug)  # artwork writes straight into the real output folder
         return AccelContext(payload=payload)
     disk_usage = disk_usage or _disk_usage
     new_payload = copy.deepcopy(payload)
@@ -627,8 +746,8 @@ def accelerate_payload(
     cancel_lp = to_linux_path(new_payload.get("cancel_file")) if new_payload.get("cancel_file") else None
     ctx = AccelContext(payload=new_payload, cancel_path=Path(cancel_lp) if cancel_lp else None)
 
-    # 1. Dump read cache (stage 1 "Dump").
-    entries = _dump_entries(options, cli)
+    # 1. Dump read cache (stage 1 "Dump"); packaging-only runs never need it.
+    entries = _dump_entries(options, cli) if action == "build" else []
     if entries:
         if not distro:
             emit(6, "[cache] WSL distribution name unknown; reading the game dump directly.")
@@ -664,12 +783,39 @@ def accelerate_payload(
             raise StagingUnavailable(
                 f"only {free / GIB:.1f} GiB free on the WSL disk, {STAGING_MIN_FREE / GIB:.0f} GiB needed"
             )
+        state = load_stage_state(plan.stage_root)
+        same_root = state.get("real_root") == str(plan.real_root)
+        current = same_root and state.get("mode") in ("staged", "building")
         if action == "ffpkg":
             title_rel = _relative_to(to_linux_path(options.get("title_dir")), plan.real_root)
+            if not (same_root and state.get("mode") == "staged"):
+                raise StagingUnavailable("the staged build is missing or out of date for this output folder")
             if title_rel is not None and not (plan.stage_root / title_rel / "eboot.bin").is_file():
                 raise StagingUnavailable("no staged build to package yet")
-        plan.stage_root.mkdir(parents=True, exist_ok=True)
+        if not current and _stage_has_output(plan.stage_root):
+            emit(
+                9,
+                "[staging] Output folder changed or a direct build ran since the last staged build; "
+                "clearing stale staged files (compile caches kept).",
+            )
+            _clear_stage(plan.stage_root)
+        now = time.time()
+        plan.synced_at = float(state.get("synced_at") or 0.0) if same_root else 0.0
+        plan.build_started = now
+        save_stage_state(
+            plan.stage_root,
+            {
+                "version": 1,
+                "real_root": str(plan.real_root),
+                "mode": "building",
+                "synced_at": plan.synced_at,
+                "build_started": now,
+                "last_used": now,
+            },
+        )
+        _evict_old_stages(plan.stage_root, emit)
     except (StagingUnavailable, OSError) as exc:
+        mark_direct_build(slug)
         emit(9, f"[staging] Building directly in {root_raw} ({exc}).")
         return ctx
 
@@ -691,14 +837,32 @@ def accelerate_payload(
 
 def finish_staging(ctx: AccelContext, *, emit: Emit) -> bool:
     """Sync the staged output back to the user's output folder. False if cancelled."""
-    if ctx.plan is None:
+    plan = ctx.plan
+    if plan is None:
         return True
-    ctx.plan.real_root.mkdir(parents=True, exist_ok=True)
+    plan.real_root.mkdir(parents=True, exist_ok=True)
+    _sweep_partial_copies(plan.real_root)
     stats = sync_tree(
-        ctx.plan.stage_root,
-        ctx.plan.real_root,
+        plan.stage_root,
+        plan.real_root,
         emit=emit,
-        label=ctx.plan.user_root,
+        label=plan.user_root,
         cancel_check=ctx.cancel_requested,
+        keep_newer_than=plan.synced_at,
+        built_since=plan.build_started,
     )
-    return not stats.cancelled
+    if stats.cancelled:
+        return False
+    now = time.time()
+    save_stage_state(
+        plan.stage_root,
+        {
+            "version": 1,
+            "real_root": str(plan.real_root),
+            "mode": "staged",
+            "synced_at": now,
+            "build_started": plan.build_started,
+            "last_used": now,
+        },
+    )
+    return True

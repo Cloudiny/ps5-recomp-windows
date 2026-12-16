@@ -244,10 +244,17 @@ class EngineLocationDialog(QDialog):
             self._move_btn.setEnabled(False)
             return
         needed = size + 10 * 1024**3
-        enough = int(info["free"]) >= needed
+        fallback_needed = 2 * size + 10 * 1024**3
+        free = int(info["free"])
+        enough = free >= needed
+        if not enough:
+            note = " — not enough free space"
+        elif free < fallback_needed:
+            note = f" — older WSL versions need {_fmt_bytes(fallback_needed)} (run wsl --update first)"
+        else:
+            note = ""
         self._target_info.setText(
-            f"{info['root']} · {info['type']} · {_fmt_bytes(info['free'])} free "
-            f"(needs {_fmt_bytes(needed)})" + ("" if enough else " — not enough free space")
+            f"{info['root']} · {info['type']} · {_fmt_bytes(free)} free (needs {_fmt_bytes(needed)}){note}"
         )
         self._move_btn.setEnabled(enough and self._worker is None)
 
