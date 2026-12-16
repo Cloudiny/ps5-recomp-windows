@@ -1705,6 +1705,11 @@ class VideoPreviewWidget(QWidget):
         p.end()
 
 
+def engine_location_supported() -> bool:
+    """The build engine is a relocatable WSL2 disk only on Windows."""
+    return sys.platform == "win32"
+
+
 class PS5RecompHubWindow(QMainWindow):
     """Main Window for Cloudiny PS5RecompHub (Universal Windows Runner)."""
 
@@ -1849,6 +1854,19 @@ class PS5RecompHubWindow(QMainWindow):
             "  background: rgba(28, 40, 66, 230); border-color: rgba(245,197,66,145); color: #ffffff;"
             "}"
         )
+        # "⋮" overflow menu (Windows only: the build engine lives in a WSL2 disk there).
+        self._menu_btn = QPushButton("⋮")
+        self._menu_btn.setFixedSize(34, 32)
+        self._menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._menu_btn.setStyleSheet(icon_pill_css + "QPushButton::menu-indicator { image: none; width: 0px; }")
+        self._menu_btn.setToolTip("More options")
+        self._overflow_menu = QMenu(self)
+        self._engine_location_action = self._overflow_menu.addAction("Build Engine Location...")
+        self._engine_location_action.triggered.connect(self._open_engine_location)
+        self._menu_btn.setMenu(self._overflow_menu)
+        self._menu_btn.setVisible(engine_location_supported())
+        top.addWidget(self._menu_btn)
+
         self._fullscreen_btn = QPushButton("⛶")
         self._fullscreen_btn.setFixedSize(34, 32)
         self._fullscreen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2566,6 +2584,21 @@ class PS5RecompHubWindow(QMainWindow):
         worker.failed.connect(lambda err: self._on_launch_error(None, err))
         self._active_worker = worker
         worker.start()
+
+    def _engine_build_running(self) -> bool:
+        if self._workspace.is_write_busy():
+            return True
+        return self._active_worker is not None and self._active_worker.isRunning()
+
+    def _open_engine_location(self) -> None:
+        """Show the Windows-only "Build Engine Location..." dialog (move the WSL disk)."""
+        if not engine_location_supported():
+            return
+        from hub.engine_location import EngineLocationDialog
+
+        dlg = EngineLocationDialog(self, is_build_running=self._engine_build_running)
+        dlg.exec()
+        self._on_runtime_prepared(self._status_label.text())
 
     def _on_runtime_prepared(self, msg: str) -> None:
         self._status_label.setText(msg)
