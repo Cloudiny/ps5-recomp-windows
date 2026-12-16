@@ -40,6 +40,31 @@ def hub_root() -> Path:
     return HUB_ROOT
 
 
+def is_ephemeral_mount_path(path: Path | str) -> bool:
+    """Return True if *path* lies inside a read-only AppImage FUSE mount (/tmp/.mount_*)."""
+    raw = str(path or "").replace("\\", "/")
+    return raw.startswith("/tmp/.mount_") or "/.mount_" in raw
+
+
+def default_output_root() -> Path:
+    """Return a writable default parent directory for PS5 build outputs.
+
+    Inside a Linux AppImage (``APPIMAGE`` set or ``/tmp/.mount_*`` hub root) or
+    when ``hub_root() / "out"`` is not writable, uses ``~/PS5RecompBuilds`` so
+    outputs never point at a read-only ephemeral FUSE mount.
+    """
+    home_builds = Path.home() / "PS5RecompBuilds"
+    root = hub_root()
+    if os.environ.get("APPIMAGE") or is_ephemeral_mount_path(root):
+        return home_builds
+    candidate = root / "out"
+    if candidate.exists():
+        return candidate if os.access(candidate, os.W_OK) else home_builds
+    if root.exists() and os.access(root, os.W_OK):
+        return candidate
+    return home_builds
+
+
 def data_home() -> Path:
     """Return writable per-user app data folder (%LOCALAPPDATA%\\PS5RecompHub on Windows)."""
     if os.name == "nt":

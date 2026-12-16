@@ -41,7 +41,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import data_home, hub_root
+from hub import data_home, default_output_root, hub_root, is_ephemeral_mount_path
 from hub.artwork import (
     CoverFrameOptions,
     apply_port_cover,
@@ -384,7 +384,7 @@ class GameWorkspaceWidget(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(10)
 
-        paths_box = QGroupBox("Decrypted Game Dump && Output Paths", page)
+        paths_box = QGroupBox("Decrypted Game Dump", page)
         p_grid = QGridLayout(paths_box)
         p_grid.setSpacing(8)
 
@@ -400,14 +400,18 @@ class GameWorkspaceWidget(QWidget):
         p_grid.addWidget(self._dump_dir_btn, 0, 2)
         p_grid.addWidget(self._dump_nup_btn, 0, 3)
 
-        p_grid.addWidget(QLabel("Output Folder:", paths_box), 1, 0)
-        self._out_edit = QLineEdit(paths_box)
-        self._out_edit.setPlaceholderText("Build output folder (defaults to hub/out/<port_id>)...")
-        self._out_edit.textChanged.connect(self._persist_port_paths)
-        p_grid.addWidget(self._out_edit, 1, 1)
-        self._out_btn = QPushButton("Browse Folder...", paths_box)
-        self._out_btn.clicked.connect(self._browse_out_dir)
-        p_grid.addWidget(self._out_btn, 1, 2, 1, 2)
+        p_grid.addWidget(QLabel("Build Output:", paths_box), 1, 0)
+        self._out_summary_lbl = QLabel(str(default_output_root()), paths_box)
+        self._out_summary_lbl.setStyleSheet(
+            "color: #9eb3d2; font-size: 11.5px; padding: 3px 6px;"
+            "background: rgba(12, 18, 32, 160); border: 1px solid rgba(255, 255, 255, 18); border-radius: 7px;"
+        )
+        self._out_summary_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        p_grid.addWidget(self._out_summary_lbl, 1, 1)
+        self._change_out_btn = QPushButton("Change in Settings", paths_box)
+        self._change_out_btn.setToolTip("Open Settings to change the global Output Folder for all ports.")
+        self._change_out_btn.clicked.connect(self._open_output_settings)
+        p_grid.addWidget(self._change_out_btn, 1, 2, 1, 2)
 
         lay.addWidget(paths_box)
 
@@ -436,16 +440,16 @@ class GameWorkspaceWidget(QWidget):
         self._prompts_check.setChecked(True)
         self._shaders_check = QCheckBox("Pre-compiled Shaders", opts_box)
         self._shaders_check.setChecked(True)
-        self._ffpkg_check = QCheckBox("Pack .ffpkg", opts_box)
-        self._eboot_only_check = QCheckBox("eboot.bin Only", opts_box)
+        self._ffpkg_check = QCheckBox("Pack .ffpkg (Single File)", opts_box)
+        self._ffpkg_check.setToolTip("Package the PS5 build into a single .ffpkg image instead of a loose title folder.")
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
+        self._auto_deploy_check.setToolTip("Automatically upload the completed build to your configured PS5 over FTP.")
 
         o_grid.addWidget(self._hud_check, 1, 0, 1, 2)
         o_grid.addWidget(self._prompts_check, 1, 2, 1, 2)
         o_grid.addWidget(self._shaders_check, 1, 4, 1, 2)
         o_grid.addWidget(self._ffpkg_check, 2, 0, 1, 2)
-        o_grid.addWidget(self._eboot_only_check, 2, 2, 1, 2)
-        o_grid.addWidget(self._auto_deploy_check, 2, 4, 1, 2)
+        o_grid.addWidget(self._auto_deploy_check, 2, 2, 1, 4)
 
         lay.addWidget(opts_box)
 
@@ -469,17 +473,21 @@ class GameWorkspaceWidget(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self._build_btn = QPushButton("Build PS5", page)
+        self._build_btn.setToolTip("Build the PS5 port from your decrypted game dump.")
         self._build_btn.clicked.connect(lambda: self._start_build("build"))
         self._deploy_btn = QPushButton("Deploy to PS5 (FTP)", page)
-        self._deploy_btn.clicked.connect(lambda: self._start_deploy_title(fast_update=False))
-        self._fast_update_btn = QPushButton("Fast Update eboot.bin", page)
+        self._deploy_btn.setToolTip(
+            "Upload the built game to your PS5 over FTP (automatically sends .ffpkg when Pack .ffpkg is enabled)."
+        )
+        self._deploy_btn.clicked.connect(self._start_smart_deploy)
+        self._fast_update_btn = QPushButton("Send eboot.bin (Fast Update)", page)
+        self._fast_update_btn.setToolTip(
+            "Upload only eboot.bin to an existing PS5 install (skips RomFS and keeps your saves intact)."
+        )
         self._fast_update_btn.clicked.connect(lambda: self._start_deploy_title(fast_update=True))
-        self._deploy_ffpkg_btn = QPushButton("Deploy .ffpkg", page)
-        self._deploy_ffpkg_btn.clicked.connect(self._start_deploy_ffpkg)
-        actions.addWidget(self._build_btn)
-        actions.addWidget(self._deploy_btn)
-        actions.addWidget(self._fast_update_btn)
-        actions.addWidget(self._deploy_ffpkg_btn)
+        actions.addWidget(self._build_btn, 1)
+        actions.addWidget(self._deploy_btn, 1)
+        actions.addWidget(self._fast_update_btn, 1)
         lay.addLayout(actions)
 
         log_hdr = QHBoxLayout()
@@ -791,9 +799,12 @@ class GameWorkspaceWidget(QWidget):
         hub_box = QGroupBox("Hub Display && Global Defaults", page)
         hg = QGridLayout(hub_box)
         hg.setSpacing(8)
-        hg.addWidget(QLabel("Default Output Folder:", hub_box), 0, 0)
+        hg.addWidget(QLabel("Output Folder:", hub_box), 0, 0)
         self._default_out_edit = QLineEdit(hub_box)
-        self._default_out_edit.setPlaceholderText(str(hub_root() / "out"))
+        self._default_out_edit.setPlaceholderText(str(default_output_root()))
+        self._default_out_edit.setToolTip(
+            "Global parent folder for PS5 builds (each game is saved under <Output Folder>/<port_id>)."
+        )
         self._default_out_edit.textChanged.connect(self._save_default_out_root)
         hg.addWidget(self._default_out_edit, 0, 1)
         self._default_out_btn = QPushButton("Browse...", hub_box)
@@ -877,13 +888,13 @@ class GameWorkspaceWidget(QWidget):
         try:
             saved = get_port_paths(port.id)
             self._dump_edit.setText(saved["dump_path"])
-            self._out_edit.setText(saved["out_root"])
 
             custom_cover = get_custom_cover(port.id)
             self._cover_path_edit.setText(str(custom_cover) if custom_cover else "")
         finally:
             self._loading_port = False
 
+        self._refresh_out_summary()
         self._refresh_staged_mods_list()
         self.refresh_artwork_preview()
         self._progress_bar.reset()
@@ -917,10 +928,15 @@ class GameWorkspaceWidget(QWidget):
                 storage_root=str(prefs.get("ps5_storage", "auto")),
             )
             self.set_ps5_config(cfg)
-            self._default_out_edit.setText(str(load_prefs().get("default_out_root", "") or ""))
+            saved_out = str(load_prefs().get("default_out_root", "") or "").strip()
+            if saved_out and is_ephemeral_mount_path(saved_out):
+                saved_out = ""
+            self._default_out_edit.setPlaceholderText(str(default_output_root()))
+            self._default_out_edit.setText(saved_out)
             self._fullscreen_check.setChecked(get_start_fullscreen())
         finally:
             self._loading_port = False
+        self._refresh_out_summary()
 
         if self._offline_preview:
             self._runtime_status_lbl.setText("Offline preview mode — runtime check skipped.")
@@ -1050,8 +1066,14 @@ class GameWorkspaceWidget(QWidget):
         set_port_paths(
             self._port.id,
             dump_path=self._dump_edit.text().strip(),
-            out_root=self._out_edit.text().strip(),
         )
+
+    def _open_output_settings(self) -> None:
+        self.set_current_tab("settings")
+        self._default_out_edit.setFocus()
+
+    def _refresh_out_summary(self) -> None:
+        self._out_summary_lbl.setText(str(self._resolved_out_root()))
 
     def _browse_dump_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -1072,23 +1094,18 @@ class GameWorkspaceWidget(QWidget):
         if chosen:
             self._dump_edit.setText(chosen)
 
-    def _browse_out_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "Select Output Folder", self._out_edit.text() or str(hub_root()))
-        if chosen:
-            self._out_edit.setText(chosen)
-
     def _toggle_build_log(self, checked: bool) -> None:
         self._build_log.setVisible(checked)
         self._log_toggle_btn.setText("Hide Build Log" if checked else "Show Build Log")
 
     def _resolved_out_root(self) -> Path:
-        raw = self._out_edit.text().strip() or self._default_out_edit.text().strip()
-        if raw and self._port is not None:
-            p = Path(raw)
-            return p if p.name == self._port.id else (p / self._port.id)
+        raw = self._default_out_edit.text().strip()
+        if raw and is_ephemeral_mount_path(raw):
+            raw = ""
+        base = Path(raw) if raw else default_output_root()
         if self._port is not None:
-            return hub_root() / "out" / self._port.id
-        return hub_root() / "out"
+            return base if base.name == self._port.id else (base / self._port.id)
+        return base
 
     def _resolved_title_dir(self) -> Path:
         assert self._port is not None
@@ -1126,7 +1143,7 @@ class GameWorkspaceWidget(QWidget):
             include_prompts=self._prompts_check.isChecked(),
             include_shaders=self._shaders_check.isChecked(),
             pack_ffpkg=self._ffpkg_check.isChecked(),
-            eboot_only=self._eboot_only_check.isChecked(),
+            eboot_only=False,
             auto_deploy=self._auto_deploy_check.isChecked(),
             ps5_config=self._ps5_cfg,
         )
@@ -1177,6 +1194,16 @@ class GameWorkspaceWidget(QWidget):
         self._ps5_status_badge.setText(
             f"PS5 Status: Installed ({st.mode}) on {st.storage_root} · saves={'yes' if st.has_saves else 'no'}"
         )
+
+    def _start_smart_deploy(self) -> None:
+        if self._port is None or self.is_busy():
+            return
+        ffpkg = self._resolved_out_root() / f"{self._port.title_id}.ffpkg"
+        title_dir = self._resolved_title_dir()
+        if ffpkg.is_file() and (self._ffpkg_check.isChecked() or not title_dir.is_dir()):
+            self._start_deploy_ffpkg()
+            return
+        self._start_deploy_title(fast_update=False)
 
     def _start_deploy_title(self, *, fast_update: bool) -> None:
         if self._port is None or self.is_busy():
@@ -1612,14 +1639,21 @@ class GameWorkspaceWidget(QWidget):
             self.ps5_config_changed.emit(cfg)
 
     def _browse_default_out_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "Select Default Output Folder", self._default_out_edit.text() or str(hub_root()))
+        start_dir = self._default_out_edit.text().strip()
+        if not start_dir or is_ephemeral_mount_path(start_dir):
+            start_dir = str(default_output_root())
+        chosen = QFileDialog.getExistingDirectory(self, "Select Output Folder", start_dir)
         if chosen:
             self._default_out_edit.setText(chosen)
 
     def _save_default_out_root(self) -> None:
         if self._loading_port:
             return
-        save_prefs(default_out_root=self._default_out_edit.text().strip())
+        raw = self._default_out_edit.text().strip()
+        if raw and is_ephemeral_mount_path(raw):
+            raw = ""
+        save_prefs(default_out_root=raw)
+        self._refresh_out_summary()
 
     def _on_fullscreen_pref_toggled(self, checked: bool) -> None:
         if not self._loading_port:

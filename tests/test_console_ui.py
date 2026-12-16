@@ -338,12 +338,20 @@ def test_workspace_build_tab_paths_classic_signal_and_is_busy(isolated_env: Path
         assert ws.findChild(SixStageProgressBar) is not None
 
         ws._dump_edit.setText(str(dump_dir))
-        ws._out_edit.setText(str(out_dir))
+        ws._default_out_edit.setText(str(out_dir.parent))
         app.processEvents()
 
         saved_paths = catalog.get_port_paths("fefw")
         assert saved_paths["dump_path"] == str(dump_dir)
-        assert saved_paths["out_root"] == str(out_dir)
+        assert catalog.load_prefs().get("default_out_root") == str(out_dir.parent)
+        assert str(out_dir) in ws._out_summary_lbl.text()
+
+        # Build & Deploy has no duplicate Output Folder QLineEdit; "Change in Settings" jumps to Settings tab
+        assert not hasattr(ws, "_out_edit")
+        assert len(ws._tab_pages["build"].findChildren(QLineEdit)) == 1
+        ws._change_out_btn.click()
+        assert ws.current_tab_key() == "settings"
+        ws.set_current_tab("build")
 
         classic_ports: list[object] = []
         ws.classic_builder_requested.connect(classic_ports.append)
@@ -372,7 +380,8 @@ def test_workspace_build_tab_paths_classic_signal_and_is_busy(isolated_env: Path
     try:
         ws2.set_port(fefw)
         assert ws2._dump_edit.text() == str(dump_dir)
-        assert ws2._out_edit.text() == str(out_dir)
+        assert ws2._default_out_edit.text() == str(out_dir.parent)
+        assert ws2._resolved_out_root() == out_dir
     finally:
         ws2.shutdown_workers()
         ws2.close()
@@ -558,12 +567,12 @@ def test_workspace_no_sync_probe_on_init_out_root_session_id_and_artwork_polish(
         ws.set_runtime_status(st)
         assert ws._runtime_status_lbl.text() == "PS5RecompHub-v2 + ps5-kit-v1 ready (async)"
 
-        # 2. _start_build passes out_root=self._resolved_out_root()
+        # 2. _start_build passes out_root=self._resolved_out_root() from single Settings default
         fefw = _catalog_port("fefw")
         totk = _catalog_port("totk")
         ws.set_port(fefw)
         parent_out = tmp_path / "custom_out"
-        ws._out_edit.setText(str(parent_out))
+        ws._default_out_edit.setText(str(parent_out))
         captured_reqs: list[Any] = []
 
         class _FakeBuildWorker(QThread):
@@ -585,6 +594,7 @@ def test_workspace_no_sync_probe_on_init_out_root_session_id_and_artwork_polish(
         ws._start_build("build")
         assert len(captured_reqs) == 1
         assert captured_reqs[0].out_root == parent_out / "fefw"
+        assert captured_reqs[0].eboot_only is False
 
         # 3. Monotonic _port_session_id discards stale _run_task callbacks after set_port()
         ws._build_worker = None
@@ -657,6 +667,94 @@ def test_workspace_no_sync_probe_on_init_out_root_session_id_and_artwork_polish(
         for bad_ext in ("game.nsp", "game.xci", "game.nsz", "game.xcz"):
             with pytest.raises(ValueError, match="already-decrypted"):
                 normalize_port_options(BuildRequest(port=totk, game_path=tmp_path / bad_ext))
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+
+def test_workspace_no_duplicate_controls_smart_deploy_and_appimage_output_root(
+    isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    import hub
+    import hub.game_workspace as gw
+    from hub.engine_runner import _default_build_out_root
+    from hub.game_workspace import GameWorkspaceWidget
+
+    # 1. AppImage / read-only /tmp/.mount_* must NEVER become the default output folder
+    monkeypatch.setenv("APPIMAGE", "/home/saul/PS5RecompHub-v0.3.0-linux-x64.AppImage")
+    monkeypatch.setenv("PS5_RECOMP_HUB_ROOT", "/tmp/.mount_PS5RecLoAebH/usr/share/ps5-recomp-hub")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    assert hub.is_ephemeral_mount_path("/tmp/.mount_PS5RecLoAebH/usr/share/ps5-recomp-hub/out") is True
+    assert hub.default_output_root() == fake_home / "PS5RecompBuilds"
+    assert "/tmp/.mount_" not in str(_default_build_out_root("fefw"))
+
+    # Even a stale saved /tmp/.mount_* default_out_root must be sanitized away
+    catalog.save_prefs(default_out_root="/tmp/.mount_PS5RecOld/usr/share/ps5-recomp-hub/out")
+
+    fefw = _catalog_port("fefw")
+    title_calls: list[bool] = []
+    ffpkg_calls: list[Path] = []
+
+    class _FakeDeploySummary:
+        def __init__(self, mode: str) -> None:
+            self.uploaded = ["eboot.bin"]
+            self.storage_root = "/mnt/ext1"
+            self.mode = mode
+
+    def fake_deploy_title(cfg, title_id, slug, title_dir, *, fast_update=False, **kwargs):
+        title_calls.append(bool(fast_update))
+        return _FakeDeploySummary("fast" if fast_update else "full")
+
+    def fake_deploy_ffpkg(cfg, title_id, ffpkg_path, **kwargs):
+        ffpkg_calls.append(Path(ffpkg_path))
+        return _FakeDeploySummary("ffpkg")
+
+    monkeypatch.setattr(gw, "deploy_title", fake_deploy_title)
+    monkeypatch.setattr(gw, "deploy_ffpkg", fake_deploy_ffpkg)
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    try:
+        ws.set_port(fefw)
+        assert ws._default_out_edit.text() == ""
+        assert "/tmp/.mount_" not in ws._default_out_edit.placeholderText()
+        assert ws._resolved_out_root() == fake_home / "PS5RecompBuilds" / "fefw"
+
+        # 2. No duplicate eboot.bin Only checkbox or separate Deploy .ffpkg button
+        assert not hasattr(ws, "_eboot_only_check")
+        assert not hasattr(ws, "_deploy_ffpkg_btn")
+        build_btn_texts = [b.text().lower() for b in ws._tab_pages["build"].findChildren(QPushButton)]
+        assert not any("deploy .ffpkg" in t for t in build_btn_texts)
+        assert any("eboot.bin" in t for t in build_btn_texts)
+
+        # 3. Smart Deploy to PS5 (FTP) vs Send eboot.bin (Fast Update)
+        ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.50", port=2121))
+        custom_out = tmp_path / "builds"
+        ws._default_out_edit.setText(str(custom_out))
+        app.processEvents()
+
+        # Default (Pack .ffpkg unchecked) -> full folder deploy_title(fast_update=False)
+        ws._deploy_btn.click()
+        _pump_until(lambda: len(title_calls) == 1 and not ws.is_busy())
+        assert title_calls == [False]
+        assert ffpkg_calls == []
+
+        # Fast Update button -> deploy_title(fast_update=True)
+        ws._fast_update_btn.click()
+        _pump_until(lambda: len(title_calls) == 2 and not ws.is_busy())
+        assert title_calls == [False, True]
+
+        # When Pack .ffpkg is checked AND <TITLE_ID>.ffpkg exists -> smart deploy uses deploy_ffpkg()
+        ffpkg_file = custom_out / "fefw" / f"{fefw.title_id}.ffpkg"
+        ffpkg_file.parent.mkdir(parents=True, exist_ok=True)
+        ffpkg_file.write_bytes(b"FFPKG")
+        ws._ffpkg_check.setChecked(True)
+        ws._deploy_btn.click()
+        _pump_until(lambda: len(ffpkg_calls) == 1 and not ws.is_busy())
+        assert ffpkg_calls == [ffpkg_file]
     finally:
         ws.shutdown_workers()
         ws.close()

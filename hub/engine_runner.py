@@ -19,7 +19,7 @@ from typing import Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from hub import DISTRO, MARKER, MARKER_PATH, SHARED_SDK_LINUX_DIR, WSL_USER, data_home, hub_root
+from hub import DISTRO, MARKER, MARKER_PATH, SHARED_SDK_LINUX_DIR, WSL_USER, data_home, default_output_root, hub_root
 from hub.artwork import staged_artwork_dir
 from hub.catalog import (
     PortEntry,
@@ -139,7 +139,7 @@ def _detect_port_family(port: PortEntry, port_config: dict[str, Any] | None = No
 
 
 def _default_build_out_root(port_id: str) -> Path:
-    base = hub_root() / "out" / port_id
+    base = default_output_root() / port_id
     try:
         base.mkdir(parents=True, exist_ok=True)
         return base
