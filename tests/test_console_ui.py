@@ -1159,3 +1159,89 @@ def test_mods_browser_background_fetch_never_blocks_build_or_return_home(
     finally:
         win._workspace.shutdown_workers()
         win.close()
+
+
+def test_offline_build_and_unconfigured_ps5_ftp_actions_never_hang_or_lock_workspace(
+    isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline Build PS5 works without PS5 IP; PS5 FTP buttons with empty host never spawn hanging workers."""
+    app = _app()
+    import hub.game_workspace as gw
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    ws = gw.GameWorkspaceWidget(offline_preview=True)
+    ws.resize(1280, 820)
+    ws.show()
+    try:
+        totk = _catalog_port("totk")
+        ws.set_ps5_config(PS5ConnectionConfig(host="", port=2121, storage_root="/data"))
+        ws.set_port(totk)
+        app.processEvents()
+
+        # Unconfigured PS5 FTP actions must fail fast without spawning any worker
+        ws._pull_ps5_logs()
+        ws._refresh_save_profiles()
+        ws._export_saves(as_zip=True)
+        ws._import_saves()
+        ws._delete_remote_mod_by_name("SomeMod")
+        app.processEvents()
+        assert ws.is_write_busy() is False
+        assert "PS5 Setup" in ws._logs_status_lbl.text()
+
+        # Offline Build PS5 works with empty PS5 host
+        started_reqs = []
+
+        class _FakeOfflineBuild(QObject):
+            stage_changed = pyqtSignal(int, str)
+            progress = pyqtSignal(int, str)
+            log_line = pyqtSignal(str)
+            finished_ok = pyqtSignal(dict)
+            failed = pyqtSignal(str)
+            cancelled = pyqtSignal(str)
+            finished = pyqtSignal()
+
+            def __init__(self, req, parent=None):
+                super().__init__(parent)
+                started_reqs.append(req)
+
+            def start(self):
+                pass
+
+            def isRunning(self):
+                return False
+
+        dump_dir = tmp_path / "totk_dump"
+        dump_dir.mkdir()
+        ws._dump_edit.setText(str(dump_dir))
+        ws._out_edit.setText(str(tmp_path / "out"))
+        monkeypatch.setattr(gw, "EngineBuildWorker", _FakeOfflineBuild)
+
+        ws._build_btn.click()
+        app.processEvents()
+        assert len(started_reqs) == 1
+        assert started_reqs[0].ps5_config.host == ""
+
+        # If a real write worker IS active, the yellow banner names it and Cancel unblocks immediately
+        class _FakeStuckWrite(QThread):
+            def isRunning(self) -> bool:
+                return True
+
+            def requestInterruption(self) -> None:
+                pass
+
+        stuck = _FakeStuckWrite(ws)
+        ws._track_worker(stuck, write=True, label="Import PS5 Saves")
+        assert ws.is_write_busy() is True
+        ws._build_btn.click()
+        app.processEvents()
+        assert ws._busy_banner_box.isVisible() is True
+        assert "Import PS5 Saves" in ws._busy_banner.text()
+
+        ws._busy_cancel_btn.click()
+        app.processEvents()
+        assert ws.is_write_busy() is False
+        assert ws._busy_banner_box.isVisible() is False
+        ws._workers.clear()
+    finally:
+        ws.shutdown_workers()
+        ws.close()

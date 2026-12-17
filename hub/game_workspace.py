@@ -169,6 +169,7 @@ class GameWorkspaceWidget(QWidget):
 
         self._workers: list[QThread] = []
         self._write_workers: set[QThread] = set()
+        self._worker_labels: dict[QThread, str] = {}
         self._build_worker: EngineBuildWorker | None = None
         self._gb_mods_cache: list[GameBananaMod] = []
         self._pulled_logs: list[RemoteLogFile] = []
@@ -183,16 +184,33 @@ class GameWorkspaceWidget(QWidget):
 
         root.addWidget(self._build_top_bar())
 
-        self._busy_banner = QLabel("", self)
+        self._busy_banner_box = QFrame(self)
+        self._busy_banner_box.setObjectName("workspaceBusyBannerBox")
+        self._busy_banner_box.setVisible(False)
+        self._busy_banner_box.setStyleSheet(
+            "QFrame#workspaceBusyBannerBox {"
+            "  background: rgba(245, 158, 11, 38);"
+            "  border: 1px solid rgba(251, 191, 36, 170); border-radius: 10px;"
+            "}"
+        )
+        bb_lay = QHBoxLayout(self._busy_banner_box)
+        bb_lay.setContentsMargins(12, 6, 10, 6)
+        bb_lay.setSpacing(10)
+        self._busy_banner = QLabel("", self._busy_banner_box)
         self._busy_banner.setObjectName("workspaceBusyBanner")
         self._busy_banner.setWordWrap(True)
-        self._busy_banner.setVisible(False)
-        self._busy_banner.setStyleSheet(
-            "background: rgba(245, 158, 11, 38); color: #fde68a;"
-            "border: 1px solid rgba(251, 191, 36, 170); border-radius: 10px;"
-            "padding: 7px 12px; font-size: 12px; font-weight: 700;"
+        self._busy_banner.setStyleSheet("background: transparent; border: none; color: #fde68a; font-size: 12px; font-weight: 700;")
+        bb_lay.addWidget(self._busy_banner, 1)
+        self._busy_cancel_btn = QPushButton("Cancel", self._busy_banner_box)
+        self._busy_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._busy_cancel_btn.setStyleSheet(
+            "QPushButton { background: rgba(185, 28, 28, 190); color: #fff; border: 1px solid rgba(252,165,165,180); "
+            "border-radius: 7px; padding: 4px 12px; font-size: 11.5px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(220, 38, 38, 230); }"
         )
-        root.addWidget(self._busy_banner)
+        self._busy_cancel_btn.clicked.connect(self.request_cancel_all)
+        bb_lay.addWidget(self._busy_cancel_btn)
+        root.addWidget(self._busy_banner_box)
 
         self._tab_stack = QStackedWidget(self)
         self._tab_pages: dict[str, QWidget] = {}
@@ -1066,24 +1084,29 @@ class GameWorkspaceWidget(QWidget):
         """Display a prominent inline notice inside the workspace while an operation is active."""
         self._busy_banner.setText(message)
         self._busy_banner.setVisible(True)
+        self._busy_banner_box.setVisible(True)
 
     def clear_busy_notice(self) -> None:
         self._busy_banner.clear()
         self._busy_banner.setVisible(False)
+        self._busy_banner_box.setVisible(False)
 
     # ── Worker Tracking & Lifecycle ──────────────────────────────────────────
 
-    def _track_worker(self, worker: QThread, *, write: bool = False) -> None:
+    def _track_worker(self, worker: QThread, *, write: bool = False, label: str = "") -> None:
         if worker not in self._workers:
             self._workers.append(worker)
         if write:
             self._write_workers.add(worker)
+        if label:
+            self._worker_labels[worker] = label
         worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
 
     def _on_worker_finished(self, worker: QThread) -> None:
         if worker in self._workers:
             self._workers.remove(worker)
         self._write_workers.discard(worker)
+        self._worker_labels.pop(worker, None)
         if worker is self._build_worker:
             self._build_worker = None
         if not worker.isRunning():
@@ -1091,6 +1114,16 @@ class GameWorkspaceWidget(QWidget):
         if not self.is_write_busy():
             self.clear_busy_notice()
         self._refresh_deploy_buttons_state()
+
+    def active_write_summary(self) -> str:
+        """Human-readable name of the active build/transfer blocking new write actions."""
+        labels: list[str] = []
+        if self._build_worker is not None and self._build_worker.isRunning():
+            labels.append(self._worker_labels.get(self._build_worker, "Build PS5"))
+        for w in list(self._write_workers):
+            if w.isRunning():
+                labels.append(self._worker_labels.get(w, "PS5 transfer"))
+        return ", ".join(dict.fromkeys(labels)) if labels else "build or transfer"
 
     def is_busy(self) -> bool:
         if self._build_worker is not None and self._build_worker.isRunning():
@@ -1124,6 +1157,14 @@ class GameWorkspaceWidget(QWidget):
         for w in list(self._workers):
             if w.isRunning():
                 w.requestInterruption()
+        # Detach any non-build write workers so a stuck network call can never trap the user.
+        for w in list(self._write_workers):
+            if w is not self._build_worker:
+                self._write_workers.discard(w)
+                self._worker_labels.pop(w, None)
+        if not self.is_write_busy():
+            self.clear_busy_notice()
+            self._refresh_deploy_buttons_state()
 
     def shutdown_workers(self, timeout_ms: int = 500) -> None:
         self._mods_browser.shutdown_workers()
@@ -1161,10 +1202,11 @@ class GameWorkspaceWidget(QWidget):
         on_msg: Callable[[str], None] | None = None,
         *,
         write: bool = False,
+        label: str = "",
     ) -> _TaskWorker:
         sid = self._port_session_id
         worker = _TaskWorker(fn, self)
-        self._track_worker(worker, write=write)
+        self._track_worker(worker, write=write, label=label)
 
         def _guard_ok(res: Any) -> None:
             if sid == self._port_session_id:
@@ -1339,7 +1381,9 @@ class GameWorkspaceWidget(QWidget):
         if self._port is None:
             return
         if self.is_write_busy():
-            self.show_busy_notice("A build or PS5 transfer is already in progress — please wait or cancel first.")
+            self.show_busy_notice(
+                f"Operation in progress ({self.active_write_summary()}) — please wait or click Cancel."
+            )
             return
         dump_raw = self._dump_edit.text().strip()
         if dump_raw and Path(dump_raw).suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz"):
@@ -1410,7 +1454,7 @@ class GameWorkspaceWidget(QWidget):
         self._progress_bar.set_stage(0, f"Starting {self._port.name} build...", active=True)
         worker = EngineBuildWorker(req, self)
         self._build_worker = worker
-        self._track_worker(worker)
+        self._track_worker(worker, label=f"Build PS5 ({self._port.name})")
         worker.stage_changed.connect(lambda idx, name: self._progress_bar.set_stage(idx, name, active=True))
         worker.progress.connect(lambda pct, msg: self._progress_bar.set_progress(pct, msg))
         worker.log_line.connect(self._build_log.appendPlainText)
@@ -1767,6 +1811,9 @@ class GameWorkspaceWidget(QWidget):
     def _delete_remote_mod_by_name(self, mod_name: str) -> None:
         if self._port is None or not mod_name:
             return
+        if not self._ps5_cfg.host:
+            self._mods_browser.set_status_text("Configure PS5 IP via PS5 Setup... first.")
+            return
         slug = resolve_data_slug(self._port, self._port_config)
         self._run_task(
             lambda _cb: delete_remote_mod(self._ps5_cfg, slug, mod_name, ftp_factory=self._ftp_factory),
@@ -1776,6 +1823,7 @@ class GameWorkspaceWidget(QWidget):
             ),
             on_err=lambda e: self._mods_browser.set_status_text(f"Delete failed: {e}"),
             write=True,
+            label=f"Delete PS5 mod ({mod_name})",
         )
 
     def _install_gb_mod(self, mod: GameBananaMod, file_index: int = 0) -> None:
@@ -1824,6 +1872,9 @@ class GameWorkspaceWidget(QWidget):
     def _refresh_save_profiles(self) -> None:
         if self._port is None:
             return
+        if not self._ps5_cfg.host:
+            self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
+            return
         slug = resolve_data_slug(self._port, self._port_config)
         self._run_task(
             lambda _cb: list_save_profiles(self._ps5_cfg, slug, ftp_factory=self._ftp_factory),
@@ -1841,6 +1892,9 @@ class GameWorkspaceWidget(QWidget):
 
     def _export_saves(self, *, as_zip: bool) -> None:
         if self._port is None:
+            return
+        if not self._ps5_cfg.host:
+            self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
         slug = resolve_data_slug(self._port, self._port_config)
         if as_zip:
@@ -1860,11 +1914,15 @@ class GameWorkspaceWidget(QWidget):
                 f"Exported {res['file_count']} save files ({res['total_bytes']} bytes)."
             ),
             on_err=lambda e: self._logs_status_lbl.setText(f"Save export failed: {e}"),
-            write=True,
+            write=False,
+            label="Export PS5 Saves",
         )
 
     def _import_saves(self) -> None:
         if self._port is None:
+            return
+        if not self._ps5_cfg.host:
+            self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
         src_raw, _ = QFileDialog.getOpenFileName(
             self, "Select Save Archive (.zip)", str(Path.home()), "ZIP Archive (*.zip);;All Files (*)"
@@ -1882,6 +1940,7 @@ class GameWorkspaceWidget(QWidget):
             ),
             on_err=lambda e: self._logs_status_lbl.setText(f"Save import failed: {e}"),
             write=True,
+            label="Import PS5 Saves",
         )
 
     def _logs_dest_dir(self) -> Path:
@@ -1892,6 +1951,9 @@ class GameWorkspaceWidget(QWidget):
 
     def _pull_ps5_logs(self) -> None:
         if self._port is None:
+            return
+        if not self._ps5_cfg.host:
+            self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
         port = self._port
         slug = resolve_data_slug(port, self._port_config)
@@ -1909,7 +1971,8 @@ class GameWorkspaceWidget(QWidget):
             ),
             on_ok=self._populate_pulled_logs,
             on_err=lambda e: self._logs_status_lbl.setText(f"Log pull failed: {e}"),
-            write=True,
+            write=False,
+            label="Pull PS5 Logs",
         )
 
     def _populate_pulled_logs(self, logs: list[RemoteLogFile]) -> None:
