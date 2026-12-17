@@ -9,7 +9,7 @@ import ssl
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 RUNTIME_ABI_VERSION = 2
 
 APP_NAME = "PS5RecompHub"
