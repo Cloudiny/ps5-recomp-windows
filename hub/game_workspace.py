@@ -717,15 +717,6 @@ class GameWorkspaceWidget(QWidget):
 
         opts_row = QHBoxLayout()
         opts_row.setSpacing(14)
-        self._fit_cover_radio = QRadioButton("Cover (Fill Crop)", src_box)
-        self._fit_contain_radio = QRadioButton("Contain (Blurred Backdrop)", src_box)
-        self._fit_cover_radio.setChecked(True)
-        self._fit_group = QButtonGroup(src_box)
-        self._fit_group.addButton(self._fit_cover_radio)
-        self._fit_group.addButton(self._fit_contain_radio)
-        self._fit_cover_radio.toggled.connect(self.refresh_artwork_preview)
-        opts_row.addWidget(self._fit_cover_radio)
-        opts_row.addWidget(self._fit_contain_radio)
 
         opts_row.addWidget(QLabel("Zoom:", src_box))
         self._zoom_slider = QSlider(Qt.Orientation.Horizontal, src_box)
@@ -749,6 +740,12 @@ class GameWorkspaceWidget(QWidget):
         opts_row.addWidget(self._offset_y_slider, 1)
 
         s_lay.addLayout(opts_row)
+        mode_note = QLabel(
+            "Hub 2:3 Card automatically uses Contain (Blurred Backdrop) · PS5 Icon & Home Hero use Cover (Fill Crop).",
+            src_box,
+        )
+        mode_note.setStyleSheet("color: #93c5fd; font-size: 11px; font-weight: 600;")
+        s_lay.addWidget(mode_note)
         lay.addWidget(src_box)
 
         prev_box = QGroupBox("Live Previews (Hub 2:3 Card · PS5 512×512 Icon · PS5 1920×1080 Home Hero)", page)
@@ -1720,7 +1717,7 @@ class GameWorkspaceWidget(QWidget):
 
     def _artwork_options(self) -> CoverFrameOptions:
         return CoverFrameOptions(
-            fit_mode="contain" if self._fit_contain_radio.isChecked() else "cover",
+            fit_mode="cover",
             zoom=self._zoom_slider.value() / 100.0,
             offset_x=self._offset_x_slider.value() / 100.0,
             offset_y=self._offset_y_slider.value() / 100.0,
@@ -1784,11 +1781,17 @@ class GameWorkspaceWidget(QWidget):
             return
 
         cover = Path(raw)
-        opts = self._artwork_options()
+        ps5_opts = self._artwork_options()
+        hub_opts = CoverFrameOptions(
+            fit_mode="contain",
+            zoom=ps5_opts.zoom,
+            offset_x=ps5_opts.offset_x,
+            offset_y=ps5_opts.offset_y,
+        )
         try:
-            card_pm = render_preview_pixmap(cover, (160, 240), options=opts, icon_boost=False)
-            icon_pm = render_preview_pixmap(cover, (200, 200), options=opts, icon_boost=True)
-            hero_pm = render_preview_pixmap(cover, (356, 200), options=opts, icon_boost=False)
+            card_pm = render_preview_pixmap(cover, (160, 240), options=hub_opts, icon_boost=False)
+            icon_pm = render_preview_pixmap(cover, (200, 200), options=ps5_opts, icon_boost=True)
+            hero_pm = render_preview_pixmap(cover, (356, 200), options=ps5_opts, icon_boost=False)
             self._preview_card_lbl.setPixmap(card_pm)
             self._preview_icon_lbl.setPixmap(icon_pm)
             self._preview_hero_lbl.setPixmap(hero_pm)
@@ -1814,7 +1817,9 @@ class GameWorkspaceWidget(QWidget):
             self._artwork_status_lbl.setText(f"Artwork error: {exc}")
             QMessageBox.warning(self, "Artwork Error", str(exc))
             return
-        msg = f"✓ Applied to Hub & generated {len(written)} 24-bit RGB PS5 PNGs ({opts.fit_mode} framing)!"
+        msg = (
+            f"✓ Applied to Hub (Contain) & generated {len(written)} 24-bit RGB PS5 PNGs (Cover)!"
+        )
         self._artwork_status_lbl.setText(msg)
         self._artwork_banner.setText(msg)
         self._artwork_banner.setVisible(True)

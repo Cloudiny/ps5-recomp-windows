@@ -323,6 +323,7 @@ def generate_unified_artwork(
     out_dir: str | Path | None = None,
     also_mirror_sce_sys: str | Path | None = None,
     update_hub_cover: bool = True,
+    hub_card_options: CoverFrameOptions | None = None,
 ) -> dict[str, Path]:
     """Generate 24-bit RGB ``icon0.png``, ``pic0.png``, and ``pic1.png`` from one cover image.
 
@@ -378,7 +379,7 @@ def generate_unified_artwork(
         hub_card_frame = _compose_frame(
             src_rgba,
             HUB_CARD_SIZE,
-            options=options,
+            options=hub_card_options if hub_card_options is not None else options,
             icon_boost=False,
         )
         hub_card_dest = resolved_out_dir / HUB_CARD_FILENAME
@@ -395,11 +396,25 @@ def apply_port_cover(
     *,
     also_mirror_sce_sys: Path | str | None = None,
 ) -> dict[str, Path]:
-    """Generate staged PS5 artwork for *port_id* and sync Hub custom cover prefs."""
+    """Generate staged PS5 artwork (Cover / Fill Crop) and Hub 2:3 card (Contain / Blurred Backdrop)."""
+    base = options or CoverFrameOptions()
+    ps5_opts = CoverFrameOptions(
+        fit_mode="cover",
+        zoom=base.zoom,
+        offset_x=base.offset_x,
+        offset_y=base.offset_y,
+    )
+    hub_opts = CoverFrameOptions(
+        fit_mode="contain",
+        zoom=base.zoom,
+        offset_x=base.offset_x,
+        offset_y=base.offset_y,
+    )
     return generate_unified_artwork(
         port_id=port_id,
         cover_image=cover_path,
-        options=options,
+        options=ps5_opts,
+        hub_card_options=hub_opts,
         out_dir=staged_artwork_dir(port_id),
         also_mirror_sce_sys=also_mirror_sce_sys,
         update_hub_cover=True,

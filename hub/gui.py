@@ -1821,12 +1821,6 @@ class PS5RecompHubWindow(QMainWindow):
 
         top.addStretch(1)
 
-        self._local_btn = QPushButton()
-        self._local_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._local_btn.setStyleSheet(self._pill_btn_css(accent=True))
-        self._local_btn.clicked.connect(self._pick_local_appimage)
-        top.addWidget(self._local_btn)
-
         self._view_btn = QPushButton()
         self._view_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._view_btn.setStyleSheet(self._pill_btn_css())
@@ -2243,7 +2237,6 @@ class PS5RecompHubWindow(QMainWindow):
         self._eyebrow.setText(tr["eyebrow"])
         self._headline.setText(tr["headline"])
         self._search.setPlaceholderText(tr["search_placeholder"])
-        self._local_btn.setText(tr["local_appimage"])
         self._status_label.setText(tr["footer_ready"])
         self._view_btn.setText(tr["view_grid"] if self._view_mode == "carousel" else tr["view_carousel"])
         self._carousel.set_lang("en")
