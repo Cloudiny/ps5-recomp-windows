@@ -152,14 +152,12 @@ def run_supervisor(data: dict[str, Any], bridge_script: Path) -> int:
         "entry",
         action,
     ]
-    return int(
-        wsl_supervisor.supervise(
-            data["options"],
-            data["cancel_file"],
-            child_command=child_cmd,
-            action=action,
-        )
-    )
+    kwargs: dict[str, Any] = {"child_command": child_cmd}
+    parameters = inspect.signature(wsl_supervisor.supervise).parameters
+    if "action" in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        kwargs["action"] = action
+
+    return int(wsl_supervisor.supervise(data["options"], data["cancel_file"], **kwargs))
 
 
 def _read_port_config(project_root: Path) -> dict[str, Any]:
@@ -576,7 +574,9 @@ def run_hub_supervisor(
         return run_hub_entry(action, payload, native_linux=native_linux)
 
     sig_sup = inspect.signature(wsl_supervisor.supervise)
-    supports_action = "action" in sig_sup.parameters
+    supports_action = "action" in sig_sup.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_sup.parameters.values()
+    )
     effective_action = action
     if not supports_action and action == "ffpkg":
         effective_action = "build"
