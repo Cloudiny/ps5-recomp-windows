@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from hub import APP_NAME, GITHUB_REPO, RUNTIME_ABI_VERSION, __version__, hub_root
+from hub import APP_NAME, GITHUB_REPO, RUNTIME_ABI_VERSION, __version__, hub_root, urlopen_tls
 
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
 
@@ -110,7 +110,7 @@ def _http_get_json(url: str, *, timeout: float = 10.0) -> Any:
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urlopen_tls(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -255,7 +255,7 @@ def download_verified_asset(
     _validate_http_url(asset_url)
     _validate_http_url(sha256_url)
     sha_req = urllib.request.Request(sha256_url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(sha_req, timeout=min(timeout, 20.0)) as resp:
+    with urlopen_tls(sha_req, timeout=min(timeout, 20.0)) as resp:
         raw_bytes = resp.read(4096)
     try:
         raw_sha = raw_bytes.decode("ascii").strip()
@@ -273,7 +273,7 @@ def download_verified_asset(
     hasher = hashlib.sha256()
     downloaded = 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, part.open("wb") as out:
+        with urlopen_tls(req, timeout=timeout) as resp, part.open("wb") as out:
             cl = resp.headers.get("Content-Length")
             total = int(cl) if cl and cl.isdigit() else 0
             while True:

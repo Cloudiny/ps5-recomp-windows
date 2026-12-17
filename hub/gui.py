@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
@@ -61,7 +62,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import APP_NAME, APP_TITLE, DISTRO, HUB_URL, __version__, data_home, hub_root
+from hub import APP_NAME, APP_TITLE, DISTRO, GITHUB_PROFILE_URL, HUB_URL, __version__, data_home, hub_root
 from hub.catalog import (
     PortEntry,
     cached_appimage_for,
@@ -71,12 +72,21 @@ from hub.catalog import (
     fetch_youtube_thumb,
     filter_ports,
     get_custom_cover,
+    get_start_fullscreen,
     load_catalog,
     load_prefs,
     resolve_latest_appimage,
     save_prefs,
     set_custom_cover,
     youtube_thumb_cache_path,
+)
+from hub.console_ui import PS5ConnectionDialog
+from hub.game_workspace import GameWorkspaceWidget
+from hub.ps5_ftp import (
+    PS5ConnectionConfig,
+    load_ps5_config,
+    probe_ps5_connection,
+    save_ps5_config,
 )
 from hub.updater import (
     HubUpdateInfo,
@@ -97,13 +107,13 @@ from hub.wsl_runtime import (
 )
 
 STRINGS: dict[str, str] = {
-    "eyebrow": "CLOUDINY · PLAYSTATION 5 STATIC RECOMPILATIONS",
+    "eyebrow": "PLAYSTATION 5 STATIC RECOMPILATIONS",
     "headline": "Choose Your Port",
     "search_placeholder": "Search by Title ID or game (e.g. PPSA99206, Fire Emblem, Zelda)...",
     "local_appimage": "+ Local .AppImage",
     "view_carousel": "3D Carousel",
     "view_grid": "Grid View",
-    "launch": "Launch →",
+    "launch": "Open →",
     "launching": "Preparing...",
     "release_soon": "Release Soon",
     "playable": "PLAYABLE ON PS5",
@@ -117,12 +127,12 @@ STRINGS: dict[str, str] = {
     "wsl_missing": "WSL2 not detected",
     "linux_ready": "Linux + ps5-kit ready",
     "linux_install_sdk": "Linux · Install ps5-kit",
-    "footer_ready": "One hub for every Cloudiny PS5 Static Recompilation (~15–26 MB Linux AppImage per game).",
+    "footer_ready": "Universal hub for PS5 Static Recompilations.",
     "no_matches": "No ports match your search.",
     "prepare_wsl_title": "Prepare Shared WSL2 Runtime",
     "prepare_wsl_msg": "This imports the offline PS5RecompHub-v2 runtime and unpacks shared ps5-kit-v1 once. Continue?",
     "prepare_linux_sdk_title": "Install Shared ps5-kit-v1",
-    "prepare_linux_sdk_msg": "Download and verify shared ps5-kit-v1 (~263 MB) from Cloudiny/ps5-kit into ~/ps5-kit? Continue?",
+    "prepare_linux_sdk_msg": "Download and verify shared ps5-kit-v1 (~263 MB) into ~/ps5-kit? Continue?",
     "error_title": "Could Not Launch Builder",
 }
 
@@ -224,6 +234,21 @@ class UpdateCheckThread(QThread):
             self.found.emit(check_for_hub_update())
         except Exception:
             self.found.emit(None)
+
+
+class PS5ProbeThread(QThread):
+    probed = pyqtSignal(object, list, str)
+
+    def __init__(self, cfg: PS5ConnectionConfig, parent: Any = None) -> None:
+        super().__init__(parent)
+        self._cfg = cfg
+
+    def run(self) -> None:
+        try:
+            roots = list(probe_ps5_connection(self._cfg))
+            self.probed.emit(self._cfg, roots, "")
+        except Exception as exc:
+            self.probed.emit(self._cfg, [], str(exc))
 
 
 class HubUpdateWorker(QThread):
@@ -518,6 +543,10 @@ class TiltCardWidget(QWidget):
         self._fg_cache = None
         self.update()
 
+    def reload_cover(self) -> None:
+        """Reload custom cover art from prefs and invalidate paint caches."""
+        self._reload_cover()
+
     def _pick_custom_cover(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -640,13 +669,9 @@ class TiltCardWidget(QWidget):
 
         fg_pos = self._to_card_fg_pos(pos)
         new_cta = self._cta_btn_rect.contains(fg_pos)
-        new_cov = self._cover_btn_rect.contains(fg_pos)
         if new_cta != self._cta_hovered:
             self._cta_hovered = new_cta
             self._fg_cache = None
-            self.update()
-        if new_cov != self._cover_hovered:
-            self._cover_hovered = new_cov
             self.update()
         super().mouseMoveEvent(event)
 
@@ -670,10 +695,6 @@ class TiltCardWidget(QWidget):
             fg_pos = card_pos - self._last_par
             self._press_pos = pos if self._card_rect().contains(card_pos) else None
             self._drag_swiped = False
-            if (self._focused or self.compact) and self._cover_btn_rect.contains(fg_pos):
-                self._press_pos = None
-                self._pick_custom_cover()
-                return
             if (self._focused or self.compact) and self._cta_btn_rect.contains(fg_pos):
                 self._press_pos = None
                 self.launch_requested.emit(self.port)
@@ -1254,7 +1275,7 @@ class TiltCardWidget(QWidget):
         p.drawPixmap(fg_dest, fg_pm, QRectF(fg_pm.rect()))
 
         self._cta_btn_rect = self._cta_local_rect.translated(card.topLeft())
-        self._cover_btn_rect = QRectF(card.right() - 42.0, card.top() + 12.0, 30.0, 30.0)
+        self._cover_btn_rect = QRectF()
         self._video_tile_rect = (
             self._video_tile_local_rect.translated(card.topLeft())
             if not self._video_tile_local_rect.isNull()
@@ -1284,16 +1305,6 @@ class TiltCardWidget(QWidget):
                 Qt.AlignmentFlag.AlignCenter,
                 QFontMetrics(bfont).elidedText(label, Qt.TextElideMode.ElideRight, int(cta_r.width() - 12)),
             )
-
-        # Hover-only top-right custom cover button
-        if self._hovered and (self._focused or self.compact):
-            cb_r = self._cover_btn_rect.translated(par_x, par_y)
-            p.setBrush(QColor(12, 16, 26, 225 if self._cover_hovered else 200))
-            p.setPen(QPen(accent2 if self._cover_hovered else QColor(255, 255, 255, 110), 1.1))
-            p.drawRoundedRect(cb_r, 8.0, 8.0)
-            p.setPen(QColor("#ffffff"))
-            p.setFont(QFont("DejaVu Sans", 11))
-            p.drawText(cb_r, Qt.AlignmentFlag.AlignCenter, "🖼")
 
         # Subtle side-card dimming when unfocused
         if not self._focused and not self.compact:
@@ -1325,6 +1336,7 @@ class CarouselStage(QWidget):
     index_changed = pyqtSignal(int)
     launch_requested = pyqtSignal(object)
     video_requested = pyqtSignal(object)
+    cover_changed = pyqtSignal(str)
 
     def __init__(self, *, lang: str = "es", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1402,6 +1414,7 @@ class CarouselStage(QWidget):
             card.clicked.connect(lambda _p, i=idx: self._on_card_clicked(i))
             card.launch_requested.connect(self.launch_requested.emit)
             card.video_requested.connect(self.video_requested.emit)
+            card.cover_changed.connect(self.cover_changed.emit)
             self._cards.append(card)
         self._layout_cards()
         self.index_changed.emit(self._index)
@@ -1692,6 +1705,11 @@ class VideoPreviewWidget(QWidget):
         p.end()
 
 
+def engine_location_supported() -> bool:
+    """The build engine is a relocatable WSL2 disk only on Windows."""
+    return sys.platform == "win32"
+
+
 class PS5RecompHubWindow(QMainWindow):
     """Main Window for Cloudiny PS5RecompHub (Universal Windows Runner)."""
 
@@ -1716,11 +1734,13 @@ class PS5RecompHubWindow(QMainWindow):
         self._update_check: UpdateCheckThread | None = None
         self._stars_loader: StarsLoaderThread | None = None
         self._thumbs_loader: ThumbsLoaderThread | None = None
+        self._ps5_probe_thread: PS5ProbeThread | None = None
         self._bg_threads: list[QThread] = []
         self._stars_by_repo: dict[str, int] = cached_repo_stars()
         self._thumbs_by_port: dict[str, Path] = {}
         self._offline_preview = offline_preview
         self._child_procs: list[subprocess.Popen] = []
+        self._ps5_cfg: PS5ConnectionConfig = load_ps5_config()
 
         self.setWindowTitle(f"{APP_TITLE} — v{__version__}")
         self.resize(1320, 820)
@@ -1731,7 +1751,19 @@ class PS5RecompHubWindow(QMainWindow):
         central.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCentralWidget(central)
 
-        root = QVBoxLayout(central)
+        outer_root = QVBoxLayout(central)
+        outer_root.setContentsMargins(0, 0, 0, 0)
+        outer_root.setSpacing(0)
+
+        self._root_stack = QStackedWidget(central)
+        self._root_stack.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        outer_root.addWidget(self._root_stack, 1)
+
+        self._home_page = QWidget(self._root_stack)
+        self._home_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._root_stack.addWidget(self._home_page)
+
+        root = QVBoxLayout(self._home_page)
         root.setContentsMargins(24, 14, 24, 12)
         root.setSpacing(8)
 
@@ -1756,7 +1788,7 @@ class PS5RecompHubWindow(QMainWindow):
         brand_title_row.addWidget(self._brand_title)
         brand_title_row.addWidget(self._version_btn)
         brand_title_row.addStretch(1)
-        self._brand_sub = QLabel("Cloudiny · Universal PS5 Recomp Hub")
+        self._brand_sub = QLabel("Universal PS5 Recomp Hub")
         self._brand_sub.setStyleSheet("color: #889ab8; font-size: 11px; font-weight: 600;")
         brand_box.addLayout(brand_title_row)
         brand_box.addWidget(self._brand_sub)
@@ -1765,8 +1797,8 @@ class PS5RecompHubWindow(QMainWindow):
         top.addSpacing(14)
 
         self._search = QLineEdit()
-        self._search.setMinimumWidth(290)
-        self._search.setMaximumWidth(460)
+        self._search.setMinimumWidth(220)
+        self._search.setMaximumWidth(420)
         self._search.setClearButtonEnabled(True)
         self._search.setStyleSheet(
             """
@@ -1789,12 +1821,6 @@ class PS5RecompHubWindow(QMainWindow):
 
         top.addStretch(1)
 
-        self._local_btn = QPushButton()
-        self._local_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._local_btn.setStyleSheet(self._pill_btn_css(accent=True))
-        self._local_btn.clicked.connect(self._pick_local_appimage)
-        top.addWidget(self._local_btn)
-
         self._view_btn = QPushButton()
         self._view_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._view_btn.setStyleSheet(self._pill_btn_css())
@@ -1806,6 +1832,50 @@ class PS5RecompHubWindow(QMainWindow):
         self._wsl_btn.setStyleSheet(self._pill_btn_css())
         self._wsl_btn.clicked.connect(self._on_wsl_badge_clicked)
         top.addWidget(self._wsl_btn)
+
+        self._ps5_btn = QPushButton("● Connect PS5")
+        self._ps5_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ps5_btn.clicked.connect(self._on_ps5_btn_clicked)
+        top.addWidget(self._ps5_btn)
+
+        icon_pill_css = (
+            "QPushButton {"
+            "  background: rgba(15, 22, 38, 210); color: #dce7fa;"
+            "  border: 1px solid rgba(255,255,255,36); border-radius: 16px;"
+            "  padding: 0px; font-size: 13px; font-weight: 700;"
+            "}"
+            "QPushButton:hover {"
+            "  background: rgba(28, 40, 66, 230); border-color: rgba(245,197,66,145); color: #ffffff;"
+            "}"
+        )
+        # "⋮" overflow menu (Windows only: the build engine lives in a WSL2 disk there).
+        self._menu_btn = QPushButton("⋮")
+        self._menu_btn.setFixedSize(34, 32)
+        self._menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._menu_btn.setStyleSheet(icon_pill_css + "QPushButton::menu-indicator { image: none; width: 0px; }")
+        self._menu_btn.setToolTip("More options")
+        self._overflow_menu = QMenu(self)
+        self._engine_location_action = self._overflow_menu.addAction("Build Engine Location...")
+        self._engine_location_action.triggered.connect(self._open_engine_location)
+        self._menu_btn.setMenu(self._overflow_menu)
+        self._menu_btn.setVisible(engine_location_supported())
+        top.addWidget(self._menu_btn)
+
+        self._fullscreen_btn = QPushButton("⛶")
+        self._fullscreen_btn.setFixedSize(34, 32)
+        self._fullscreen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fullscreen_btn.setStyleSheet(icon_pill_css)
+        self._fullscreen_btn.setToolTip("Toggle Fullscreen (F11)")
+        self._fullscreen_btn.clicked.connect(self._toggle_fullscreen)
+        top.addWidget(self._fullscreen_btn)
+
+        self._close_btn = QPushButton("✕")
+        self._close_btn.setFixedSize(34, 32)
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setStyleSheet(icon_pill_css)
+        self._close_btn.setToolTip("Close PS5RecompHub")
+        self._close_btn.clicked.connect(self.close)
+        top.addWidget(self._close_btn)
 
         root.addLayout(top)
 
@@ -1832,7 +1902,8 @@ class PS5RecompHubWindow(QMainWindow):
 
         self._carousel = CarouselStage(lang=self.lang, parent=self)
         self._carousel.index_changed.connect(self._on_carousel_index_changed)
-        self._carousel.launch_requested.connect(self._launch_port)
+        self._carousel.launch_requested.connect(self.open_port_workspace)
+        self._carousel.cover_changed.connect(self._on_port_cover_changed)
         self._carousel.video_requested.connect(lambda port: self._open_gameplay_video(port))
         self._stack.addWidget(self._carousel)
 
@@ -2017,28 +2088,40 @@ class PS5RecompHubWindow(QMainWindow):
         self._dots: list[QPushButton] = []
         root.addLayout(dots_row)
 
-        # ── Bottom Status & Legend Bar ───────────────────────────────────────
+        # ── Bottom Status & Credit Bar ───────────────────────────────────────
         bottom = QHBoxLayout()
-        bottom.setSpacing(12)
+        bottom.setSpacing(10)
 
         self._status_label = QLabel()
         self._status_label.setStyleSheet("color: #9bb0cf; font-size: 11.5px;")
+        self._status_label.setMinimumWidth(120)
         bottom.addWidget(self._status_label, 1)
 
-        self._nav_hint = QLabel()
-        self._nav_hint.setStyleSheet("color: #6f82a3; font-size: 11px; font-weight: 600;")
-        bottom.addWidget(self._nav_hint)
+        self._credit_lbl = QLabel("Developed by Cloudiny")
+        self._credit_lbl.setStyleSheet("color: #889ab8; font-size: 11.5px; font-weight: 600;")
+        bottom.addWidget(self._credit_lbl)
 
-        self._site_btn = QPushButton("cloudiny.github.io ↗")
+        self._site_btn = QPushButton("GitHub ↗")
         self._site_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._site_btn.setToolTip(GITHUB_PROFILE_URL)
         self._site_btn.setStyleSheet(
             "QPushButton { background: transparent; color: #f5c542; border: none; font-size: 11.5px; font-weight: 700; }"
             "QPushButton:hover { color: #ffe082; text-decoration: underline; }"
         )
-        self._site_btn.clicked.connect(lambda: webbrowser.open(HUB_URL))
+        self._site_btn.clicked.connect(lambda: webbrowser.open(GITHUB_PROFILE_URL))
         bottom.addWidget(self._site_btn)
 
         root.addLayout(bottom)
+
+        self._workspace = GameWorkspaceWidget(offline_preview=offline_preview, parent=self._root_stack)
+        self._root_stack.addWidget(self._workspace)
+        self._workspace.back_requested.connect(self.return_home)
+        self._workspace.classic_builder_requested.connect(lambda p: self._launch_port_classic(p))
+        self._workspace.cover_updated.connect(self._on_port_cover_changed)
+        self._workspace.fullscreen_toggle_requested.connect(self._toggle_fullscreen)
+        self._workspace.close_requested.connect(self.close)
+        self._workspace.ps5_config_changed.connect(self._on_ps5_config_updated)
+        self._workspace.hints_changed.connect(self._on_workspace_hints_changed)
 
         # Smooth ambient glow interpolation timer (runs only while transitioning, 0% CPU idle!)
         self._bg_timer = QTimer(self)
@@ -2050,8 +2133,11 @@ class PS5RecompHubWindow(QMainWindow):
         self._set_catalog(entries)
         self._apply_translations()
         self._apply_view_mode()
+        self._render_ps5_badge(self._ps5_cfg, connected=None)
 
         if not offline_preview:
+            if self._ps5_cfg.host:
+                self._start_ps5_probe(self._ps5_cfg)
             self._cat_loader = CatalogLoaderThread(self)
             self._track_bg_thread(self._cat_loader)
             self._cat_loader.loaded.connect(self._on_live_catalog)
@@ -2153,8 +2239,6 @@ class PS5RecompHubWindow(QMainWindow):
         self._eyebrow.setText(tr["eyebrow"])
         self._headline.setText(tr["headline"])
         self._search.setPlaceholderText(tr["search_placeholder"])
-        self._local_btn.setText(tr["local_appimage"])
-        self._nav_hint.setText(tr["nav_hint"])
         self._status_label.setText(tr["footer_ready"])
         self._view_btn.setText(tr["view_grid"] if self._view_mode == "carousel" else tr["view_carousel"])
         self._carousel.set_lang("en")
@@ -2256,8 +2340,9 @@ class PS5RecompHubWindow(QMainWindow):
         for idx, port in enumerate(self._filtered_ports):
             card = TiltCardWidget(port, lang=self.lang, compact=True, parent=self._grid_container)
             card.setFixedSize(card_w, card_h)
-            card.launch_requested.connect(self._launch_port)
-            card.clicked.connect(lambda p: self._launch_port(p))
+            card.launch_requested.connect(self.open_port_workspace)
+            card.clicked.connect(lambda p: self.open_port_workspace(p))
+            card.cover_changed.connect(self._on_port_cover_changed)
             self._sync_card_metadata(card)
             self._grid_layout.addWidget(card, idx // cols, idx % cols, Qt.AlignmentFlag.AlignCenter)
             self._grid_cards.append(card)
@@ -2444,6 +2529,7 @@ class PS5RecompHubWindow(QMainWindow):
     def _on_runtime_probed(self, status: RuntimeStatus) -> None:
         self._runtime_status = status
         self._render_wsl_badge(status)
+        self._workspace.set_runtime_status(status)
 
     def _render_wsl_badge(self, status: RuntimeStatus) -> None:
         tr = STRINGS
@@ -2492,6 +2578,21 @@ class PS5RecompHubWindow(QMainWindow):
         self._active_worker = worker
         worker.start()
 
+    def _engine_build_running(self) -> bool:
+        if self._workspace.is_write_busy():
+            return True
+        return self._active_worker is not None and self._active_worker.isRunning()
+
+    def _open_engine_location(self) -> None:
+        """Show the Windows-only "Build Engine Location..." dialog (move the WSL disk)."""
+        if not engine_location_supported():
+            return
+        from hub.engine_location import EngineLocationDialog
+
+        dlg = EngineLocationDialog(self, is_build_running=self._engine_build_running)
+        dlg.exec()
+        self._on_runtime_prepared(self._status_label.text())
+
     def _on_runtime_prepared(self, msg: str) -> None:
         self._status_label.setText(msg)
         self._status_probe = StatusProbeThread(self)
@@ -2509,10 +2610,122 @@ class PS5RecompHubWindow(QMainWindow):
         if path:
             self._start_launch_worker(port=None, local_appimage=Path(path))
 
-    def _launch_port(self, port: PortEntry) -> None:
+    def open_port_workspace(self, port: PortEntry) -> None:
+        """Transition into the unified GameWorkspaceWidget for the selected port."""
+        if port is None:
+            return
+        if self._workspace.is_write_busy():
+            msg = "Workspace build or transfer in progress — please wait or cancel before switching ports."
+            self._status_label.setText(msg)
+            self._workspace.show_busy_notice(msg)
+            return
+        self._workspace.set_ps5_config(load_ps5_config())
+        self._workspace.set_port(port)
+        self._root_stack.setCurrentIndex(1)
+        self._workspace.setFocus()
+
+    _open_workspace = open_port_workspace
+
+    def return_home(self) -> None:
+        """Return cleanly from GameWorkspaceWidget to the Home Carousel/Grid view."""
+        if self._workspace.is_write_busy():
+            msg = "Workspace build or transfer in progress — please wait or cancel before returning home."
+            self._status_label.setText(msg)
+            self._workspace.show_busy_notice(msg)
+            return
+        self._root_stack.setCurrentIndex(0)
+        self._update_active_summary()
+        self.setFocus()
+
+    _return_home = return_home
+
+    def _on_workspace_hints_changed(self, _hints: list[tuple[str, str]]) -> None:
+        pass
+
+    def _on_port_cover_changed(self, port_id: str) -> None:
+        c = self._carousel.card_for_port(port_id)
+        if c is not None:
+            c.reload_cover()
+        for gc in self._grid_cards:
+            if gc.port.id == port_id:
+                gc.reload_cover()
+
+    def _toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            self._fullscreen_btn.setToolTip("Toggle Fullscreen (F11)")
+        else:
+            self.showFullScreen()
+            self._fullscreen_btn.setToolTip("Exit Fullscreen (F11)")
+
+    def _render_ps5_badge(
+        self,
+        cfg: PS5ConnectionConfig,
+        *,
+        connected: bool | None = None,
+        roots: list[str] | None = None,
+        error: str = "",
+    ) -> None:
+        storage_short = "M.2" if cfg.storage_root == "/mnt/ext1" else "SSD"
+        storage_desc = "M.2 Expansion SSD (/mnt/ext1)" if cfg.storage_root == "/mnt/ext1" else "Internal SSD (/data)"
+        if not cfg.host:
+            dot, text = "#7cb8ff", f"Connect PS5 ({storage_short})"
+            tip = f"Configure PlayStation 5 FTP connection · Target storage: {storage_desc}"
+        elif connected is True:
+            dot, text = "#38d39f", f"PS5 {cfg.host} · {storage_short}"
+            extra = f" · detected: {', '.join(roots)}" if roots else ""
+            tip = f"PS5 FTP connected at {cfg.host}:{cfg.port} · Target: {storage_desc}{extra}"
+        elif connected is False:
+            dot, text = "#f5c542", f"PS5 {cfg.host} · {storage_short}"
+            tip = f"PS5 FTP unreachable at {cfg.host}:{cfg.port} · Target: {storage_desc} · {error}"
+        else:
+            dot, text = "#7cb8ff", f"PS5 {cfg.host} · {storage_short}"
+            tip = f"Configured PS5 FTP: {cfg.host}:{cfg.port} · Target: {storage_desc} (click to configure or test)"
+        self._ps5_btn.setText(f"● {text}")
+        self._ps5_btn.setToolTip(tip)
+        self._ps5_btn.setStyleSheet(
+            f"QPushButton {{"
+            f"  background: rgba(13, 20, 34, 220); color: {dot};"
+            f"  border: 1px solid {dot}; border-radius: 16px;"
+            f"  padding: 7px 13px; font-size: 11.5px; font-weight: 700;"
+            f"}}"
+            f"QPushButton:hover {{ background: rgba(24, 34, 56, 235); }}"
+        )
+
+    def _start_ps5_probe(self, cfg: PS5ConnectionConfig) -> None:
+        if self._offline_preview or not cfg.host:
+            return
+        if self._ps5_probe_thread is not None and self._ps5_probe_thread.isRunning():
+            return
+        thr = PS5ProbeThread(cfg, self)
+        self._ps5_probe_thread = thr
+        self._track_bg_thread(thr)
+        thr.probed.connect(self._on_ps5_probed)
+        thr.start()
+
+    def _on_ps5_probed(self, cfg: PS5ConnectionConfig, roots: list[str], error: str) -> None:
+        if cfg.host == self._ps5_cfg.host and cfg.port == self._ps5_cfg.port:
+            self._render_ps5_badge(cfg, connected=(not error), roots=roots, error=error)
+
+    def _on_ps5_config_updated(self, cfg: PS5ConnectionConfig) -> None:
+        self._ps5_cfg = cfg
+        self._workspace.set_ps5_config(cfg)
+        self._render_ps5_badge(cfg, connected=None)
+
+    def _on_ps5_btn_clicked(self) -> None:
+        dlg = PS5ConnectionDialog(config=load_ps5_config(), parent=self)
+        if dlg.exec():
+            cfg = dlg.connection_config()
+            save_ps5_config(cfg)
+            self._on_ps5_config_updated(cfg)
+            self._start_ps5_probe(cfg)
+
+    def _launch_port_classic(self, port: PortEntry) -> None:
         if port.release_soon or not port.repo:
             return
         self._start_launch_worker(port=port, local_appimage=None)
+
+    _launch_port = _launch_port_classic
 
     def _start_launch_worker(self, *, port: PortEntry | None, local_appimage: Path | None) -> None:
         if self._active_worker is not None and self._active_worker.isRunning():
@@ -2592,12 +2805,27 @@ class PS5RecompHubWindow(QMainWindow):
             self._status_label.setText("Operation in progress — please wait before closing.")
             event.ignore()
             return
+        if self._workspace.is_busy():
+            msg = "Workspace operation in progress — please wait or cancel before closing."
+            self._status_label.setText(msg)
+            self._workspace.show_busy_notice(msg)
+            event.ignore()
+            return
+
+        self._workspace.shutdown_workers()
 
         seen: set[int] = set()
         threads: list[QThread] = []
         named = [
             getattr(self, attr, None)
-            for attr in ("_thumbs_loader", "_stars_loader", "_cat_loader", "_update_check", "_status_probe")
+            for attr in (
+                "_thumbs_loader",
+                "_stars_loader",
+                "_cat_loader",
+                "_update_check",
+                "_status_probe",
+                "_ps5_probe_thread",
+            )
         ]
         for thr in (*self._bg_threads, *named):
             if isinstance(thr, QThread) and id(thr) not in seen:
@@ -2683,6 +2911,12 @@ class PS5RecompHubWindow(QMainWindow):
         QMessageBox.critical(self, "Hub Update Failed", err)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_F11:
+            self._toggle_fullscreen()
+            return
+        if self._root_stack.currentIndex() == 1:
+            super().keyPressEvent(event)
+            return
         if self._search.hasFocus():
             if event.key() == Qt.Key.Key_Escape:
                 self._search.clearFocus()
@@ -2696,7 +2930,7 @@ class PS5RecompHubWindow(QMainWindow):
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._view_mode == "carousel":
             port = self._carousel.active_port()
             if port is not None:
-                self._launch_port(port)
+                self.open_port_workspace(port)
         elif event.key() == Qt.Key.Key_G:
             self._toggle_view_mode()
         elif event.key() == Qt.Key.Key_F and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -2705,10 +2939,41 @@ class PS5RecompHubWindow(QMainWindow):
             super().keyPressEvent(event)
 
 
+def _parse_launch_flags(argv: list[str] | None) -> tuple[bool | None, list[str]]:
+    """Parse --fullscreen / --windowed flags and return (fullscreen_override, qt_argv)."""
+    raw = list(sys.argv if argv is None else argv)
+    if raw and not raw[0].startswith("-"):
+        prog = raw[0]
+        to_parse = raw[1:]
+    else:
+        prog = "ps5-recomp-hub"
+        to_parse = raw
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--fullscreen", action="store_true", default=False)
+    parser.add_argument("--windowed", action="store_true", default=False)
+    ns, unknown = parser.parse_known_args(to_parse)
+
+    override: bool | None = None
+    if ns.windowed:
+        override = False
+    elif ns.fullscreen:
+        override = True
+    return override, [prog, *unknown]
+
+
 def launch_hub(argv: list[str] | None = None, *, offline_preview: bool = False) -> int:
-    app = QApplication.instance() or QApplication(argv or sys.argv)
+    fs_override, qt_argv = _parse_launch_flags(argv)
+    app = QApplication.instance() or QApplication(qt_argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
     win = PS5RecompHubWindow(offline_preview=offline_preview)
-    win.show()
+    if fs_override is not None:
+        use_fullscreen = fs_override
+    else:
+        use_fullscreen = False if offline_preview else get_start_fullscreen()
+    if use_fullscreen:
+        win.showFullScreen()
+    else:
+        win.show()
     return int(app.exec())

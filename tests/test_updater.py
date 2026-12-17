@@ -89,7 +89,7 @@ def _write_core_zip(
 
 
 def test_version_abi_and_dynamic_user_agents() -> None:
-    assert hub.__version__ == "0.2.1"
+    assert hub.__version__ == "0.3.0"
     assert hub.RUNTIME_ABI_VERSION == 2
     assert f"PS5RecompHub/{hub.__version__}" in catalog.USER_AGENT
     assert f"PS5RecompHub/{hub.__version__}" in wsl_runtime.USER_AGENT
@@ -937,3 +937,49 @@ def test_replace_with_retry_uses_six_attempts_with_progressive_backoff(
     assert calls["count"] == 6
     assert sleeps == [0.05, 0.1, 0.15, 0.2, 0.25]
     assert dst.read_text(encoding="utf-8") == "new"
+
+
+def test_v0_2_x_install_upgrades_cleanly_to_v0_3_0_core_update_zip(tmp_path: Path) -> None:
+    from hub.updater import apply_windows_core_update
+    from scripts.make_windows_hub import build_core_update_zip
+
+    core_zip = build_core_update_zip(tmp_path / "PS5RecompHub-v0.3.0-windows-core-update.zip")
+    assert core_zip.is_file()
+
+    expected_new_modules = {
+        "hub/artwork.py",
+        "hub/ps5_ftp.py",
+        "hub/engine_runner.py",
+        "hub/mods.py",
+        "hub/console_ui.py",
+        "hub/game_workspace.py",
+    }
+
+    with zipfile.ZipFile(core_zip, "r") as zf:
+        names = set(zf.namelist())
+        assert "manifest.json" in names
+        manifest_in_zip = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest_in_zip["version"] == "0.3.0"
+        assert manifest_in_zip["min_runtime_abi"] == 2
+        assert expected_new_modules.issubset(names)
+        assert not any("wsl-rootfs.tar" in n for n in names)
+        assert not any("ps5-kit-v1.tar.zst" in n for n in names)
+
+    install = _make_fake_windows_install(tmp_path / "v021_win")
+    (install / "project" / "hub" / "__init__.py").write_text('__version__ = "0.2.1"\n', encoding="utf-8")
+
+    applied_manifest = apply_windows_core_update(core_zip, install)
+    assert applied_manifest["version"] == "0.3.0"
+    assert applied_manifest["min_runtime_abi"] == 2
+
+    upgraded_hub = install / "project" / "hub"
+    assert '0.3.0' in (upgraded_hub / "__init__.py").read_text(encoding="utf-8")
+    assert not (upgraded_hub / "stale_old_module.py").exists()
+    for mod in expected_new_modules:
+        assert (install / "project" / mod).is_file(), f"Missing upgraded module {mod}"
+
+    # Runtime, rootfs, SDK, and user output preserved untouched
+    assert (install / "project" / "wsl-rootfs.tar").read_bytes() == b"BIG-ROOTFS"
+    assert (install / "project" / "ps5-kit-v1.tar.zst").read_bytes() == b"BIG-SDK"
+    assert (install / "runtime" / "pythonw.exe").read_bytes() == b"PYEXE"
+    assert (install / "out" / "save.txt").read_text(encoding="utf-8") == "keep-me"

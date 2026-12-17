@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +32,7 @@ from hub import (
     __version__,
     data_home,
     hub_root,
+    urlopen_tls,
 )
 
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
@@ -115,7 +118,7 @@ def resolve_bundled_sdk(base_root: Path | None = None) -> tuple[Path, Path]:
     return root / "project" / SDK_ARCHIVE, root / "project" / f"{SDK_ARCHIVE}.sha256"
 
 
-def _wsl(*args: Any, timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
+def _wsl(*args: Any, timeout: int = 120, timeout_msg: str | None = None) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
             ["wsl.exe", *map(str, args)],
@@ -132,13 +135,16 @@ def _wsl(*args: Any, timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            "WSL2 did not respond in time. Verify Windows virtualization is enabled; "
-            "no personal WSL distributions were modified."
+            timeout_msg
+            or (
+                "WSL2 did not respond in time. Verify Windows virtualization is enabled; "
+                "no personal WSL distributions were modified."
+            )
         ) from exc
 
 
-def _checked(*args: Any, timeout: int = 120) -> str:
-    proc = _wsl(*args, timeout=timeout)
+def _checked(*args: Any, timeout: int = 120, timeout_msg: str | None = None) -> str:
+    proc = _wsl(*args, timeout=timeout, timeout_msg=timeout_msg)
     if proc.returncode:
         out = decode_wsl(proc.stdout)
         err = decode_wsl(proc.stderr)
@@ -235,7 +241,7 @@ def ensure_linux_ps5_kit(progress: ProgressCb | None = None) -> Path:
             headers={"User-Agent": USER_AGENT},
         )
         downloaded = 0
-        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+        with urlopen_tls(req, timeout=120) as resp, tmp.open("wb") as out:
             cl = resp.headers.get("Content-Length")
             total = int(cl) if cl and cl.isdigit() else 0
             while True:
@@ -493,6 +499,256 @@ def ensure_shared_sdk(progress: ProgressCb | None = None, base_root: Path | None
     return SHARED_SDK_LINUX_DIR
 
 
+# ── Build engine (WSL disk) relocation ─────────────────────────────────────────
+_LXSS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
+_MOVE_FREE_MARGIN = 10 * 1024**3
+_MOVE_UNSUPPORTED_RE = re.compile(
+    r"invalid command line|unknown option|unrecognized option|not recognized|usage:",
+    re.IGNORECASE,
+)
+_DRIVE_TYPES = {0: "Unknown", 1: "Unavailable", 2: "Removable", 3: "Fixed", 4: "Network", 5: "CD-ROM", 6: "RAM disk"}
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _lxss_distro_subkey(distro: str) -> str | None:
+    import winreg  # type: ignore[import-not-found]
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _LXSS_KEY) as root:
+        idx = 0
+        while True:
+            try:
+                name = winreg.EnumKey(root, idx)
+            except OSError:
+                return None
+            idx += 1
+            try:
+                with winreg.OpenKey(root, name) as key:
+                    dist_name, _ = winreg.QueryValueEx(key, "DistributionName")
+            except OSError:
+                continue
+            if str(dist_name).casefold() == distro.casefold():
+                return f"{_LXSS_KEY}\\{name}"
+
+
+def _read_lxss_base_path(distro: str = DISTRO) -> Path | None:
+    """BasePath of *distro* from HKCU\\...\\Lxss (Windows only)."""
+    import winreg  # type: ignore[import-not-found]
+
+    try:
+        sub = _lxss_distro_subkey(distro)
+        if sub is None:
+            return None
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub) as key:
+            base, _ = winreg.QueryValueEx(key, "BasePath")
+    except OSError:
+        return None
+    raw = str(base)
+    if raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    return Path(raw)
+
+
+def _set_default_uid(uid: int, distro: str = DISTRO) -> None:
+    """Restore the distro's default login user (``DefaultUid``) after an import."""
+    import winreg  # type: ignore[import-not-found]
+
+    sub = _lxss_distro_subkey(distro)
+    if sub is None:
+        raise RuntimeError(f"{distro} is not registered in WSL.")
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "DefaultUid", 0, winreg.REG_DWORD, int(uid))
+
+
+def wsl_distro_location(distro: str = DISTRO) -> Path | None:
+    """Folder holding the build engine's ext4.vhdx, or None (not Windows / not installed)."""
+    if not _is_windows():
+        return None
+    return _read_lxss_base_path(distro)
+
+
+def wsl_disk_usage(distro: str = DISTRO) -> int | None:
+    """Size in bytes of the build engine's ext4.vhdx, or None when unknown."""
+    loc = wsl_distro_location(distro)
+    if loc is None:
+        return None
+    vhdx = loc / "ext4.vhdx"
+    try:
+        return vhdx.stat().st_size
+    except OSError:
+        return None
+
+
+def _existing_ancestor(path: Path) -> Path:
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def describe_drive(path: Path) -> dict[str, Any]:
+    """Free/total space and drive type (Fixed, Removable, Network...) for *path*'s volume."""
+    anchor = _existing_ancestor(Path(path))
+    usage = shutil.disk_usage(anchor)
+    kind = "Local"
+    if _is_windows():
+        try:
+            import ctypes
+
+            root = Path(anchor).anchor or str(anchor)
+            kind = _DRIVE_TYPES.get(int(ctypes.windll.kernel32.GetDriveTypeW(root)), "Unknown")  # type: ignore[attr-defined]
+        except (OSError, AttributeError, ValueError):
+            kind = "Unknown"
+    return {"root": Path(anchor).anchor or str(anchor), "free": int(usage[2]), "total": int(usage[0]), "type": kind}
+
+
+def list_candidate_drives() -> list[dict[str, Any]]:
+    """Writable local drives that could hold the build engine (Windows only)."""
+    if not _is_windows():
+        return []
+    roots = [f"{chr(c)}:\\" for c in range(ord("C"), ord("Z") + 1) if os.path.exists(f"{chr(c)}:\\")]
+    out: list[dict[str, Any]] = []
+    for root in roots:
+        try:
+            info = describe_drive(Path(root))
+        except OSError:
+            continue
+        if info["type"] in ("Fixed", "Removable"):
+            out.append(info)
+    return out
+
+
+def _verify_engine(distro: str) -> bool:
+    proc = _wsl("-d", distro, "-u", WSL_USER, "--cd", "/", "--exec", "/bin/cat", MARKER_PATH, timeout=180)
+    return proc.returncode == 0 and decode_wsl(proc.stdout).strip() == MARKER
+
+
+def move_wsl_distro(
+    target_dir: Path | str,
+    progress_cb: ProgressCb | None = None,
+    *,
+    build_running: bool = False,
+    distro: str = DISTRO,
+) -> Path:
+    """Relocate the build engine's WSL disk to *target_dir* (e.g. an external SSD).
+
+    Tries ``wsl --manage <distro> --move``; on WSL builds without it, falls back to
+    export -> unregister -> import (the export archive is kept until the new location
+    is verified, and is re-imported at the old location if anything fails). The fallback
+    needs room for the archive too (about 2x the disk size + 10 GiB).
+
+    Limitation: "--move is unsupported" is detected from WSL's English messages; on a
+    localized WSL an unsupported option is reported as a normal move failure (nothing is
+    unregistered).
+    """
+    if not _is_windows():
+        raise NotImplementedError("Moving the build engine is only available on Windows.")
+    if build_running:
+        raise RuntimeError("Wait for the current build to finish before moving the build engine.")
+
+    def report(pct: int, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(pct, msg)
+
+    current = wsl_distro_location(distro)
+    if current is None:
+        raise RuntimeError(f"The build engine ({distro}) is not installed yet.")
+    target = Path(target_dir)
+    cur_norm = os.path.normcase(os.path.abspath(current))
+    tgt_norm = os.path.normcase(os.path.abspath(target))
+    if tgt_norm == cur_norm or tgt_norm.startswith(cur_norm + os.sep):
+        raise RuntimeError("Choose a folder outside the current build engine location.")
+    if (target / "ext4.vhdx").exists():
+        raise RuntimeError(f"{target} already contains a WSL disk (ext4.vhdx). Choose an empty folder.")
+
+    vhdx_size = wsl_disk_usage(distro) or 0
+    free = int(shutil.disk_usage(_existing_ancestor(target))[2])
+    needed = vhdx_size + _MOVE_FREE_MARGIN
+    if free < needed:
+        raise RuntimeError(
+            f"Not enough free space on {target.anchor or target}: {needed / 1024**3:.1f} GiB needed "
+            f"(engine disk + 10 GiB), {free / 1024**3:.1f} GiB free space available."
+        )
+
+    report(5, f"Stopping the build engine ({distro})...")
+    _wsl("--terminate", distro, timeout=120)
+
+    slow_msg = (
+        "Moving the build engine took longer than 4 hours and was stopped waiting. "
+        "Check the target drive, then reopen Build Engine Location."
+    )
+    report(10, f"Moving the build engine to {target}...")
+    _wsl("--terminate", distro, timeout=120)  # again, right before the move (a probe may have woken it)
+    moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600, timeout_msg=slow_msg)
+    if moved.returncode == 0:
+        report(90, "Verifying the build engine at its new location...")
+        if not _verify_engine(distro):
+            raise RuntimeError("The build engine was moved but did not start correctly. Run Build again to repair it.")
+        report(100, f"Build engine moved to {target}.")
+        return target
+
+    detail = "\n".join(p for p in (decode_wsl(moved.stdout), decode_wsl(moved.stderr)) if p)
+    if not _MOVE_UNSUPPORTED_RE.search(detail):
+        raise RuntimeError(f"Moving the build engine failed (rc={moved.returncode}): {detail}")
+
+    # Fallback for WSL versions without `--manage --move`: the export archive and the new disk
+    # coexist on the target drive, so require room for both.
+    fallback_needed = 2 * vhdx_size + _MOVE_FREE_MARGIN
+    free = int(shutil.disk_usage(_existing_ancestor(target))[2])
+    if free < fallback_needed:
+        raise RuntimeError(
+            f"This WSL version cannot move disks directly and needs {fallback_needed / 1024**3:.1f} GiB "
+            f"(2x engine disk + 10 GiB) on {target.anchor or target}; only {free / 1024**3:.1f} GiB free "
+            "space available. Nothing was changed. Update WSL (wsl --update) or free up space."
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    archive = target / f"{distro}-export.tar"
+    report(15, "This WSL version cannot move disks directly; exporting the build engine (this can take a while)...")
+    try:
+        _checked("--export", distro, archive, timeout=4 * 3600, timeout_msg=slow_msg)
+        if not archive.is_file() or archive.stat().st_size == 0:
+            raise RuntimeError("the export archive is empty")
+    except Exception as exc:
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"Exporting the build engine failed ({exc}); nothing was changed.") from exc
+
+    report(55, "Unregistering the build engine at the old location...")
+    _checked("--unregister", distro, timeout=600)
+    report(65, f"Importing the build engine at {target}...")
+    try:
+        _checked("--import", distro, target, archive, "--version", "2", timeout=4 * 3600, timeout_msg=slow_msg)
+        uid = int(_checked("-d", distro, "-u", "root", "--exec", "id", "-u", WSL_USER).strip())
+        _set_default_uid(uid, distro)
+        if not _verify_engine(distro):
+            raise RuntimeError("the imported build engine failed verification")
+    except Exception as exc:
+        report(70, "Import failed; restoring the build engine at its previous location...")
+        restored = False
+        try:
+            _wsl("--unregister", distro, timeout=600)
+            _checked("--import", distro, current, archive, "--version", "2", timeout=4 * 3600, timeout_msg=slow_msg)
+            uid = int(_checked("-d", distro, "-u", "root", "--exec", "id", "-u", WSL_USER).strip())
+            _set_default_uid(uid, distro)
+            restored = _verify_engine(distro)
+        except Exception:
+            restored = False
+        where = "restored at its previous location" if restored else f"backed up in {archive}"
+        raise RuntimeError(f"Moving the build engine failed ({exc}). The engine was {where}.") from exc
+
+    report(95, "Removing the temporary export...")
+    try:
+        archive.unlink()
+    except OSError:
+        pass
+    report(100, f"Build engine moved to {target}.")
+    return target
+
+
 def ensure_wsl_7zip(distro: str = DISTRO, progress: ProgressCb | None = None) -> bool:
     """Ensure `7z` (`p7zip-full`) is available inside PS5RecompHub-v2 (best-effort, offline-safe)."""
     probe = _wsl(
@@ -539,6 +795,43 @@ def ensure_wsl_7zip(distro: str = DISTRO, progress: ProgressCb | None = None) ->
     return False
 
 
+def ensure_wsl_build_headers(distro: str = DISTRO, progress: ProgressCb | None = None) -> bool:
+    """Ensure C/C++ dev headers required by PS5 port builders exist in PS5RecompHub-v2.
+
+    Covers libopus-dev (/usr/include/opus), glslang-dev (/usr/include/glslang),
+    libshaderc-dev (/usr/include/shaderc/shaderc.h), and libvulkan-memory-allocator-dev
+    (with /usr/include/vma/vk_mem_alloc.h symlink matching Arch/Linux layout).
+    """
+    check_cmd = (
+        "[ -d /usr/include/opus ] && [ -d /usr/include/glslang ] && "
+        "[ -f /usr/include/shaderc/shaderc.h ] && [ -f /usr/include/vma/vk_mem_alloc.h ]"
+    )
+    probe = _wsl("-d", distro, "-u", WSL_USER, "--cd", "/", "--exec", "/bin/sh", "-c", check_cmd, timeout=20)
+    if probe.returncode == 0:
+        return True
+
+    if progress:
+        progress(35, "[WSL2] Installing required C/C++ build headers (opus, vma, glslang, shaderc)...")
+    install_cmd = (
+        "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
+        "libopus-dev glslang-dev libshaderc-dev libvulkan-memory-allocator-dev && "
+        "if [ -f /usr/include/vk_mem_alloc.h ] && [ ! -e /usr/include/vma/vk_mem_alloc.h ]; then "
+        "mkdir -p /usr/include/vma && ln -sf /usr/include/vk_mem_alloc.h /usr/include/vma/vk_mem_alloc.h; fi"
+    )
+    try:
+        install = _wsl("-d", distro, "-u", "root", "--cd", "/", "--exec", "/bin/sh", "-c", install_cmd, timeout=240)
+        if install.returncode == 0:
+            if progress:
+                progress(38, "[WSL2] Build headers ready.")
+            return True
+    except RuntimeError:
+        pass
+    if progress:
+        progress(38, "[WSL2] Optional build headers skipped (offline or apt unavailable).")
+    return False
+
+
 def _slug_from_name(path: Path) -> str:
     stem = path.name
     for suffix in (".AppImage", ".appimage"):
@@ -569,6 +862,7 @@ def extract_appimage_windows(
     distro = ensure_universal_distro(progress, base_root=base_root)
     ensure_shared_sdk(progress, base_root=base_root)
     ensure_wsl_7zip(distro, progress=progress)
+    ensure_wsl_build_headers(distro, progress=progress)
 
     digest = file_sha256(appimage_path)
     short = digest[:12]
@@ -773,3 +1067,547 @@ print(json.dumps({
         windows_project_root=win_project,
         port_config=info.get("port_config") or {},
     )
+
+
+def _locate_appimage_project_rel(stage: Path) -> Path:
+    """Locate the relative project root inside an extracted ``squashfs-root`` directory."""
+    sq = stage / "squashfs-root"
+    share = sq / "usr" / "share"
+    if share.is_dir():
+        for child in sorted(share.iterdir()):
+            if (child / "builder" / "__init__.py").is_file() or (child / "port_config.json").is_file():
+                return child.relative_to(stage)
+    for init_py in sorted(sq.rglob("builder/__init__.py")):
+        return init_py.parent.parent.relative_to(stage)
+    for cfg_file in sorted(sq.rglob("port_config.json")):
+        return cfg_file.parent.relative_to(stage)
+    raise RuntimeError("No PS5 builder/ package or port_config.json found inside AppImage")
+
+
+def extract_appimage_linux(
+    appimage_path: Path,
+    *,
+    progress: ProgressCb | None = None,
+) -> ExtractedAppImage:
+    """Extract a Linux ``.AppImage`` natively via ``--appimage-extract`` with SHA-256 caching."""
+    appimage_path = Path(appimage_path).resolve()
+    if not appimage_path.is_file():
+        raise FileNotFoundError(f"AppImage not found: {appimage_path}")
+
+    digest = file_sha256(appimage_path)
+    cache_id = f"{_slug_from_name(appimage_path)}-{digest[:12]}"
+    apps_base = data_home() / "apps"
+    dest = apps_base / cache_id
+    meta_file = dest / "meta.json"
+
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            linux_root = Path(str(meta.get("linux_project_root", "")))
+            if (
+                str(linux_root)
+                and meta.get("appimage_sha256") == digest
+                and int(meta.get("schema_version", 1)) >= _EXTRACT_SCHEMA_VERSION
+                and (
+                    (linux_root / "builder" / "__init__.py").is_file()
+                    or (linux_root / "port_config.json").is_file()
+                )
+            ):
+                if progress:
+                    progress(95, f"[AppImage] Cached extraction ready ({cache_id}).")
+                return ExtractedAppImage(
+                    cache_id=cache_id,
+                    appimage_sha256=digest,
+                    slug=str(meta.get("slug", cache_id)),
+                    linux_project_root=str(linux_root),
+                    windows_project_root=linux_root,
+                    port_config=dict(meta.get("port_config") or {}),
+                )
+        except (OSError, ValueError):
+            pass
+
+    if progress:
+        progress(55, f"[AppImage] Extracting {appimage_path.name} on Linux...")
+
+    apps_base.mkdir(parents=True, exist_ok=True)
+    stage = apps_base / f"{cache_id}.staging"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+
+    try:
+        local_img = stage / "input.AppImage"
+        shutil.copyfile(appimage_path, local_img)
+        local_img.chmod(local_img.stat().st_mode | 0o755)
+        res = subprocess.run(
+            [str(local_img), "--appimage-extract"],
+            cwd=str(stage),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        local_img.unlink(missing_ok=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"--appimage-extract failed (rc={res.returncode}): {res.stdout}\n{res.stderr}"
+            )
+        if not (stage / "squashfs-root").is_dir():
+            raise RuntimeError("AppImage extraction produced no squashfs-root directory")
+
+        project_rel = _locate_appimage_project_rel(stage)
+        if dest.exists():
+            shutil.rmtree(dest)
+        stage.rename(dest)
+    except Exception:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    linux_project = dest / project_rel
+    cfg: dict[str, Any] = {}
+    cfg_path = linux_project / "port_config.json"
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+
+    slug = str(cfg.get("slug") or linux_project.name)
+    meta = {
+        "schema_version": _EXTRACT_SCHEMA_VERSION,
+        "cache_id": cache_id,
+        "appimage_sha256": digest,
+        "slug": slug,
+        "linux_project_root": str(linux_project),
+        "port_config": cfg,
+    }
+    meta_tmp = dest / "meta.json.tmp"
+    meta_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(meta_tmp, meta_file)
+
+    if progress:
+        progress(95, f"[AppImage] Ready: {slug}")
+    return ExtractedAppImage(
+        cache_id=cache_id,
+        appimage_sha256=digest,
+        slug=slug,
+        linux_project_root=str(linux_project),
+        windows_project_root=linux_project,
+        port_config=cfg,
+    )
+
+
+class DumpStreamCancelled(RuntimeError):
+    """Raised when the user cancels a native Windows -> WSL dump cache stream."""
+
+
+_DUMP_STREAM_MARGIN = 20 * 1024**3
+_DUMP_STREAM_CHUNK = 1024 * 1024  # 1 MiB relay buffer
+
+
+def _is_wsl_unc(raw: Any) -> bool:
+    s = str(raw or "").strip().lower()
+    return s.startswith("\\\\wsl.localhost\\") or s.startswith("\\\\wsl$\\") or s.startswith("//wsl.localhost/")
+
+
+def _safe_cache_slug(slug: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (slug or "port").lower()).strip("_")
+    return cleaned or "port"
+
+
+def _same_or_inside(candidate: Path, target: Path | None) -> bool:
+    if target is None:
+        return False
+    try:
+        c = os.path.normcase(os.path.abspath(str(candidate)))
+        t = os.path.normcase(os.path.abspath(str(target)))
+        return c == t or c.startswith(t + os.sep) or t.startswith(c + os.sep)
+    except OSError:
+        return False
+
+
+def _collect_windows_dump_groups(norm: dict[str, Any]) -> tuple[list[tuple[Path, list[str], str]], bool]:
+    """Return ``(groups, is_single_file)`` for native Windows tar streaming.
+
+    Each group is ``(tar_cwd, tar_items, wsl_subdir)`` where *wsl_subdir* is ``"."``
+    for the cache root or ``"exefs"`` / ``"romfs"`` for Family C split dirs.
+    """
+    title_dir_raw = norm.get("title_dir")
+    out_root = Path(str(title_dir_raw)).parent if title_dir_raw else None
+
+    cli = norm.get("cli_args")
+    if isinstance(cli, list) and norm.get("family") == "C":
+        groups: list[tuple[Path, list[str], str]] = []
+        for flag, sub in (("--exefs", "exefs"), ("--romfs", "romfs")):
+            for i, tok in enumerate(cli):
+                if tok == flag and i + 1 < len(cli):
+                    raw = cli[i + 1]
+                    if raw and not _is_wsl_unc(raw):
+                        p = Path(str(raw))
+                        if p.is_dir():
+                            groups.append((p, ["."], sub))
+        if groups:
+            return groups, False
+
+    raw_game = norm.get("game_dir") or norm.get("game_input")
+    if not raw_game or _is_wsl_unc(raw_game):
+        return [], False
+    gp = Path(str(raw_game))
+    if gp.is_file():
+        return [(gp.parent, [gp.name], ".")], True
+    if not gp.is_dir():
+        return [], False
+
+    items: list[str] = []
+    try:
+        with os.scandir(gp) as it:
+            for entry in sorted(it, key=lambda e: e.name.lower()):
+                name = entry.name
+                if name.startswith(".work-") or name.startswith("."):
+                    continue
+                ep = Path(entry.path)
+                if out_root is not None and _same_or_inside(ep, out_root):
+                    continue
+                items.append(name)
+    except OSError:
+        return [], False
+    if not items:
+        return [], False
+    return [(gp, items, ".")], False
+
+
+def _scan_windows_groups(
+    groups: list[tuple[Path, list[str], str]],
+    *,
+    cancel_event: threading.Event | None,
+    progress_cb: Callable[[int, str], None],
+) -> tuple[int, int, int]:
+    """Scan local Windows files natively with os.scandir (~4s for 250k files).
+
+    Returns ``(file_count, total_bytes, max_mtime_ns)``.
+    """
+    progress_cb(6, "[cache] Scanning game dump on Windows...")
+    count = 0
+    total_bytes = 0
+    max_mtime_ns = 0
+    last_emit = time.monotonic()
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DumpStreamCancelled("Build cancelled while scanning game dump.")
+
+    for cwd, items, _sub in groups:
+        stack: list[Path] = []
+        for item in items:
+            p = cwd if item == "." else cwd / item
+            if p.is_file():
+                st = p.stat()
+                count += 1
+                total_bytes += st.st_size
+                if st.st_mtime_ns > max_mtime_ns:
+                    max_mtime_ns = st.st_mtime_ns
+            elif p.is_dir():
+                stack.append(p)
+        while stack:
+            _check_cancel()
+            d = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if (count & 511) == 0:
+                            _check_cancel()
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(Path(e.path))
+                        elif e.is_file(follow_symlinks=False):
+                            st = e.stat(follow_symlinks=False)
+                            count += 1
+                            total_bytes += st.st_size
+                            if st.st_mtime_ns > max_mtime_ns:
+                                max_mtime_ns = st.st_mtime_ns
+                            now = time.monotonic()
+                            if now - last_emit >= 1.0:
+                                last_emit = now
+                                progress_cb(
+                                    6,
+                                    f"[cache] Scanning game dump... ({count:,} files, {total_bytes / 1024**3:.2f} GiB)",
+                                )
+            except OSError:
+                continue
+
+    _check_cancel()
+    return count, total_bytes, max_mtime_ns
+
+
+def _remap_norm_to_wsl_dump(
+    norm: dict[str, Any],
+    *,
+    unc_cache_root: str,
+    groups: list[tuple[Path, list[str], str]],
+    is_single_file: bool,
+) -> dict[str, Any]:
+    out = dict(norm)
+    if is_single_file and groups:
+        target = unc_cache_root.rstrip("\\") + "\\" + groups[0][1][0]
+        if out.get("game_dir"):
+            out["game_dir"] = target
+        if out.get("game_input"):
+            out["game_input"] = target
+        return out
+
+    cli = out.get("cli_args")
+    if isinstance(cli, list) and out.get("family") == "C":
+        new_cli = list(cli)
+        for flag, sub in (("--exefs", "exefs"), ("--romfs", "romfs")):
+            for i, tok in enumerate(new_cli):
+                if tok == flag and i + 1 < len(new_cli):
+                    new_cli[i + 1] = unc_cache_root.rstrip("\\") + "\\" + sub
+        out["cli_args"] = new_cli
+    if out.get("game_dir"):
+        out["game_dir"] = unc_cache_root
+    if out.get("game_input"):
+        out["game_input"] = unc_cache_root
+    return out
+
+
+def stream_dump_to_wsl_cache(
+    norm: dict[str, Any],
+    *,
+    slug: str,
+    progress_cb: Callable[[int, str], None],
+    cancel_event: threading.Event | None = None,
+    register_procs: Callable[[list[subprocess.Popen[Any]]], None] | None = None,
+    distro: str = DISTRO,
+    wsl_user: str = WSL_USER,
+    margin: int = _DUMP_STREAM_MARGIN,
+) -> dict[str, Any]:
+    """Stream a Windows decrypted dump into WSL ext4 via native ``tar.exe | wsl tar -xf -``.
+
+    Bypasses the slow WSL 9P/drvfs bridge completely (crucial for dumps with 100k-250k+ files).
+    Returns a copy of *norm* pointing at the cached ``\\\\wsl.localhost\\...`` path, or *norm*
+    marked with ``_hub_skip_wsl_dump_cache=True`` if caching is skipped/unavailable.
+    """
+    if norm.get("eboot_only"):
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        return out
+
+    groups, is_single_file = _collect_windows_dump_groups(norm)
+    if not groups:
+        return norm
+
+    safe = _safe_cache_slug(slug)
+    file_count, total_bytes, max_mtime_ns = _scan_windows_groups(
+        groups, cancel_event=cancel_event, progress_cb=progress_cb
+    )
+    if file_count == 0:
+        return norm
+
+    fingerprint = {
+        "version": 1,
+        "slug": safe,
+        "sources": [[str(cwd), items, sub] for cwd, items, sub in groups],
+        "file_count": file_count,
+        "total_bytes": total_bytes,
+        "max_mtime_ns": max_mtime_ns,
+    }
+
+    wsl_cache_root = f"/home/{wsl_user}/.cache/ps5recomp-hub/dumps/{safe}"
+    wsl_stamp_path = f"/home/{wsl_user}/.cache/ps5recomp-hub/dumps/.{safe}.win_stamp.json"
+    unc_cache_root = f"\\\\wsl.localhost\\{distro}\\home\\{wsl_user}\\.cache\\ps5recomp-hub\\dumps\\{safe}"
+
+    probe_py = (
+        "import json, os, shutil; from pathlib import Path; "
+        f"base = Path.home() / '.cache' / 'ps5recomp-hub' / 'dumps'; "
+        "base.mkdir(parents=True, exist_ok=True); "
+        f"cache = base / {safe!r}; "
+        f"stamp_f = base / {f'.{safe}.win_stamp.json'!r}; "
+        "stamp = None\n"
+        "try:\n"
+        "  stamp = json.loads(stamp_f.read_text('utf-8')) if stamp_f.is_file() else None\n"
+        "except Exception:\n"
+        "  stamp = None\n"
+        "others = [d for d in base.iterdir() if d.is_dir() and d.name != cache.name]\n"
+        "ob = 0\n"
+        "for d in others:\n"
+        "  sf = base / f'.{d.name}.win_stamp.json'\n"
+        "  try:\n"
+        "    if sf.is_file(): ob += int(json.loads(sf.read_text('utf-8')).get('total_bytes', 0))\n"
+        "  except Exception:\n"
+        "    pass\n"
+        "free = shutil.disk_usage(base).free\n"
+        "print(json.dumps({'free': free, 'others_bytes': ob, 'others': [d.name for d in others], "
+        "'exists': cache.is_dir() and any(cache.iterdir()), 'stamp': stamp}))"
+    )
+    probe = _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", probe_py, timeout=60)
+    if probe.returncode != 0:
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        progress_cb(6, "[cache] Could not query WSL dump cache; reading dump directly.")
+        return out
+
+    try:
+        info = json.loads(decode_wsl(probe.stdout).strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        return out
+
+    if info.get("exists") and info.get("stamp") == fingerprint:
+        progress_cb(
+            9,
+            f"[cache] Using cached game dump in WSL ({file_count:,} files, {total_bytes / 1024**3:.2f} GiB — up to date).",
+        )
+        return _remap_norm_to_wsl_dump(norm, unc_cache_root=unc_cache_root, groups=groups, is_single_file=is_single_file)
+
+    free = int(info.get("free", 0))
+    others_bytes = int(info.get("others_bytes", 0))
+    needed = total_bytes + margin
+    if free + others_bytes < needed:
+        progress_cb(
+            6,
+            f"[cache] Not enough free space on the WSL disk to cache the game dump "
+            f"({needed / 1024**3:.1f} GiB needed incl. {margin / 1024**3:.0f} GiB margin, "
+            f"{(free + others_bytes) / 1024**3:.1f} GiB free); reading directly.",
+        )
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        return out
+
+    # Evict other cached dumps (LRU=1) and prepare clean destination dirs inside WSL.
+    subdirs = sorted({sub for _c, _i, sub in groups if sub != "."})
+    prep_py = (
+        "import subprocess; from pathlib import Path; "
+        "base = Path.home() / '.cache' / 'ps5recomp-hub' / 'dumps'; "
+        f"cache = base / {safe!r}; "
+        f"stamp_f = base / {f'.{safe}.win_stamp.json'!r}; "
+        "stamp_f.unlink(missing_ok=True)\n"
+        "for d in list(base.iterdir()):\n"
+        "  if d.is_dir() and d.name != cache.name:\n"
+        "    subprocess.run(['/bin/rm', '-rf', str(d)], check=False)\n"
+        "  elif d.is_file() and d.name.endswith('.json') and d != stamp_f:\n"
+        "    d.unlink(missing_ok=True)\n"
+        "if cache.exists(): subprocess.run(['/bin/rm', '-rf', str(cache)], check=False)\n"
+        "cache.mkdir(parents=True, exist_ok=True)\n"
+        f"for s in {subdirs!r}: (cache / s).mkdir(parents=True, exist_ok=True)\n"
+    )
+    for other_name in info.get("others") or []:
+        progress_cb(6, f"[cache] Evicting cached game dump for {other_name}...")
+    prep = _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", prep_py, timeout=600)
+    if prep.returncode != 0:
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        progress_cb(6, "[cache] Could not prepare WSL dump cache directory; reading dump directly.")
+        return out
+
+    progress_cb(
+        6,
+        f"[cache] Streaming game dump to WSL ({file_count:,} files, {total_bytes / 1024**3:.2f} GiB)...",
+    )
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    sent_bytes = 0
+    last_emit = time.monotonic()
+
+    def _cleanup_partial() -> None:
+        try:
+            _wsl(
+                "-d", distro, "-u", wsl_user, "--cd", "/", "--exec",
+                "/bin/rm", "-rf", wsl_cache_root, wsl_stamp_path,
+                timeout=60,
+            )
+        except Exception:
+            pass
+
+    for cwd, items, sub in groups:
+        dest = wsl_cache_root if sub == "." else f"{wsl_cache_root}/{sub}"
+        tar_cmd = ["tar.exe", "-cf", "-", "-C", str(cwd), *items]
+        wsl_cmd = ["wsl.exe", "--distribution", distro, "--user", wsl_user, "--cd", "/", "--exec", "tar", "-xf", "-", "-C", dest]
+        tar_proc: subprocess.Popen[bytes] | None = None
+        wsl_proc: subprocess.Popen[bytes] | None = None
+        try:
+            tar_proc = subprocess.Popen(
+                tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, creationflags=cflags
+            )
+            wsl_proc = subprocess.Popen(
+                wsl_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, shell=False, creationflags=cflags
+            )
+            if register_procs is not None:
+                register_procs([tar_proc, wsl_proc])
+
+            assert tar_proc.stdout is not None and wsl_proc.stdin is not None
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DumpStreamCancelled("Build cancelled while caching game dump.")
+                    chunk = tar_proc.stdout.read(_DUMP_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    wsl_proc.stdin.write(chunk)
+                    sent_bytes += len(chunk)
+                    now = time.monotonic()
+                    if now - last_emit >= 1.0:
+                        last_emit = now
+                        pct_done = min(99, int(sent_bytes * 100 / max(1, total_bytes)))
+                        stage_pct = 6 + int(3 * min(1.0, sent_bytes / max(1, total_bytes)))
+                        progress_cb(
+                            stage_pct,
+                            f"[cache] Streaming game dump to WSL: {sent_bytes / 1024**3:.2f} / "
+                            f"{total_bytes / 1024**3:.2f} GiB ({pct_done}%)",
+                        )
+            finally:
+                try:
+                    wsl_proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    tar_proc.stdout.close()
+                except OSError:
+                    pass
+
+            tar_rc = tar_proc.wait(timeout=120)
+            wsl_rc = wsl_proc.wait(timeout=120)
+            if cancel_event is not None and cancel_event.is_set():
+                raise DumpStreamCancelled("Build cancelled while caching game dump.")
+            if tar_rc != 0 or wsl_rc != 0:
+                _cleanup_partial()
+                out = dict(norm)
+                out["_hub_skip_wsl_dump_cache"] = True
+                progress_cb(6, f"[cache] Native dump stream failed (tar={tar_rc}, wsl={wsl_rc}); reading dump directly.")
+                return out
+        except DumpStreamCancelled:
+            for p in (tar_proc, wsl_proc):
+                if p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+            _cleanup_partial()
+            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            for p in (tar_proc, wsl_proc):
+                if p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+            _cleanup_partial()
+            out = dict(norm)
+            out["_hub_skip_wsl_dump_cache"] = True
+            progress_cb(6, f"[cache] Native dump stream unavailable ({exc}); reading dump directly.")
+            return out
+        finally:
+            if register_procs is not None:
+                register_procs([])
+
+    stamp_py = (
+        "import json; from pathlib import Path; "
+        f"p = Path({wsl_stamp_path!r}); tmp = p.with_suffix('.tmp'); "
+        f"tmp.write_text({json.dumps(fingerprint)!r}, encoding='utf-8'); tmp.replace(p)"
+    )
+    _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", stamp_py, timeout=30)
+    progress_cb(
+        9,
+        f"[cache] Game dump cached in WSL ({file_count:,} files, {total_bytes / 1024**3:.2f} GiB).",
+    )
+    return _remap_norm_to_wsl_dump(norm, unc_cache_root=unc_cache_root, groups=groups, is_single_file=is_single_file)

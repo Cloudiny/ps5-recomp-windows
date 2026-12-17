@@ -5,15 +5,18 @@
 from __future__ import annotations
 
 import os
+import ssl
 from pathlib import Path
+from typing import Any
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 RUNTIME_ABI_VERSION = 2
 
 APP_NAME = "PS5RecompHub"
-APP_TITLE = "Cloudiny PS5 Recomp Hub"
+APP_TITLE = "PS5 Recomp Hub"
 GITHUB_OWNER = "Cloudiny"
 GITHUB_REPO = "Cloudiny/ps5-recomp-windows"
+GITHUB_PROFILE_URL = "https://github.com/Cloudiny"
 CATALOG_URL = "https://cloudiny.github.io/data/ports.json"
 HUB_URL = "https://cloudiny.github.io"
 
@@ -40,6 +43,31 @@ def hub_root() -> Path:
     return HUB_ROOT
 
 
+def is_ephemeral_mount_path(path: Path | str) -> bool:
+    """Return True if *path* lies inside a read-only AppImage FUSE mount (/tmp/.mount_*)."""
+    raw = str(path or "").replace("\\", "/")
+    return raw.startswith("/tmp/.mount_") or "/.mount_" in raw
+
+
+def default_output_root() -> Path:
+    """Return a writable default parent directory for PS5 build outputs.
+
+    Inside a Linux AppImage (``APPIMAGE`` set or ``/tmp/.mount_*`` hub root) or
+    when ``hub_root() / "out"`` is not writable, uses ``~/PS5RecompBuilds`` so
+    outputs never point at a read-only ephemeral FUSE mount.
+    """
+    home_builds = Path.home() / "PS5RecompBuilds"
+    root = hub_root()
+    if os.environ.get("APPIMAGE") or is_ephemeral_mount_path(root):
+        return home_builds
+    candidate = root / "out"
+    if candidate.exists():
+        return candidate if os.access(candidate, os.W_OK) else home_builds
+    if root.exists() and os.access(root, os.W_OK):
+        return candidate
+    return home_builds
+
+
 def data_home() -> Path:
     """Return writable per-user app data folder (%LOCALAPPDATA%\\PS5RecompHub on Windows)."""
     if os.name == "nt":
@@ -59,3 +87,43 @@ def config_home() -> Path:
     if xdg:
         return Path(xdg) / APP_NAME
     return Path.home() / ".config" / APP_NAME
+
+
+_SSL_CTX_CACHE: ssl.SSLContext | None = None
+
+
+def http_ssl_context() -> ssl.SSLContext:
+    """Return a strict TLS ``SSLContext`` combining OS roots and bundled Mozilla CA roots.
+
+    Fresh Windows 10/11 LTSC installs with Windows Update disabled do not auto-fetch
+    third-party roots (e.g. USERTrust / Sectigo used by GameBanana CDN or Google Trust
+    Services). Loading ``hub/data/cacert.pem`` alongside OS roots keeps strict TLS
+    verification (``CERT_REQUIRED`` + hostname checks) working everywhere.
+    """
+    global _SSL_CTX_CACHE
+    if _SSL_CTX_CACHE is not None:
+        return _SSL_CTX_CACHE
+    ctx = ssl.create_default_context()
+    for candidate in (
+        hub_root() / "hub" / "data" / "cacert.pem",
+        HUB_ROOT / "hub" / "data" / "cacert.pem",
+    ):
+        if candidate.is_file():
+            try:
+                ctx.load_verify_locations(cafile=str(candidate))
+                break
+            except (ssl.SSLError, OSError):
+                continue
+    _SSL_CTX_CACHE = ctx
+    return ctx
+
+
+def urlopen_tls(req: Any, *, timeout: float = 15.0) -> Any:
+    """Open an HTTP(S) request using :func:`http_ssl_context` (safe with test mocks)."""
+    import urllib.request
+
+    ctx = http_ssl_context()
+    try:
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    except TypeError:
+        return urllib.request.urlopen(req, timeout=timeout)
