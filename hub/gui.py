@@ -62,7 +62,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import APP_NAME, APP_TITLE, DISTRO, HUB_URL, __version__, data_home, hub_root
+from hub import APP_NAME, APP_TITLE, DISTRO, GITHUB_PROFILE_URL, HUB_URL, __version__, data_home, hub_root
 from hub.catalog import (
     PortEntry,
     cached_appimage_for,
@@ -80,7 +80,7 @@ from hub.catalog import (
     set_custom_cover,
     youtube_thumb_cache_path,
 )
-from hub.console_ui import ConsoleHintBar, PS5ConnectionDialog
+from hub.console_ui import PS5ConnectionDialog
 from hub.game_workspace import GameWorkspaceWidget
 from hub.ps5_ftp import (
     PS5ConnectionConfig,
@@ -107,7 +107,7 @@ from hub.wsl_runtime import (
 )
 
 STRINGS: dict[str, str] = {
-    "eyebrow": "CLOUDINY · PLAYSTATION 5 STATIC RECOMPILATIONS",
+    "eyebrow": "PLAYSTATION 5 STATIC RECOMPILATIONS",
     "headline": "Choose Your Port",
     "search_placeholder": "Search by Title ID or game (e.g. PPSA99206, Fire Emblem, Zelda)...",
     "local_appimage": "+ Local .AppImage",
@@ -127,12 +127,12 @@ STRINGS: dict[str, str] = {
     "wsl_missing": "WSL2 not detected",
     "linux_ready": "Linux + ps5-kit ready",
     "linux_install_sdk": "Linux · Install ps5-kit",
-    "footer_ready": "One hub for every Cloudiny PS5 Static Recompilation (~15–26 MB Linux AppImage per game).",
+    "footer_ready": "Universal hub for PS5 Static Recompilations.",
     "no_matches": "No ports match your search.",
     "prepare_wsl_title": "Prepare Shared WSL2 Runtime",
     "prepare_wsl_msg": "This imports the offline PS5RecompHub-v2 runtime and unpacks shared ps5-kit-v1 once. Continue?",
     "prepare_linux_sdk_title": "Install Shared ps5-kit-v1",
-    "prepare_linux_sdk_msg": "Download and verify shared ps5-kit-v1 (~263 MB) from Cloudiny/ps5-kit into ~/ps5-kit? Continue?",
+    "prepare_linux_sdk_msg": "Download and verify shared ps5-kit-v1 (~263 MB) into ~/ps5-kit? Continue?",
     "error_title": "Could Not Launch Builder",
 }
 
@@ -1788,7 +1788,7 @@ class PS5RecompHubWindow(QMainWindow):
         brand_title_row.addWidget(self._brand_title)
         brand_title_row.addWidget(self._version_btn)
         brand_title_row.addStretch(1)
-        self._brand_sub = QLabel("Cloudiny · Universal PS5 Recomp Hub")
+        self._brand_sub = QLabel("Universal PS5 Recomp Hub")
         self._brand_sub.setStyleSheet("color: #889ab8; font-size: 11px; font-weight: 600;")
         brand_box.addLayout(brand_title_row)
         brand_box.addWidget(self._brand_sub)
@@ -2088,25 +2088,27 @@ class PS5RecompHubWindow(QMainWindow):
         self._dots: list[QPushButton] = []
         root.addLayout(dots_row)
 
-        # ── Bottom Status & Legend Bar ───────────────────────────────────────
+        # ── Bottom Status & Credit Bar ───────────────────────────────────────
         bottom = QHBoxLayout()
-        bottom.setSpacing(12)
+        bottom.setSpacing(10)
 
         self._status_label = QLabel()
         self._status_label.setStyleSheet("color: #9bb0cf; font-size: 11.5px;")
         self._status_label.setMinimumWidth(120)
         bottom.addWidget(self._status_label, 1)
 
-        self._hint_bar = ConsoleHintBar(self._home_page)
-        bottom.addWidget(self._hint_bar)
+        self._credit_lbl = QLabel("Developed by Cloudiny")
+        self._credit_lbl.setStyleSheet("color: #889ab8; font-size: 11.5px; font-weight: 600;")
+        bottom.addWidget(self._credit_lbl)
 
-        self._site_btn = QPushButton("cloudiny.github.io ↗")
+        self._site_btn = QPushButton("GitHub ↗")
         self._site_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._site_btn.setToolTip(GITHUB_PROFILE_URL)
         self._site_btn.setStyleSheet(
             "QPushButton { background: transparent; color: #f5c542; border: none; font-size: 11.5px; font-weight: 700; }"
             "QPushButton:hover { color: #ffe082; text-decoration: underline; }"
         )
-        self._site_btn.clicked.connect(lambda: webbrowser.open(HUB_URL))
+        self._site_btn.clicked.connect(lambda: webbrowser.open(GITHUB_PROFILE_URL))
         bottom.addWidget(self._site_btn)
 
         root.addLayout(bottom)
@@ -2253,8 +2255,6 @@ class PS5RecompHubWindow(QMainWindow):
         for dot in self._dots:
             dot.setVisible(not is_grid)
         self._apply_translations()
-        if hasattr(self, "_root_stack") and self._root_stack.currentIndex() == 0:
-            self._hint_bar.set_mode("home", view_mode=self._view_mode)
 
     def _toggle_view_mode(self) -> None:
         self._view_mode = "grid" if self._view_mode == "carousel" else "carousel"
@@ -2622,7 +2622,6 @@ class PS5RecompHubWindow(QMainWindow):
         self._workspace.set_ps5_config(load_ps5_config())
         self._workspace.set_port(port)
         self._root_stack.setCurrentIndex(1)
-        self._hint_bar.set_mode("workspace", tab_key=self._workspace.current_tab_key())
         self._workspace.setFocus()
 
     _open_workspace = open_port_workspace
@@ -2635,15 +2634,13 @@ class PS5RecompHubWindow(QMainWindow):
             self._workspace.show_busy_notice(msg)
             return
         self._root_stack.setCurrentIndex(0)
-        self._hint_bar.set_mode("home", view_mode=self._view_mode)
         self._update_active_summary()
         self.setFocus()
 
     _return_home = return_home
 
-    def _on_workspace_hints_changed(self, hints: list[tuple[str, str]]) -> None:
-        if self._root_stack.currentIndex() == 1:
-            self._hint_bar.set_hints(hints)
+    def _on_workspace_hints_changed(self, _hints: list[tuple[str, str]]) -> None:
+        pass
 
     def _on_port_cover_changed(self, port_id: str) -> None:
         c = self._carousel.card_for_port(port_id)

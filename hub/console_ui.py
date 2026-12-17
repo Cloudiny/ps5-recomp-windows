@@ -304,7 +304,7 @@ class ConsoleHintBar(QFrame):
 
 
 class ConsoleTabBar(QWidget):
-    """Console navigation strip with [L1] / [R1] shoulder pills and conditional tab visibility."""
+    """Navigation tab strip with conditional tab visibility."""
 
     DEFAULT_TABS: tuple[tuple[str, str], ...] = (
         ("build", "Build && Deploy"),
@@ -332,10 +332,6 @@ class ConsoleTabBar(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
-        self._l1_btn = self._make_shoulder_btn("L1", "Previous tab (Q / Ctrl+PgUp)")
-        self._l1_btn.clicked.connect(lambda: self.step_tab(-1))
-        lay.addWidget(self._l1_btn)
-
         for key, label in tabs:
             k = str(key)
             qt_label = str(label).replace("&&", "&").replace("&", "&&")
@@ -349,38 +345,9 @@ class ConsoleTabBar(QWidget):
             self._tab_visible[k] = True
             lay.addWidget(btn)
 
-        self._r1_btn = self._make_shoulder_btn("R1", "Next tab (E / Ctrl+PgDn)")
-        self._r1_btn.clicked.connect(lambda: self.step_tab(+1))
-        lay.addWidget(self._r1_btn)
-
         if self._tab_order:
             self._current_key = self._tab_order[0]
         self._refresh_styles()
-
-    def _make_shoulder_btn(self, text: str, tip: str) -> QPushButton:
-        btn = QPushButton(self)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setToolTip(tip)
-        btn.setFixedSize(40, 30)
-        btn.setStyleSheet(
-            """
-            QPushButton {
-                background: rgba(15, 22, 38, 220);
-                border: 1px solid rgba(255, 255, 255, 42);
-                border-radius: 10px;
-                padding: 2px;
-            }
-            QPushButton:hover {
-                background: rgba(32, 46, 78, 235);
-                border-color: rgba(255, 255, 255, 110);
-            }
-            """
-        )
-        inner = QHBoxLayout(btn)
-        inner.setContentsMargins(2, 2, 2, 2)
-        inner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        inner.addWidget(DualSenseIcon(text.lower(), size=20, parent=btn))
-        return btn
 
     def set_accent(self, accent: str, accent2: str = "#f5c542") -> None:
         c1 = QColor(accent)

@@ -36,14 +36,23 @@ squashfs-root/
   "has_gui": false,
   "headless": true,
   "supports_framegen": false,
+  "supports_fps_hud": true,
+  "supports_hud_position": true,
+  "default_hud_pos": "top_right",
+  "supports_mods": false,
   "gamebanana_game_id": 0
 }
 ```
 - Setting `"has_gui": false` (or `"headless": true`) tells `PS5RecompHub` to hide the `Classic Builder ↗` button automatically.
+- **Conditional Per-Port Capabilities** (priority: `port_config.json` > `ports.json` / `local_ports.json` > built-in defaults):
+  - `"supports_framegen"` (`bool`): Shows/hides the `FrameGen` selector (`off` / `fsr3`) in **PS5 Build & Deployment Options**. Only `totk`, `dkb`, and `orbitals` enable it by default; all other ports hide it and receive `"frame_gen": "off"`.
+  - `"supports_fps_hud"` (`bool`) & `"supports_hud_position"` (`bool`): Shows/hides the `FPS HUD` toggle and its `Position` dropdown (`top_right`, `top_center`, `top_left`, `bottom_left`, `bottom_right` — always `snake_case`, or `"off"` when unchecked). Only `bayo2`, `bayo3`, `fefw`, and `xc3n2` enable it by default; future ports that read `fps_hud` + `fps_hud_pos` opt in by declaring `"supports_hud_position": true` and `"default_hud_pos": "top_right"` (or `"bottom_left"`).
+  - `"supports_mods"` (`bool`) / `"gamebanana_game_id"` (`int`): Shows/hides the `Mods` tab.
+  - All capability booleans may alternatively be grouped under `"capabilities": {"framegen": true, "fps_hud": true, "hud_position": true, "default_hud_pos": "top_right", "mods": true}`.
 
 ### Strict rules for every port builder
 1. **Decrypted dumps ONLY:** Never accept, request, or handle `prod.keys`, `title.keys`, or encrypted `.nsp` / `.xci` / `.nsz` / `.xcz` files. Expect decrypted `exefs/` + `romfs/` (or a pre-packed `.nup`).
-2. **Respect `options` paths:** Read `title_dir`, `game_dir` / `game_input`, `shader_cache_dir`, `storage_root` (`"/data"` or `"/mnt/ext1"`), `res`, `hz`, `frame_gen`, `fps_hud`, `include_prompts`, `include_shaders`, and `pack_ffpkg` / `out_ffpkg` from the JSON payload passed to `builder/wsl_entry.py`.
+2. **Respect `options` paths:** Read `title_dir`, `game_dir` / `game_input`, `shader_cache_dir`, `storage_root` (`"/data"` or `"/mnt/ext1"`), `res`, `hz`, `frame_gen` (`"off"` / `"fsr3"` when `supports_framegen: true`), `fps_hud` + `fps_hud_pos` (`"top_right"` | `"top_center"` | `"top_left"` | `"bottom_left"` | `"bottom_right"` | `"off"` when `supports_hud_position: true`), `include_prompts`, `include_shaders`, and `pack_ffpkg` / `out_ffpkg` from the JSON payload passed to `builder/wsl_entry.py`. Always use `options.get(...)` (never bare `**options` unpacking) so optional capability fields never cause `TypeError`.
 3. **Standard PS5 build output layout inside `title_dir`:**
    - `eboot.bin`, `sce_module/*`, `sce_sys/{param.json,icon0.png,pic0.dds,pic1.dds}` → Hub deploys these to `<storage_root>/homebrew/<TITLE_ID>/` (and writes `<slug>_data_root.txt` + mirrors `sce_sys` artwork to `/user/appmeta/<TITLE_ID>/`, uploading `param.json` strictly LAST).
    - `game/*` (`*.nup`, `exefs/*`, `romfs/*`), `shader_cache/*`, and top-level `*.ini` → Hub deploys these to `<storage_root>/<data_slug>/`.
@@ -77,6 +86,10 @@ Each object in that JSON array supports:
 | `data_slug` | Optional | `"fefw-ps5"` | PS5 data directory name (defaults to `<id>-ps5`) |
 | `gamebanana_game_id` | Optional | `7617` | Enables GameBanana Mods browser when `> 0` |
 | `supports_mods` | Optional | `true` | Force-enable/disable Mods tab |
+| `supports_framegen` | Optional | `true` | Show/hide `FrameGen` (`off` / `fsr3`) in Build Options (default `true` only for `totk`, `dkb`, `orbitals`) |
+| `supports_fps_hud` | Optional | `true` | Show/hide `FPS HUD` toggle in Build Options |
+| `supports_hud_position` | Optional | `true` | Show/hide `FPS HUD Position` dropdown (`top_right`, `top_center`, `top_left`, `bottom_left`, `bottom_right`) |
+| `default_hud_pos` | Optional | `"top_right"` | Default snake_case corner for `FPS HUD Position` |
 | `has_gui` | Optional | `false` | Set `false` for headless ports to hide `Classic Builder ↗` |
 
 ---

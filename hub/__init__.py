@@ -13,9 +13,10 @@ __version__ = "0.3.0"
 RUNTIME_ABI_VERSION = 2
 
 APP_NAME = "PS5RecompHub"
-APP_TITLE = "Cloudiny PS5 Recomp Hub"
+APP_TITLE = "PS5 Recomp Hub"
 GITHUB_OWNER = "Cloudiny"
 GITHUB_REPO = "Cloudiny/ps5-recomp-windows"
+GITHUB_PROFILE_URL = "https://github.com/Cloudiny"
 CATALOG_URL = "https://cloudiny.github.io/data/ports.json"
 HUB_URL = "https://cloudiny.github.io"
 

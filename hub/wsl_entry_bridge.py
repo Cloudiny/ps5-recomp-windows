@@ -450,11 +450,31 @@ def run_hub_entry(action: str, payload: dict[str, Any], *, native_linux: bool = 
     is_family_c = "cli_args" in sig.parameters
 
     # Family B (orbitals) maps Hub 'ffpkg' requests to 'build' + pack_ffpkg=True
+    # and unpacks **options directly into cli.run_full_build / cli.collect_readiness.
     port_slug = str(port_config.get("slug") or getattr(builder, "PORT_SLUG", "") or "").lower()
     title_id = str(port_config.get("title_id") or getattr(builder, "TITLE_ID", "") or "").upper()
-    if not is_family_c and action == "ffpkg" and (port_slug == "orbitals" or title_id == "PPSA99201"):
-        action = "build"
-        options["pack_ffpkg"] = True
+    is_family_b = not is_family_c and (port_slug == "orbitals" or title_id == "PPSA99201")
+    if is_family_b:
+        if action == "ffpkg":
+            action = "build"
+            options["pack_ffpkg"] = True
+        for meta_key in ("family", "action", "out_ffpkg", "ffpkg_out", "storage_root", "eboot_only"):
+            options.pop(meta_key, None)
+        try:
+            from builder import cli as port_cli  # type: ignore[import-not-found]
+
+            target_fn = (
+                getattr(port_cli, "collect_readiness", None)
+                if action == "check"
+                else getattr(port_cli, "run_full_build", None)
+            )
+            if callable(target_fn):
+                accepted = set(inspect.signature(target_fn).parameters.keys())
+                # Keep title_dir because orbitals wsl_entry reads options["title_dir"] before dispatching
+                accepted.add("title_dir")
+                options = {k: v for k, v in options.items() if k in accepted and v is not None}
+        except Exception:
+            pass
 
     progress_prefix = getattr(wsl_backend, "PROGRESS", None)
     result_prefix = getattr(wsl_backend, "RESULT", None)

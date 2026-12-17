@@ -46,6 +46,10 @@ class PortEntry:
     data_slug: str = ""
     gamebanana_game_id: int = 0
     supports_mods: bool | None = None
+    supports_framegen: bool | None = None
+    supports_fps_hud: bool | None = None
+    supports_hud_position: bool | None = None
+    default_hud_pos: str = ""
     has_gui: bool | None = None
     local_appimage: str = ""
     local_project_root: str = ""
@@ -60,8 +64,19 @@ class PortEntry:
             gamebanana_game_id = int(raw_gb) if raw_gb not in (None, "", False) else 0
         except (TypeError, ValueError):
             gamebanana_game_id = 0
-        raw_mods = raw.get("supports_mods")
-        supports_mods = None if raw_mods is None else bool(raw_mods)
+        caps = raw.get("capabilities") if isinstance(raw.get("capabilities"), dict) else {}
+
+        def _opt_bool(key: str, cap_key: str) -> bool | None:
+            v = raw.get(key)
+            if v is None:
+                v = caps.get(cap_key)
+            return None if v is None else bool(v)
+
+        supports_mods = _opt_bool("supports_mods", "mods")
+        supports_framegen = _opt_bool("supports_framegen", "framegen")
+        supports_fps_hud = _opt_bool("supports_fps_hud", "fps_hud")
+        supports_hud_position = _opt_bool("supports_hud_position", "hud_position")
+        default_hud_pos = str(raw.get("default_hud_pos") or caps.get("default_hud_pos") or "").strip()
         raw_gui = raw.get("has_gui")
         if raw_gui is None and raw.get("headless") is True:
             has_gui: bool | None = False
@@ -88,10 +103,101 @@ class PortEntry:
             data_slug=data_slug,
             gamebanana_game_id=gamebanana_game_id,
             supports_mods=supports_mods,
+            supports_framegen=supports_framegen,
+            supports_fps_hud=supports_fps_hud,
+            supports_hud_position=supports_hud_position,
+            default_hud_pos=default_hud_pos,
             has_gui=has_gui,
             local_appimage=str(raw.get("local_appimage") or "").strip(),
             local_project_root=str(raw.get("local_project_root") or "").strip(),
         )
+
+
+SUPPORTED_HUD_POSITIONS: tuple[tuple[str, str], ...] = (
+    ("top_right", "Top-Right"),
+    ("top_center", "Top-Center"),
+    ("top_left", "Top-Left"),
+    ("bottom_left", "Bottom-Left"),
+    ("bottom_right", "Bottom-Right"),
+)
+
+BUILTIN_FRAMEGEN_PORTS: frozenset[str] = frozenset({"totk", "dkb", "orbitals"})
+BUILTIN_HUD_POSITION_PORTS: frozenset[str] = frozenset({"bayo2", "bayo3", "fefw", "xc3n2"})
+BUILTIN_DEFAULT_HUD_POS: dict[str, str] = {
+    "bayo2": "top_right",
+    "bayo3": "top_right",
+    "fefw": "top_right",
+    "xc3n2": "bottom_left",
+}
+
+
+def port_supports_framegen(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if *port* supports Frame Generation (strict priority: port_config > catalog > builtin)."""
+    if port_config:
+        caps = port_config.get("capabilities") if isinstance(port_config.get("capabilities"), dict) else {}
+        for v in (port_config.get("supports_framegen"), caps.get("framegen")):
+            if v is not None:
+                return bool(v)
+    if getattr(port, "supports_framegen", None) is not None:
+        return bool(port.supports_framegen)
+    return port.id.strip().lower() in BUILTIN_FRAMEGEN_PORTS
+
+
+def port_supports_hud_position(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if *port* supports configurable FPS HUD corner placement."""
+    if port_config:
+        caps = port_config.get("capabilities") if isinstance(port_config.get("capabilities"), dict) else {}
+        for v in (port_config.get("supports_hud_position"), caps.get("hud_position")):
+            if v is not None:
+                return bool(v)
+        if str(port_config.get("default_hud_pos") or "").strip():
+            return True
+    if getattr(port, "supports_hud_position", None) is not None:
+        return bool(port.supports_hud_position)
+    if str(getattr(port, "default_hud_pos", "") or "").strip():
+        return True
+    return port.id.strip().lower() in BUILTIN_HUD_POSITION_PORTS
+
+
+def port_supports_fps_hud(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if *port* accepts the FPS HUD toggle option."""
+    if port_config:
+        caps = port_config.get("capabilities") if isinstance(port_config.get("capabilities"), dict) else {}
+        for v in (port_config.get("supports_fps_hud"), caps.get("fps_hud")):
+            if v is not None:
+                return bool(v)
+    if getattr(port, "supports_fps_hud", None) is not None:
+        return bool(port.supports_fps_hud)
+    return port_supports_hud_position(port, port_config)
+
+
+def resolve_default_hud_pos(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> str:
+    """Return the canonical snake_case default FPS HUD position for *port*."""
+    valid = {k for k, _ in SUPPORTED_HUD_POSITIONS}
+    for cand in (
+        (port_config or {}).get("default_hud_pos"),
+        ((port_config or {}).get("capabilities") or {}).get("default_hud_pos")
+        if isinstance((port_config or {}).get("capabilities"), dict)
+        else None,
+        getattr(port, "default_hud_pos", ""),
+        BUILTIN_DEFAULT_HUD_POS.get(port.id.strip().lower(), ""),
+    ):
+        norm = str(cand or "").strip().lower().replace("-", "_")
+        if norm in valid:
+            return norm
+    return "top_right"
 
 
 @dataclass

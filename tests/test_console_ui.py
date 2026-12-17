@@ -913,3 +913,85 @@ def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
     finally:
         ws.shutdown_workers()
         ws.close()
+
+
+def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_env: Path) -> None:
+    """FrameGen only appears on totk/dkb/orbitals; FPS HUD + Position only where supported."""
+    _app()
+    from hub.engine_runner import BuildRequest, normalize_port_options
+    from hub.game_workspace import GameWorkspaceWidget
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    ws.resize(1280, 820)
+    ws.show()
+    try:
+        # No PlayStation button hint bar or L1/R1 shoulder pills in workspace
+        assert not hasattr(ws, "_hint_bar")
+        assert not hasattr(ws._tab_bar, "_l1_btn")
+        assert not hasattr(ws._tab_bar, "_r1_btn")
+
+        # fefw: supports HUD position (top_right), does NOT support FrameGen
+        fefw = _catalog_port("fefw")
+        ws.set_port(fefw)
+        assert ws._fg_combo.isHidden() is True
+        assert ws._fg_lbl.isHidden() is True
+        assert ws._hud_check.isHidden() is False
+        assert ws._hud_pos_combo.isHidden() is False
+        assert ws._hud_pos_combo.currentData() == "top_right"
+
+        # xc3n2: default HUD position is bottom_left, no FrameGen
+        xc3 = _catalog_port("xc3n2")
+        ws.set_port(xc3)
+        assert ws._fg_combo.isHidden() is True
+        assert ws._hud_pos_combo.isHidden() is False
+        assert ws._hud_pos_combo.currentData() == "bottom_left"
+
+        # eow: neither FrameGen nor HUD position
+        eow = _catalog_port("eow")
+        ws.set_port(eow)
+        assert ws._fg_combo.isHidden() is True
+        assert ws._hud_group.isHidden() is True
+
+        # totk, dkb, orbitals: FrameGen visible with off/fsr3, HUD hidden
+        for fg_id in ("totk", "dkb", "orbitals"):
+            p = _catalog_port(fg_id)
+            ws.set_port(p)
+            assert ws._fg_combo.isHidden() is False, fg_id
+            items = [ws._fg_combo.itemText(i) for i in range(ws._fg_combo.count())]
+            assert items == ["off", "fsr3"]
+            assert ws._hud_group.isHidden() is True, fg_id
+
+        # Future port opt-in via port_config.json overrides
+        ws.set_port(eow, port_config={"supports_framegen": True, "supports_hud_position": True, "default_hud_pos": "top_left"})
+        assert ws._fg_combo.isHidden() is False
+        assert ws._hud_pos_combo.isHidden() is False
+        assert ws._hud_pos_combo.currentData() == "top_left"
+
+        # normalize_port_options() safety:
+        # 1) fefw receives snake_case fps_hud_pos and forced frame_gen="off"
+        fefw_opts = normalize_port_options(
+            BuildRequest(port=fefw, res="2560x1440", hz=60, frame_gen="fsr3", fps_hud=True, fps_hud_pos="bottom-right")
+        )
+        assert fefw_opts["frame_gen"] == "off"
+        assert fefw_opts["fps_hud"] is True
+        assert fefw_opts["fps_hud_pos"] == "bottom_right"
+
+        # 2) eow omits fps_hud/fps_hud_pos and forces frame_gen="off"
+        eow_opts = normalize_port_options(BuildRequest(port=eow, frame_gen="fsr3", fps_hud=True, fps_hud_pos="top_left"))
+        assert eow_opts["frame_gen"] == "off"
+        assert "fps_hud" not in eow_opts
+        assert "fps_hud_pos" not in eow_opts
+
+        # 3) orbitals (Family B) maps resolution/ue_fps/framegen(bool)/build_shaders with no stray keys
+        orb = _catalog_port("orbitals")
+        orb_opts = normalize_port_options(BuildRequest(port=orb, res="2560x1440", hz=60, frame_gen="fsr3", include_shaders=True))
+        assert orb_opts["resolution"] == "1440"
+        assert orb_opts["ue_fps"] == 60
+        assert orb_opts["framegen"] is True
+        assert orb_opts["build_shaders"] is True
+        assert "fps_hud" not in orb_opts
+        assert "fps_hud_pos" not in orb_opts
+        assert "frame_gen" not in orb_opts
+    finally:
+        ws.shutdown_workers()
+        ws.close()

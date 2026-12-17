@@ -42,7 +42,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import data_home, default_output_root, hub_root, is_ephemeral_mount_path
+from hub import GITHUB_PROFILE_URL, data_home, default_output_root, hub_root, is_ephemeral_mount_path
 from hub.artwork import (
     CoverFrameOptions,
     apply_port_cover,
@@ -54,15 +54,19 @@ from hub.artwork import (
 )
 from hub.bug_report import BugReportResult, create_bug_report_bundle
 from hub.catalog import (
+    SUPPORTED_HUD_POSITIONS,
     PortEntry,
     get_custom_cover,
     get_port_paths,
     get_ps5_prefs,
     normalize_ps5_storage,
+    port_supports_fps_hud,
+    port_supports_framegen,
+    port_supports_hud_position,
+    resolve_default_hud_pos,
     set_port_paths,
 )
 from hub.console_ui import (
-    ConsoleHintBar,
     ConsoleTabBar,
     PS5ConnectionDialog,
     SixStageProgressBar,
@@ -195,9 +199,23 @@ class GameWorkspaceWidget(QWidget):
         self._build_all_tabs()
         root.addWidget(self._tab_stack, 1)
 
-        self._hint_bar = ConsoleHintBar(self)
-        self._hint_bar.set_mode("workspace", tab_key="build")
-        root.addWidget(self._hint_bar)
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(2, 0, 2, 0)
+        footer_row.setSpacing(10)
+        footer_row.addStretch(1)
+        self._ws_credit_lbl = QLabel("Developed by Cloudiny", self)
+        self._ws_credit_lbl.setStyleSheet("color: #889ab8; font-size: 11.5px; font-weight: 600;")
+        footer_row.addWidget(self._ws_credit_lbl)
+        self._ws_github_btn = QPushButton("GitHub ↗", self)
+        self._ws_github_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ws_github_btn.setToolTip(GITHUB_PROFILE_URL)
+        self._ws_github_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #f5c542; border: none; font-size: 11.5px; font-weight: 700; padding: 0; }"
+            "QPushButton:hover { color: #ffe082; text-decoration: underline; }"
+        )
+        self._ws_github_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GITHUB_PROFILE_URL)))
+        footer_row.addWidget(self._ws_github_btn)
+        root.addLayout(footer_row)
 
         self._tab_bar.tab_changed.connect(self._on_tab_changed)
         self._sync_settings_from_prefs()
@@ -449,17 +467,34 @@ class GameWorkspaceWidget(QWidget):
 
         combos_row.addSpacing(18)
 
-        fg_lbl = QLabel("FrameGen:", opts_box)
-        fg_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-        combos_row.addWidget(fg_lbl)
+        self._fg_lbl = QLabel("FrameGen:", opts_box)
+        self._fg_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        combos_row.addWidget(self._fg_lbl)
         self._fg_combo = QComboBox(opts_box)
-        self._fg_combo.addItems(["off", "2x"])
+        self._fg_combo.addItems(["off", "fsr3"])
+        self._fg_combo.setToolTip("AMD FSR 3 Frame Generation (supported on selected ports only).")
         combos_row.addWidget(self._fg_combo, 1)
 
         o_lay.addLayout(combos_row)
 
-        self._hud_check = QCheckBox("FPS HUD", opts_box)
+        hud_group = QWidget(opts_box)
+        hud_row = QHBoxLayout(hud_group)
+        hud_row.setContentsMargins(0, 0, 0, 0)
+        hud_row.setSpacing(8)
+        self._hud_check = QCheckBox("FPS HUD", hud_group)
         self._hud_check.setChecked(True)
+        hud_row.addWidget(self._hud_check)
+        self._hud_pos_lbl = QLabel("Position:", hud_group)
+        self._hud_pos_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        hud_row.addWidget(self._hud_pos_lbl)
+        self._hud_pos_combo = QComboBox(hud_group)
+        for key, label in SUPPORTED_HUD_POSITIONS:
+            self._hud_pos_combo.addItem(label, key)
+        self._hud_pos_combo.setToolTip("Choose where the in-game FPS HUD overlay appears on PS5.")
+        hud_row.addWidget(self._hud_pos_combo, 1)
+        self._hud_check.toggled.connect(self._hud_pos_combo.setEnabled)
+        self._hud_group = hud_group
+
         self._prompts_check = QCheckBox("PlayStation Prompts", opts_box)
         self._prompts_check.setChecked(True)
         self._ffpkg_check = QCheckBox("Pack .ffpkg (Single File)", opts_box)
@@ -476,7 +511,7 @@ class GameWorkspaceWidget(QWidget):
         checks_grid.setSpacing(8)
         checks_grid.setColumnStretch(0, 1)
         checks_grid.setColumnStretch(1, 1)
-        checks_grid.addWidget(self._hud_check, 0, 0)
+        checks_grid.addWidget(self._hud_group, 0, 0)
         checks_grid.addWidget(self._prompts_check, 0, 1)
         checks_grid.addWidget(self._ffpkg_check, 1, 0)
         checks_grid.addWidget(self._auto_deploy_check, 1, 1)
@@ -893,8 +928,6 @@ class GameWorkspaceWidget(QWidget):
         if page is not None:
             idx = list(self._tab_pages.keys()).index(key)
             self._tab_stack.setCurrentIndex(idx)
-        self._hint_bar.set_mode("workspace", tab_key=key)
-        self.hints_changed.emit(self._hint_bar.hints())
         if (
             key == "mods"
             and self._port is not None
@@ -920,6 +953,25 @@ class GameWorkspaceWidget(QWidget):
 
         supports_mods = port_supports_mods(port, self._port_config)
         self._tab_bar.set_tab_visible("mods", supports_mods)
+
+        has_fg = port_supports_framegen(port, self._port_config)
+        self._fg_lbl.setVisible(has_fg)
+        self._fg_combo.setVisible(has_fg)
+        if not has_fg:
+            self._fg_combo.setCurrentText("off")
+
+        has_hud = port_supports_fps_hud(port, self._port_config)
+        has_hud_pos = port_supports_hud_position(port, self._port_config)
+        self._hud_group.setVisible(has_hud or has_hud_pos)
+        self._hud_check.setVisible(has_hud)
+        self._hud_pos_lbl.setVisible(has_hud_pos)
+        self._hud_pos_combo.setVisible(has_hud_pos)
+        if has_hud_pos:
+            def_pos = resolve_default_hud_pos(port, self._port_config)
+            idx = self._hud_pos_combo.findData(def_pos)
+            if idx >= 0:
+                self._hud_pos_combo.setCurrentIndex(idx)
+            self._hud_pos_combo.setEnabled(self._hud_check.isChecked())
         gb_id = resolve_gamebanana_game_id(port, self._port_config)
         self._mods_browser.configure_port(
             game_id=gb_id,
@@ -1304,6 +1356,9 @@ class GameWorkspaceWidget(QWidget):
                 f"Est. required: {est.required_bytes / gib:.1f} GiB · "
                 f"Available: {est.available_bytes / gib:.1f} GiB"
             )
+        has_fg = port_supports_framegen(self._port, self._port_config)
+        has_hud = port_supports_fps_hud(self._port, self._port_config)
+        has_hud_pos = port_supports_hud_position(self._port, self._port_config)
         req = BuildRequest(
             port=self._port,
             action=action,
@@ -1311,8 +1366,9 @@ class GameWorkspaceWidget(QWidget):
             out_root=out_root,
             res=self._res_combo.currentText(),
             hz=int(self._fps_combo.currentText()),
-            frame_gen=self._fg_combo.currentText(),
-            fps_hud=self._hud_check.isChecked(),
+            frame_gen=self._fg_combo.currentText() if has_fg else "off",
+            fps_hud=self._hud_check.isChecked() if has_hud else False,
+            fps_hud_pos=str(self._hud_pos_combo.currentData() or "top_right") if has_hud_pos else "top_right",
             include_prompts=self._prompts_check.isChecked(),
             include_shaders=not eboot_only,
             storage_root=normalize_ps5_storage(self._ps5_cfg.storage_root),

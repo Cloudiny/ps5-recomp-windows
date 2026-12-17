@@ -1004,14 +1004,22 @@ def test_home_workspace_switching_conditional_mods_and_live_cover_sync(
             "_ps5_btn",
             "_fullscreen_btn",
             "_close_btn",
-            "_hint_bar",
+            "_credit_lbl",
+            "_site_btn",
         ):
             assert hasattr(win, attr), f"Missing attribute {attr}"
 
-        assert win._root_stack.currentIndex() == 0
-        assert win._hint_bar.hints() == ConsoleHintBar.HOME_HINTS_CAROUSEL
+        # Neutral branding + DMCA-safe footer (no Cloudiny in title/header, no PS5 button glyphs)
+        assert "cloudiny" not in win.windowTitle().lower()
+        assert "cloudiny" not in win._brand_sub.text().lower()
+        assert "cloudiny" not in gui.STRINGS["eyebrow"].lower()
+        assert "Developed by Cloudiny" in win._credit_lbl.text()
+        assert "GitHub" in win._site_btn.text()
+        assert not hasattr(win, "_hint_bar")
 
-        # open_port_workspace(fefw) -> index 1, workspace hints, Mods hidden
+        assert win._root_stack.currentIndex() == 0
+
+        # open_port_workspace(fefw) -> index 1, Mods hidden
         fefw = next(p for p in win._filtered_ports if p.id == "fefw")
         win.open_port_workspace(fefw)
         app.processEvents()
@@ -1019,13 +1027,11 @@ def test_home_workspace_switching_conditional_mods_and_live_cover_sync(
         assert win._workspace.current_port() is not None
         assert win._workspace.current_port().id == "fefw"
         assert win._workspace.is_mods_tab_visible() is False
-        assert win._hint_bar.hints() == ConsoleHintBar.WORKSPACE_HINTS_BY_TAB["build"]
 
-        # return_home() -> index 0, home hints
+        # return_home() -> index 0
         win.return_home()
         app.processEvents()
         assert win._root_stack.currentIndex() == 0
-        assert win._hint_bar.hints() == ConsoleHintBar.HOME_HINTS_CAROUSEL
 
         # Carousel launch_requested(totk) -> enters workspace with Mods tab visible
         totk = next(p for p in win._filtered_ports if p.id == "totk")
