@@ -795,6 +795,43 @@ def ensure_wsl_7zip(distro: str = DISTRO, progress: ProgressCb | None = None) ->
     return False
 
 
+def ensure_wsl_build_headers(distro: str = DISTRO, progress: ProgressCb | None = None) -> bool:
+    """Ensure C/C++ dev headers required by PS5 port builders exist in PS5RecompHub-v2.
+
+    Covers libopus-dev (/usr/include/opus), glslang-dev (/usr/include/glslang),
+    libshaderc-dev (/usr/include/shaderc/shaderc.h), and libvulkan-memory-allocator-dev
+    (with /usr/include/vma/vk_mem_alloc.h symlink matching Arch/Linux layout).
+    """
+    check_cmd = (
+        "[ -d /usr/include/opus ] && [ -d /usr/include/glslang ] && "
+        "[ -f /usr/include/shaderc/shaderc.h ] && [ -f /usr/include/vma/vk_mem_alloc.h ]"
+    )
+    probe = _wsl("-d", distro, "-u", WSL_USER, "--cd", "/", "--exec", "/bin/sh", "-c", check_cmd, timeout=20)
+    if probe.returncode == 0:
+        return True
+
+    if progress:
+        progress(35, "[WSL2] Installing required C/C++ build headers (opus, vma, glslang, shaderc)...")
+    install_cmd = (
+        "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
+        "libopus-dev glslang-dev libshaderc-dev libvulkan-memory-allocator-dev && "
+        "if [ -f /usr/include/vk_mem_alloc.h ] && [ ! -e /usr/include/vma/vk_mem_alloc.h ]; then "
+        "mkdir -p /usr/include/vma && ln -sf /usr/include/vk_mem_alloc.h /usr/include/vma/vk_mem_alloc.h; fi"
+    )
+    try:
+        install = _wsl("-d", distro, "-u", "root", "--cd", "/", "--exec", "/bin/sh", "-c", install_cmd, timeout=240)
+        if install.returncode == 0:
+            if progress:
+                progress(38, "[WSL2] Build headers ready.")
+            return True
+    except RuntimeError:
+        pass
+    if progress:
+        progress(38, "[WSL2] Optional build headers skipped (offline or apt unavailable).")
+    return False
+
+
 def _slug_from_name(path: Path) -> str:
     stem = path.name
     for suffix in (".AppImage", ".appimage"):
@@ -825,6 +862,7 @@ def extract_appimage_windows(
     distro = ensure_universal_distro(progress, base_root=base_root)
     ensure_shared_sdk(progress, base_root=base_root)
     ensure_wsl_7zip(distro, progress=progress)
+    ensure_wsl_build_headers(distro, progress=progress)
 
     digest = file_sha256(appimage_path)
     short = digest[:12]
