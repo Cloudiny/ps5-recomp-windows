@@ -933,3 +933,225 @@ def test_move_wsl_distro_not_available_on_linux(monkeypatch: pytest.MonkeyPatch,
     assert wsl_runtime.wsl_disk_usage() is None
     with pytest.raises(NotImplementedError):
         wsl_runtime.move_wsl_distro(tmp_path, None)
+
+
+# --- Native Windows tar -> WSL dump streaming & cancel/stage-0 fixes ---
+def test_stream_dump_to_wsl_cache_warm_hit_skips_tar(tmp_path, monkeypatch):
+    import json as _json
+    import subprocess as _sp
+    from hub import wsl_runtime as wr
+
+    dump = tmp_path / "dump"
+    (dump / "exefs").mkdir(parents=True)
+    (dump / "romfs").mkdir(parents=True)
+    (dump / "out" / "PPSA99206-vulkan").mkdir(parents=True)
+    (dump / "exefs" / "main").write_bytes(b"MAIN")
+    (dump / "romfs" / "a.bin").write_bytes(b"DATA" * 10)
+    (dump / "out" / "PPSA99206-vulkan" / "old.bin").write_bytes(b"OLD")
+
+    norm = {
+        "family": "A",
+        "title_dir": str(dump / "out" / "PPSA99206-vulkan"),
+        "game_dir": str(dump),
+        "game_input": str(dump),
+    }
+
+    groups, _ = wr._collect_windows_dump_groups(norm)
+    assert len(groups) == 1
+    assert "out" not in groups[0][1]
+    assert set(groups[0][1]) == {"exefs", "romfs"}
+
+    count, total_bytes, max_mtime_ns = wr._scan_windows_groups(
+        groups, cancel_event=None, progress_cb=lambda _p, _m: None
+    )
+    assert count == 2
+    assert total_bytes == 44
+
+    expected_fp = {
+        "version": 1,
+        "slug": "fefw",
+        "sources": [[str(groups[0][0]), groups[0][1], "."]],
+        "file_count": count,
+        "total_bytes": total_bytes,
+        "max_mtime_ns": max_mtime_ns,
+    }
+
+    def fake_wsl(*args, **kwargs):
+        return _sp.CompletedProcess(
+            args,
+            0,
+            stdout=_json.dumps({"free": 200 * 1024**3, "others_bytes": 0, "others": [], "exists": True, "stamp": expected_fp}).encode("utf-8"),
+            stderr=b"",
+        )
+
+    def fail_popen(*args, **kwargs):
+        raise AssertionError("tar.exe / Popen must not run on warm cache hit")
+
+    monkeypatch.setattr(wr, "_wsl", fake_wsl)
+    monkeypatch.setattr(wr.subprocess, "Popen", fail_popen)
+
+    logs = []
+    out = wr.stream_dump_to_wsl_cache(
+        norm, slug="fefw", progress_cb=lambda p, m: logs.append((p, m)), distro="PS5RecompHub-v2", wsl_user="ps5builder"
+    )
+    assert out["game_dir"] == r"\\wsl.localhost\PS5RecompHub-v2\home\ps5builder\.cache\ps5recomp-hub\dumps\fefw"
+    assert out["game_input"] == out["game_dir"]
+    assert any("up to date" in m for _p, m in logs)
+
+
+def test_stream_dump_to_wsl_cache_cold_streams_and_excludes_out(tmp_path, monkeypatch):
+    import io as _io
+    import json as _json
+    import subprocess as _sp
+    from hub import wsl_runtime as wr
+
+    dump = tmp_path / "dump"
+    (dump / "exefs").mkdir(parents=True)
+    (dump / "romfs").mkdir(parents=True)
+    (dump / "out").mkdir(parents=True)
+    (dump / "exefs" / "main").write_bytes(b"MAIN" * 100)
+    (dump / "romfs" / "f.bin").write_bytes(b"ROMF" * 100)
+    (dump / "out" / "ignored.bin").write_bytes(b"IGNORE")
+
+    norm = {
+        "family": "A",
+        "title_dir": str(dump / "out" / "PPSA99206-vulkan"),
+        "game_dir": str(dump),
+        "game_input": str(dump),
+    }
+
+    wsl_calls = []
+
+    def fake_wsl(*args, **kwargs):
+        wsl_calls.append(args)
+        if len(wsl_calls) == 1:
+            return _sp.CompletedProcess(
+                args,
+                0,
+                stdout=_json.dumps({"free": 100 * 1024**3, "others_bytes": 0, "others": ["oldport"], "exists": False, "stamp": None}).encode("utf-8"),
+                stderr=b"",
+            )
+        return _sp.CompletedProcess(args, 0, stdout=b"", stderr=b"")
+
+    popen_cmds = []
+    received = bytearray()
+
+    class FakeStdin:
+        def write(self, data):
+            received.extend(data)
+            return len(data)
+        def close(self):
+            pass
+
+    class FakeProc:
+        def __init__(self, cmd):
+            self.cmd = cmd
+            self.stdout = _io.BytesIO(b"TAR_BYTES" * 128) if cmd[0] == "tar.exe" else None
+            self.stdin = FakeStdin() if cmd[0] == "wsl.exe" else None
+            self.returncode = 0
+        def poll(self):
+            return self.returncode
+        def wait(self, timeout=None):
+            return 0
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, **kwargs):
+        popen_cmds.append(cmd)
+        return FakeProc(cmd)
+
+    monkeypatch.setattr(wr, "_wsl", fake_wsl)
+    monkeypatch.setattr(wr.subprocess, "Popen", fake_popen)
+
+    logs = []
+    out = wr.stream_dump_to_wsl_cache(
+        norm, slug="fefw", progress_cb=lambda p, m: logs.append((p, m)), distro="PS5RecompHub-v2", wsl_user="ps5builder"
+    )
+    assert out["game_dir"] == r"\\wsl.localhost\PS5RecompHub-v2\home\ps5builder\.cache\ps5recomp-hub\dumps\fefw"
+    assert len(popen_cmds) == 2
+    assert popen_cmds[0][:4] == ["tar.exe", "-cf", "-", "-C"]
+    assert "out" not in popen_cmds[0]
+    assert set(popen_cmds[0][5:]) == {"exefs", "romfs"}
+    assert received == b"TAR_BYTES" * 128
+    assert any("Evicting" in m and "oldport" in m for _p, m in logs)
+    assert any("Game dump cached in WSL" in m for _p, m in logs)
+
+
+def test_stream_dump_to_wsl_cache_low_space_sets_skip_flag(tmp_path, monkeypatch):
+    import json as _json
+    import subprocess as _sp
+    from hub import wsl_runtime as wr
+
+    dump = tmp_path / "dump"
+    (dump / "exefs").mkdir(parents=True)
+    (dump / "exefs" / "main").write_bytes(b"X" * 1024)
+    norm = {"family": "A", "title_dir": str(tmp_path / "out" / "PPSA99206-vulkan"), "game_dir": str(dump)}
+
+    monkeypatch.setattr(
+        wr,
+        "_wsl",
+        lambda *a, **kw: _sp.CompletedProcess(
+            a, 0, stdout=_json.dumps({"free": 1024, "others_bytes": 0, "others": [], "exists": False, "stamp": None}).encode("utf-8"), stderr=b""
+        ),
+    )
+    out = wr.stream_dump_to_wsl_cache(norm, slug="fefw", progress_cb=lambda _p, _m: None)
+    assert out["game_dir"] == str(dump)
+    assert out.get("_hub_skip_wsl_dump_cache") is True
+
+
+def test_stream_dump_to_wsl_cache_cancel_during_scan(tmp_path):
+    import threading
+    from hub import wsl_runtime as wr
+
+    dump = tmp_path / "dump"
+    (dump / "exefs").mkdir(parents=True)
+    (dump / "exefs" / "main").write_bytes(b"X")
+    norm = {"family": "A", "title_dir": str(tmp_path / "out" / "PPSA99206-vulkan"), "game_dir": str(dump)}
+    evt = threading.Event()
+    evt.set()
+    with pytest.raises(wr.DumpStreamCancelled):
+        wr.stream_dump_to_wsl_cache(norm, slug="fefw", progress_cb=lambda _p, _m: None, cancel_event=evt)
+
+
+def test_accelerate_payload_skips_9p_dump_cache_when_flag_set(tmp_path, monkeypatch):
+    from hub import wsl_accel
+
+    monkeypatch.setattr(wsl_accel, "CACHE_ROOT", tmp_path / "cache")
+    dump = tmp_path / "mnt_f" / "dump"
+    (dump / "exefs").mkdir(parents=True)
+    (dump / "exefs" / "main").write_bytes(b"M")
+    payload = {
+        "action": "build",
+        "options": {
+            "family": "A",
+            "title_dir": r"F:\out\PPSA99206-vulkan",
+            "game_dir": r"F:\dump",
+            "_hub_skip_wsl_dump_cache": True,
+        },
+    }
+    monkeypatch.setattr(wsl_accel, "prepare_dump_cache", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("9P cache should be skipped")))
+    ctx = wsl_accel.accelerate_payload(
+        "build",
+        payload,
+        slug="fefw",
+        distro="PS5RecompHub-v2",
+        emit=lambda _p, _m: None,
+        disk_usage=lambda _p: (100 * wsl_accel.GIB, 0, 100 * wsl_accel.GIB),
+    )
+    assert "_hub_skip_wsl_dump_cache" not in ctx.payload["options"]
+
+
+def test_prepare_dump_cache_respects_cancel_during_scan(tmp_path, monkeypatch):
+    from hub import wsl_accel
+
+    monkeypatch.setattr(wsl_accel, "CACHE_ROOT", tmp_path / "cache")
+    dump = tmp_path / "dump"
+    (dump / "exefs").mkdir(parents=True)
+    (dump / "exefs" / "main").write_bytes(b"M")
+    with pytest.raises(wsl_accel.AccelCancelled):
+        wsl_accel.prepare_dump_cache(
+            [(dump, ".")],
+            slug="fefw",
+            emit=lambda _p, _m: None,
+            cancel_check=lambda: True,
+        )

@@ -194,10 +194,14 @@ def _walk_files(
     excludes: tuple[str, ...] = (),
     skip_dirs: frozenset[str] = frozenset(),
     dirs_out: list[PurePosixPath] | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> list[tuple[PurePosixPath, Path, os.stat_result]]:
     """Files under *root* (symlinked directories are listed but not followed)."""
     out: list[tuple[PurePosixPath, Path, os.stat_result]] = []
+    seen = 0
     for dirpath, dirs, files in os.walk(root):
+        if cancel_check and cancel_check():
+            raise AccelCancelled()
         dirs[:] = sorted(
             d for d in dirs if not _excluded(d, excludes) and os.path.join(dirpath, d) not in skip_dirs
         )
@@ -208,6 +212,9 @@ def _walk_files(
         for name in sorted(files):
             if _excluded(name, excludes):
                 continue
+            seen += 1
+            if cancel_check and (seen & 255) == 0 and cancel_check():
+                raise AccelCancelled()
             full = Path(dirpath) / name
             try:
                 st = full.stat()
@@ -541,14 +548,17 @@ def prepare_dump_cache(
 
     files: dict[str, tuple[Path, os.stat_result]] = {}
     src_dirs: set[str] = set()
+    emit(6, "[cache] Scanning game dump...")
     for src, rel in entries:
+        if cancel_check and cancel_check():
+            raise AccelCancelled()
         if src.is_file():
             files[str(PurePosixPath(rel))] = (src, src.stat())
         elif src.is_dir():
             sub_dirs: list[PurePosixPath] = []
             if rel != ".":
                 src_dirs.add(str(PurePosixPath(rel)))
-            for sub, full, st in _walk_files(src, skip_dirs=skip, dirs_out=sub_dirs):
+            for sub, full, st in _walk_files(src, skip_dirs=skip, dirs_out=sub_dirs, cancel_check=cancel_check):
                 files[str(PurePosixPath(rel) / sub)] = (full, st)
             src_dirs.update(str(PurePosixPath(rel) / d) for d in sub_dirs)
         else:
@@ -747,7 +757,8 @@ def accelerate_payload(
     ctx = AccelContext(payload=new_payload, cancel_path=Path(cancel_lp) if cancel_lp else None)
 
     # 1. Dump read cache (stage 1 "Dump"); packaging-only runs never need it.
-    entries = _dump_entries(options, cli) if action == "build" else []
+    skip_wsl_dump_cache = bool(options.pop("_hub_skip_wsl_dump_cache", False))
+    entries = _dump_entries(options, cli) if (action == "build" and not skip_wsl_dump_cache) else []
     if entries:
         if not distro:
             emit(6, "[cache] WSL distribution name unknown; reading the game dump directly.")

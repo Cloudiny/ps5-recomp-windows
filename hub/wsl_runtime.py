@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1157,3 +1159,411 @@ def extract_appimage_linux(
         windows_project_root=linux_project,
         port_config=cfg,
     )
+
+
+class DumpStreamCancelled(RuntimeError):
+    """Raised when the user cancels a native Windows -> WSL dump cache stream."""
+
+
+_DUMP_STREAM_MARGIN = 20 * 1024**3
+_DUMP_STREAM_CHUNK = 1024 * 1024  # 1 MiB relay buffer
+
+
+def _is_wsl_unc(raw: Any) -> bool:
+    s = str(raw or "").strip().lower()
+    return s.startswith("\\\\wsl.localhost\\") or s.startswith("\\\\wsl$\\") or s.startswith("//wsl.localhost/")
+
+
+def _safe_cache_slug(slug: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (slug or "port").lower()).strip("_")
+    return cleaned or "port"
+
+
+def _same_or_inside(candidate: Path, target: Path | None) -> bool:
+    if target is None:
+        return False
+    try:
+        c = os.path.normcase(os.path.abspath(str(candidate)))
+        t = os.path.normcase(os.path.abspath(str(target)))
+        return c == t or c.startswith(t + os.sep) or t.startswith(c + os.sep)
+    except OSError:
+        return False
+
+
+def _collect_windows_dump_groups(norm: dict[str, Any]) -> tuple[list[tuple[Path, list[str], str]], bool]:
+    """Return ``(groups, is_single_file)`` for native Windows tar streaming.
+
+    Each group is ``(tar_cwd, tar_items, wsl_subdir)`` where *wsl_subdir* is ``"."``
+    for the cache root or ``"exefs"`` / ``"romfs"`` for Family C split dirs.
+    """
+    title_dir_raw = norm.get("title_dir")
+    out_root = Path(str(title_dir_raw)).parent if title_dir_raw else None
+
+    cli = norm.get("cli_args")
+    if isinstance(cli, list) and norm.get("family") == "C":
+        groups: list[tuple[Path, list[str], str]] = []
+        for flag, sub in (("--exefs", "exefs"), ("--romfs", "romfs")):
+            for i, tok in enumerate(cli):
+                if tok == flag and i + 1 < len(cli):
+                    raw = cli[i + 1]
+                    if raw and not _is_wsl_unc(raw):
+                        p = Path(str(raw))
+                        if p.is_dir():
+                            groups.append((p, ["."], sub))
+        if groups:
+            return groups, False
+
+    raw_game = norm.get("game_dir") or norm.get("game_input")
+    if not raw_game or _is_wsl_unc(raw_game):
+        return [], False
+    gp = Path(str(raw_game))
+    if gp.is_file():
+        return [(gp.parent, [gp.name], ".")], True
+    if not gp.is_dir():
+        return [], False
+
+    items: list[str] = []
+    try:
+        with os.scandir(gp) as it:
+            for entry in sorted(it, key=lambda e: e.name.lower()):
+                name = entry.name
+                if name.startswith(".work-") or name.startswith("."):
+                    continue
+                ep = Path(entry.path)
+                if out_root is not None and _same_or_inside(ep, out_root):
+                    continue
+                items.append(name)
+    except OSError:
+        return [], False
+    if not items:
+        return [], False
+    return [(gp, items, ".")], False
+
+
+def _scan_windows_groups(
+    groups: list[tuple[Path, list[str], str]],
+    *,
+    cancel_event: threading.Event | None,
+    progress_cb: Callable[[int, str], None],
+) -> tuple[int, int, int]:
+    """Scan local Windows files natively with os.scandir (~4s for 250k files).
+
+    Returns ``(file_count, total_bytes, max_mtime_ns)``.
+    """
+    progress_cb(6, "[cache] Scanning game dump on Windows...")
+    count = 0
+    total_bytes = 0
+    max_mtime_ns = 0
+    last_emit = time.monotonic()
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DumpStreamCancelled("Build cancelled while scanning game dump.")
+
+    for cwd, items, _sub in groups:
+        stack: list[Path] = []
+        for item in items:
+            p = cwd if item == "." else cwd / item
+            if p.is_file():
+                st = p.stat()
+                count += 1
+                total_bytes += st.st_size
+                if st.st_mtime_ns > max_mtime_ns:
+                    max_mtime_ns = st.st_mtime_ns
+            elif p.is_dir():
+                stack.append(p)
+        while stack:
+            _check_cancel()
+            d = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if (count & 511) == 0:
+                            _check_cancel()
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(Path(e.path))
+                        elif e.is_file(follow_symlinks=False):
+                            st = e.stat(follow_symlinks=False)
+                            count += 1
+                            total_bytes += st.st_size
+                            if st.st_mtime_ns > max_mtime_ns:
+                                max_mtime_ns = st.st_mtime_ns
+                            now = time.monotonic()
+                            if now - last_emit >= 1.0:
+                                last_emit = now
+                                progress_cb(
+                                    6,
+                                    f"[cache] Scanning game dump... ({count:,} files, {total_bytes / 1024**3:.2f} GiB)",
+                                )
+            except OSError:
+                continue
+
+    _check_cancel()
+    return count, total_bytes, max_mtime_ns
+
+
+def _remap_norm_to_wsl_dump(
+    norm: dict[str, Any],
+    *,
+    unc_cache_root: str,
+    groups: list[tuple[Path, list[str], str]],
+    is_single_file: bool,
+) -> dict[str, Any]:
+    out = dict(norm)
+    if is_single_file and groups:
+        target = unc_cache_root.rstrip("\\") + "\\" + groups[0][1][0]
+        if out.get("game_dir"):
+            out["game_dir"] = target
+        if out.get("game_input"):
+            out["game_input"] = target
+        return out
+
+    cli = out.get("cli_args")
+    if isinstance(cli, list) and out.get("family") == "C":
+        new_cli = list(cli)
+        for flag, sub in (("--exefs", "exefs"), ("--romfs", "romfs")):
+            for i, tok in enumerate(new_cli):
+                if tok == flag and i + 1 < len(new_cli):
+                    new_cli[i + 1] = unc_cache_root.rstrip("\\") + "\\" + sub
+        out["cli_args"] = new_cli
+    if out.get("game_dir"):
+        out["game_dir"] = unc_cache_root
+    if out.get("game_input"):
+        out["game_input"] = unc_cache_root
+    return out
+
+
+def stream_dump_to_wsl_cache(
+    norm: dict[str, Any],
+    *,
+    slug: str,
+    progress_cb: Callable[[int, str], None],
+    cancel_event: threading.Event | None = None,
+    register_procs: Callable[[list[subprocess.Popen[Any]]], None] | None = None,
+    distro: str = DISTRO,
+    wsl_user: str = WSL_USER,
+    margin: int = _DUMP_STREAM_MARGIN,
+) -> dict[str, Any]:
+    """Stream a Windows decrypted dump into WSL ext4 via native ``tar.exe | wsl tar -xf -``.
+
+    Bypasses the slow WSL 9P/drvfs bridge completely (crucial for dumps with 100k-250k+ files).
+    Returns a copy of *norm* pointing at the cached ``\\\\wsl.localhost\\...`` path, or *norm*
+    marked with ``_hub_skip_wsl_dump_cache=True`` if caching is skipped/unavailable.
+    """
+    groups, is_single_file = _collect_windows_dump_groups(norm)
+    if not groups:
+        return norm
+
+    safe = _safe_cache_slug(slug)
+    file_count, total_bytes, max_mtime_ns = _scan_windows_groups(
+        groups, cancel_event=cancel_event, progress_cb=progress_cb
+    )
+    if file_count == 0:
+        return norm
+
+    fingerprint = {
+        "version": 1,
+        "slug": safe,
+        "sources": [[str(cwd), items, sub] for cwd, items, sub in groups],
+        "file_count": file_count,
+        "total_bytes": total_bytes,
+        "max_mtime_ns": max_mtime_ns,
+    }
+
+    wsl_cache_root = f"/home/{wsl_user}/.cache/ps5recomp-hub/dumps/{safe}"
+    wsl_stamp_path = f"/home/{wsl_user}/.cache/ps5recomp-hub/dumps/.{safe}.win_stamp.json"
+    unc_cache_root = f"\\\\wsl.localhost\\{distro}\\home\\{wsl_user}\\.cache\\ps5recomp-hub\\dumps\\{safe}"
+
+    probe_py = (
+        "import json, os, shutil; from pathlib import Path; "
+        f"base = Path.home() / '.cache' / 'ps5recomp-hub' / 'dumps'; "
+        "base.mkdir(parents=True, exist_ok=True); "
+        f"cache = base / {safe!r}; "
+        f"stamp_f = base / {f'.{safe}.win_stamp.json'!r}; "
+        "stamp = None\n"
+        "try:\n"
+        "  stamp = json.loads(stamp_f.read_text('utf-8')) if stamp_f.is_file() else None\n"
+        "except Exception:\n"
+        "  stamp = None\n"
+        "others = [d for d in base.iterdir() if d.is_dir() and d.name != cache.name]\n"
+        "ob = 0\n"
+        "for d in others:\n"
+        "  for dp, _ds, fs in os.walk(d):\n"
+        "    for f in fs:\n"
+        "      try: ob += os.lstat(os.path.join(dp, f)).st_size\n"
+        "      except OSError: pass\n"
+        "free = shutil.disk_usage(base).free\n"
+        "print(json.dumps({'free': free, 'others_bytes': ob, 'others': [d.name for d in others], "
+        "'exists': cache.is_dir() and any(cache.iterdir()), 'stamp': stamp}))"
+    )
+    probe = _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", probe_py, timeout=60)
+    if probe.returncode != 0:
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        progress_cb(6, "[cache] Could not query WSL dump cache; reading dump directly.")
+        return out
+
+    try:
+        info = json.loads(decode_wsl(probe.stdout).strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        return out
+
+    if info.get("exists") and info.get("stamp") == fingerprint:
+        progress_cb(
+            9,
+            f"[cache] Using cached game dump in WSL ({file_count:,} files, {total_bytes / 1024**3:.2f} GiB — up to date).",
+        )
+        return _remap_norm_to_wsl_dump(norm, unc_cache_root=unc_cache_root, groups=groups, is_single_file=is_single_file)
+
+    free = int(info.get("free", 0))
+    others_bytes = int(info.get("others_bytes", 0))
+    needed = total_bytes + margin
+    if free + others_bytes < needed:
+        progress_cb(
+            6,
+            f"[cache] Not enough free space on the WSL disk to cache the game dump "
+            f"({needed / 1024**3:.1f} GiB needed incl. {margin / 1024**3:.0f} GiB margin, "
+            f"{(free + others_bytes) / 1024**3:.1f} GiB free); reading directly.",
+        )
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        return out
+
+    # Evict other cached dumps (LRU=1) and prepare clean destination dirs inside WSL.
+    subdirs = sorted({sub for _c, _i, sub in groups if sub != "."})
+    prep_py = (
+        "import shutil; from pathlib import Path; "
+        "base = Path.home() / '.cache' / 'ps5recomp-hub' / 'dumps'; "
+        f"cache = base / {safe!r}; "
+        f"stamp_f = base / {f'.{safe}.win_stamp.json'!r}; "
+        "stamp_f.unlink(missing_ok=True)\n"
+        "for d in list(base.iterdir()):\n"
+        "  if d.is_dir() and d.name != cache.name:\n"
+        "    shutil.rmtree(d, ignore_errors=True)\n"
+        "  elif d.is_file() and d.name.endswith('.json') and d != stamp_f:\n"
+        "    d.unlink(missing_ok=True)\n"
+        "if cache.exists(): shutil.rmtree(cache, ignore_errors=True)\n"
+        "cache.mkdir(parents=True, exist_ok=True)\n"
+        f"for s in {subdirs!r}: (cache / s).mkdir(parents=True, exist_ok=True)\n"
+    )
+    for other_name in info.get("others") or []:
+        progress_cb(6, f"[cache] Evicting cached game dump for {other_name}...")
+    prep = _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", prep_py, timeout=180)
+    if prep.returncode != 0:
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        progress_cb(6, "[cache] Could not prepare WSL dump cache directory; reading dump directly.")
+        return out
+
+    progress_cb(
+        6,
+        f"[cache] Streaming game dump to WSL ({file_count:,} files, {total_bytes / 1024**3:.2f} GiB)...",
+    )
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    sent_bytes = 0
+    last_emit = time.monotonic()
+
+    def _cleanup_partial() -> None:
+        try:
+            _wsl(
+                "-d", distro, "-u", wsl_user, "--cd", "/", "--exec",
+                "/bin/rm", "-rf", wsl_cache_root, wsl_stamp_path,
+                timeout=60,
+            )
+        except Exception:
+            pass
+
+    for cwd, items, sub in groups:
+        dest = wsl_cache_root if sub == "." else f"{wsl_cache_root}/{sub}"
+        tar_cmd = ["tar.exe", "-cf", "-", "-C", str(cwd), *items]
+        wsl_cmd = ["wsl.exe", "--distribution", distro, "--user", wsl_user, "--cd", "/", "--exec", "tar", "-xf", "-", "-C", dest]
+        tar_proc: subprocess.Popen[bytes] | None = None
+        wsl_proc: subprocess.Popen[bytes] | None = None
+        try:
+            tar_proc = subprocess.Popen(
+                tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, creationflags=cflags
+            )
+            wsl_proc = subprocess.Popen(
+                wsl_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, shell=False, creationflags=cflags
+            )
+            if register_procs is not None:
+                register_procs([tar_proc, wsl_proc])
+
+            assert tar_proc.stdout is not None and wsl_proc.stdin is not None
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DumpStreamCancelled("Build cancelled while caching game dump.")
+                    chunk = tar_proc.stdout.read(_DUMP_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    wsl_proc.stdin.write(chunk)
+                    sent_bytes += len(chunk)
+                    now = time.monotonic()
+                    if now - last_emit >= 1.0:
+                        last_emit = now
+                        pct_done = min(99, int(sent_bytes * 100 / max(1, total_bytes)))
+                        stage_pct = 6 + int(3 * min(1.0, sent_bytes / max(1, total_bytes)))
+                        progress_cb(
+                            stage_pct,
+                            f"[cache] Streaming game dump to WSL: {sent_bytes / 1024**3:.2f} / "
+                            f"{total_bytes / 1024**3:.2f} GiB ({pct_done}%)",
+                        )
+            finally:
+                try:
+                    wsl_proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    tar_proc.stdout.close()
+                except OSError:
+                    pass
+
+            tar_rc = tar_proc.wait(timeout=120)
+            wsl_rc = wsl_proc.wait(timeout=120)
+            if cancel_event is not None and cancel_event.is_set():
+                raise DumpStreamCancelled("Build cancelled while caching game dump.")
+            if tar_rc != 0 or wsl_rc != 0:
+                _cleanup_partial()
+                out = dict(norm)
+                out["_hub_skip_wsl_dump_cache"] = True
+                progress_cb(6, f"[cache] Native dump stream failed (tar={tar_rc}, wsl={wsl_rc}); reading dump directly.")
+                return out
+        except DumpStreamCancelled:
+            for p in (tar_proc, wsl_proc):
+                if p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+            _cleanup_partial()
+            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            for p in (tar_proc, wsl_proc):
+                if p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+            _cleanup_partial()
+            out = dict(norm)
+            out["_hub_skip_wsl_dump_cache"] = True
+            progress_cb(6, f"[cache] Native dump stream unavailable ({exc}); reading dump directly.")
+            return out
+        finally:
+            if register_procs is not None:
+                register_procs([])
+
+    stamp_py = (
+        "import json; from pathlib import Path; "
+        f"p = Path({wsl_stamp_path!r}); tmp = p.with_suffix('.tmp'); "
+        f"tmp.write_text({json.dumps(fingerprint)!r}, encoding='utf-8'); tmp.replace(p)"
+    )
+    _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", stamp_py, timeout=30)
+    progress_cb(
+        9,
+        f"[cache] Game dump cached in WSL ({file_count:,} files, {total_bytes / 1024**3:.2f} GiB).",
+    )
+    return _remap_norm_to_wsl_dump(norm, unc_cache_root=unc_cache_root, groups=groups, is_single_file=is_single_file)

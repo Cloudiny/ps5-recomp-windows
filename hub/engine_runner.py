@@ -37,11 +37,13 @@ from hub.ps5_ftp import (
     resolve_data_slug,
 )
 from hub.wsl_runtime import (
+    DumpStreamCancelled,
     ExtractedAppImage,
     decode_wsl,
     ensure_linux_ps5_kit,
     extract_appimage_linux,
     extract_appimage_windows,
+    stream_dump_to_wsl_cache,
 )
 
 BUILD_STAGES: tuple[str, ...] = (
@@ -439,17 +441,40 @@ class EngineBuildWorker(QThread):
         self._cancel_file: Path | None = None
         self._cancel_requested = False
         self._cancel_mode = "keep"
+        self._cancel_event = threading.Event()
+        self._aux_procs: list[subprocess.Popen[Any]] = []
+
+    def _set_aux_procs(self, procs: list[subprocess.Popen[Any]]) -> None:
+        with self._lock:
+            self._aux_procs = list(procs)
+            cancelled = self._cancel_requested
+        if cancelled:
+            for p in procs:
+                if p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
 
     def request_cancel(self, mode: str = "keep") -> None:
         """Cancel the running build safely (``mode``: ``'keep'`` or ``'clean'``)."""
         norm_mode = "clean" if mode in ("clean", "discard") else "keep"
         file_mode = "discard" if norm_mode == "clean" else "keep"
+        self._cancel_event.set()
         with self._lock:
             self._cancel_requested = True
             self._cancel_mode = norm_mode
             cfile = self._cancel_file
             proc = self._proc
             done_evt = self._proc_done_event
+            aux = list(self._aux_procs)
+
+        for p in aux:
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
 
         if cfile is not None:
             try:
@@ -459,6 +484,52 @@ class EngineBuildWorker(QThread):
 
         if sys.platform != "win32" and proc is not None and proc.poll() is None:
             self._terminate_linux_process_group(proc.pid, done_evt)
+        elif sys.platform == "win32" and proc is not None and proc.poll() is None:
+            self._escalate_windows_cancel(proc, done_evt)
+
+    @staticmethod
+    def _escalate_windows_cancel(
+        proc: subprocess.Popen[Any], done_event: threading.Event | None
+    ) -> None:
+        """If the WSL bridge does not exit within 5s of cancel.flag, force-terminate it."""
+
+        def _escalate() -> None:
+            if done_event is not None:
+                if done_event.wait(5.0):
+                    return
+            else:
+                time.sleep(5.0)
+            if proc.poll() is not None:
+                return
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                subprocess.run(
+                    [
+                        "wsl.exe",
+                        "--distribution",
+                        DISTRO,
+                        "--user",
+                        WSL_USER,
+                        "--cd",
+                        "/",
+                        "--exec",
+                        "/usr/bin/pkill",
+                        "-9",
+                        "-f",
+                        "wsl_entry_bridge.py",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_escalate, daemon=True).start()
 
     def cancel(self, mode: str = "keep") -> None:
         self.request_cancel(mode)
@@ -504,19 +575,19 @@ class EngineBuildWorker(QThread):
                 appimage = download_appimage(
                     port.id,
                     asset,
-                    progress_cb=lambda p, m: self.progress.emit(max(3, min(35, p // 3)), m),
+                    progress_cb=lambda p, m: self.progress.emit(max(2, min(4, 2 + int(p) // 50)), m),
                 )
 
         if sys.platform == "win32":
             return extract_appimage_windows(
                 appimage,
-                progress=lambda p, m: self.progress.emit(p, m),
+                progress=lambda p, m: self.progress.emit(max(2, min(5, 2 + int(p) // 32)), m),
             )
 
-        ensure_linux_ps5_kit(progress=lambda p, m: self.progress.emit(min(40, max(5, p // 3)), m))
+        ensure_linux_ps5_kit(progress=lambda p, m: self.progress.emit(max(2, min(4, 2 + int(p) // 50)), m))
         return extract_appimage_linux(
             appimage,
-            progress=lambda p, m: self.progress.emit(p, m),
+            progress=lambda p, m: self.progress.emit(max(2, min(5, 2 + int(p) // 32)), m),
         )
 
     def run(self) -> None:
@@ -541,6 +612,28 @@ class EngineBuildWorker(QThread):
             if already_cancelled:
                 self.cancelled.emit("Build cancelled before starting.")
                 return
+
+            if sys.platform == "win32" and action == "build":
+                current_stage = 1
+                self.stage_changed.emit(1, BUILD_STAGES[1])
+                slug = str(extracted.slug or self.request.port.id or "port")
+
+                def _on_cache_progress(pct: int, msg: str) -> None:
+                    self.progress.emit(pct, msg)
+                    if msg:
+                        self.log_line.emit(msg)
+
+                try:
+                    norm = stream_dump_to_wsl_cache(
+                        norm,
+                        slug=slug,
+                        progress_cb=_on_cache_progress,
+                        cancel_event=self._cancel_event,
+                        register_procs=self._set_aux_procs,
+                    )
+                except DumpStreamCancelled as exc:
+                    self.cancelled.emit(str(exc) or "Build cancelled while caching game dump.")
+                    return
 
             if sys.platform == "win32":
                 bridge_path = _resolve_bridge_path_for_wsl()
