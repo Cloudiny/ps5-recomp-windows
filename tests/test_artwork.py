@@ -39,7 +39,7 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_version_and_abi() -> None:
-    assert hub.__version__ == "0.3.0"
+    assert hub.__version__ == "0.3.1"
     assert hub.RUNTIME_ABI_VERSION == 2
 
 

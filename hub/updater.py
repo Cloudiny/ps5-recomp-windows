@@ -396,6 +396,19 @@ def _apply_transactional_swap(targets: list[tuple[Path, Path]]) -> None:
         _remove_path(backup)
 
 
+def _cleanup_stale_update_artifacts(project_dir: Path) -> None:
+    """Remove leftover transactional backup/staging folders from interrupted or AV-locked updates."""
+    if not project_dir.is_dir():
+        return
+    try:
+        for entry in project_dir.iterdir():
+            name = entry.name
+            if name.startswith(".core-update-staging-") or (name.startswith(".") and ".old." in name):
+                _remove_path(entry)
+    except OSError:
+        pass
+
+
 def apply_windows_core_update(core_zip: Path, hub_install_root: Path) -> dict[str, Any]:
     """Validate and apply a Windows core-update ZIP without touching WSL rootfs/SDK/runtime/out."""
     if not core_zip.is_file():
@@ -404,6 +417,7 @@ def apply_windows_core_update(core_zip: Path, hub_install_root: Path) -> dict[st
     project_dir = hub_install_root / "project"
     if not project_dir.is_dir() and (hub_install_root / "hub").is_dir():
         project_dir = hub_install_root
+    _cleanup_stale_update_artifacts(project_dir)
 
     with zipfile.ZipFile(core_zip, "r") as zf:
         validated: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
@@ -462,6 +476,15 @@ def apply_windows_core_update(core_zip: Path, hub_install_root: Path) -> dict[st
                     targets.append((staged_file, project_dir / file_name))
 
             _apply_transactional_swap(targets)
+            if project_dir != hub_install_root:
+                for doc_name in ("README.md", "LICENSE", "NOTICE"):
+                    src_doc = project_dir / doc_name
+                    if src_doc.is_file():
+                        try:
+                            shutil.copy2(src_doc, hub_install_root / doc_name)
+                        except OSError:
+                            pass
+            _cleanup_stale_update_artifacts(project_dir)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
