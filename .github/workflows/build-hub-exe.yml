@@ -1,0 +1,60 @@
+name: Build PS5RecompHub.exe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/supervise-action-kwarg]
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip lief Pillow
+
+      - name: Generate hub icon
+        run: python scripts/generate_hub_icon.py
+
+      - name: Build PS5RecompHub.exe launcher
+        run: |
+          python - <<'PY'
+          import sys, urllib.request, zipfile, hashlib
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          import scripts.make_windows_hub as m
+
+          # Pinned distlib wheel from windows_runtime.lock (the launcher stub source).
+          line = next(l for l in Path("scripts/windows_runtime.lock").read_text().splitlines()
+                      if l.strip() and not l.startswith("#") and "distlib" in l)
+          digest, url = line.split()
+          whl = Path("distlib.whl")
+          whl.write_bytes(urllib.request.urlopen(url, timeout=120).read())
+          if hashlib.sha256(whl.read_bytes()).hexdigest() != digest:
+              raise SystemExit("distlib SHA-256 mismatch")
+
+          out = Path("dist")
+          out.mkdir(exist_ok=True)
+          with zipfile.ZipFile(whl) as d:
+              m.write_launcher(out, d, m.ROOT / "assets" / "hub-icon.png")
+          print("built", out / f"{m.APP_NAME}.exe")
+          PY
+
+      - name: Check the exe
+        run: |
+          test "$(head -c2 dist/PS5RecompHub.exe)" = "MZ" || { echo "not a PE file"; exit 1; }
+          python -c "import zipfile; assert '__main__.py' in zipfile.ZipFile('dist/PS5RecompHub.exe').namelist()"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS5RecompHub-exe
+          path: dist/PS5RecompHub.exe
