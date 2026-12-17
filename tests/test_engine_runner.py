@@ -963,3 +963,50 @@ def test_deploy_poka_yoke_blocks_deploy_without_built_output(tmp_path, monkeypat
     assert ws._deploy_btn.isEnabled() is True
     assert ws._fast_update_btn.isEnabled() is True
     ws.close()
+
+
+def test_estimate_build_disk_space_loose_vs_ffpkg_and_blocks_low_space(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+    from hub.catalog import PortEntry
+    from hub.engine_runner import estimate_build_disk_space
+    from hub import game_workspace as gw
+
+    dump = tmp_path / "game" / "dump"
+    (dump / "romfs").mkdir(parents=True)
+    (dump / "romfs" / "data.bin").write_bytes(b"X" * (10 * 1024 * 1024))  # 10 MiB
+    out = tmp_path / "game" / "out"
+    out.mkdir(parents=True)
+
+    gib = 1024**3
+    # 2.5 GiB free: enough for loose (~2.01 GiB), NOT enough for .ffpkg (~3.02 GiB)
+    fake_du = lambda _p: SimpleNamespace(total=100 * gib, used=97 * gib, free=int(2.5 * gib))
+    est_loose = estimate_build_disk_space(dump, out, pack_ffpkg=False, disk_usage=fake_du)
+    est_ffpkg = estimate_build_disk_space(dump, out, pack_ffpkg=True, disk_usage=fake_du)
+    assert est_loose.enough is True
+    assert est_ffpkg.enough is False
+    assert est_ffpkg.required_bytes > est_loose.required_bytes
+
+    _app = QApplication.instance() or QApplication([])
+    port = PortEntry(
+        id="eow", title_id="PPSA99203", name="Echoes of Wisdom",
+        series="Zelda", repo="Cloudiny/eow-ps5-recomp", status="playable",
+        resolution="1440p", fps="60", accent="#38bdf8", accent2="#f5c542",
+    )
+    ws = gw.GameWorkspaceWidget()
+    ws.set_port(port)
+    ws._dump_edit.setText(str(dump))
+    ws._out_edit.setText(str(out))
+    ws._ffpkg_check.blockSignals(True)
+    ws._ffpkg_check.setChecked(True)
+    ws._ffpkg_check.blockSignals(False)
+
+    warnings = []
+    monkeypatch.setattr(gw, "estimate_build_disk_space", lambda *a, **kw: est_ffpkg)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: warnings.append((a[1], a[2])))
+    monkeypatch.setattr(gw, "EngineBuildWorker", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not start")))
+    ws._start_build("build")
+    assert len(warnings) == 1
+    assert warnings[0][0] == "Not Enough Disk Space"
+    assert "Unchecking 'Pack .ffpkg'" in warnings[0][1]
+    ws.close()

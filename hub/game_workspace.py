@@ -67,7 +67,7 @@ from hub.console_ui import (
     PS5ConnectionDialog,
     SixStageProgressBar,
 )
-from hub.engine_runner import BuildRequest, EngineBuildWorker
+from hub.engine_runner import BuildRequest, EngineBuildWorker, estimate_build_disk_space
 from hub.mods import (
     GameBananaMod,
     StagedMod,
@@ -1215,11 +1215,42 @@ class GameWorkspaceWidget(QWidget):
                 "Select your already-decrypted game dump folder (exefs/ + romfs/).",
             )
             return
+        out_root = self._resolved_out_root()
+        pack_ffpkg = self._ffpkg_check.isChecked() or action == "ffpkg"
+        disk_note = ""
+        if action in ("build", "ffpkg") and dump_raw and Path(dump_raw).exists():
+            est = estimate_build_disk_space(Path(dump_raw), out_root, pack_ffpkg=pack_ffpkg)
+            gib = 1024**3
+            mode_lbl = "Single-file .ffpkg" if pack_ffpkg else "Loose files"
+            if not est.enough:
+                ffpkg_hint = ""
+                if pack_ffpkg and est.available_bytes >= est.loose_required_bytes:
+                    ffpkg_hint = (
+                        f"\n\nTip: Unchecking 'Pack .ffpkg' only needs ~{est.loose_required_bytes / gib:.1f} GiB "
+                        "and fits on this drive."
+                    )
+                QMessageBox.warning(
+                    self,
+                    "Not Enough Disk Space",
+                    f"There is not enough free space on {est.target_path} to run this build:\n\n"
+                    f"• Decrypted dump size: {est.dump_bytes / gib:.2f} GiB\n"
+                    f"• Build mode: {mode_lbl}\n"
+                    f"• Estimated space required: {est.required_bytes / gib:.1f} GiB\n"
+                    f"• Available free space: {est.available_bytes / gib:.1f} GiB"
+                    f"{ffpkg_hint}\n\n"
+                    "Free up disk space or choose another Output Folder before building.",
+                )
+                return
+            disk_note = (
+                f"[disk] Dump: {est.dump_bytes / gib:.2f} GiB · Mode: {mode_lbl} · "
+                f"Est. required: {est.required_bytes / gib:.1f} GiB · "
+                f"Available: {est.available_bytes / gib:.1f} GiB"
+            )
         req = BuildRequest(
             port=self._port,
             action=action,
             game_path=Path(dump_raw) if dump_raw else None,
-            out_root=self._resolved_out_root(),
+            out_root=out_root,
             res=self._res_combo.currentText(),
             hz=int(self._fps_combo.currentText()),
             frame_gen=self._fg_combo.currentText(),
@@ -1227,12 +1258,14 @@ class GameWorkspaceWidget(QWidget):
             include_prompts=self._prompts_check.isChecked(),
             include_shaders=True,
             storage_root=normalize_ps5_storage(self._ps5_cfg.storage_root),
-            pack_ffpkg=self._ffpkg_check.isChecked(),
+            pack_ffpkg=pack_ffpkg,
             eboot_only=False,
             auto_deploy=self._auto_deploy_check.isChecked(),
             ps5_config=self._ps5_cfg,
         )
         self._build_log.clear()
+        if disk_note:
+            self._build_log.appendPlainText(disk_note)
         self._progress_bar.set_stage(0, f"Starting {self._port.name} build...", active=True)
         worker = EngineBuildWorker(req, self)
         self._build_worker = worker

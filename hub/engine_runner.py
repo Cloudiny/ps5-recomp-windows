@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -61,6 +62,88 @@ _HUB_CANCELLED_PREFIX = "__HUB_CANCELLED__ "
 
 _FAMILY_B_IDS: frozenset[str] = frozenset({"orbitals"})
 _FAMILY_C_IDS: frozenset[str] = frozenset({"totk"})
+
+
+@dataclass(frozen=True)
+class DiskSpaceEstimate:
+    """Pre-build disk space check for loose-files vs single-file .ffpkg output."""
+
+    dump_bytes: int
+    required_bytes: int
+    available_bytes: int
+    enough: bool
+    pack_ffpkg: bool
+    target_path: Path
+    loose_required_bytes: int = 0
+
+
+def _existing_ancestor_path(path: Path) -> Path:
+    cur = path
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    return cur
+
+
+def _measure_dump_bytes(dump_path: Path, *, exclude_dir: Path | None = None) -> int:
+    """Fast native byte sum of a decrypted dump file or folder (skips output/.work dirs)."""
+    if dump_path.is_file():
+        try:
+            return dump_path.stat().st_size
+        except OSError:
+            return 0
+    if not dump_path.is_dir():
+        return 0
+    excl = os.path.normcase(os.path.abspath(str(exclude_dir))) if exclude_dir is not None else ""
+    total = 0
+    stack: list[Path] = [dump_path]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".work"):
+                        continue
+                    if excl:
+                        ep = os.path.normcase(os.path.abspath(entry.path))
+                        if ep == excl or ep.startswith(excl + os.sep):
+                            continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+        except OSError:
+            continue
+    return total
+
+
+def estimate_build_disk_space(
+    dump_path: Path,
+    out_root: Path,
+    *,
+    pack_ffpkg: bool,
+    disk_usage: Any | None = None,
+) -> DiskSpaceEstimate:
+    """Estimate required vs available disk space for a PS5 build (loose files vs ``.ffpkg``)."""
+    gib = 1024**3
+    dump_bytes = _measure_dump_bytes(dump_path, exclude_dir=out_root)
+    loose_req = int(dump_bytes * 1.15) + 2 * gib
+    required = (int(dump_bytes * 2.25) + 3 * gib) if pack_ffpkg else loose_req
+    anchor = _existing_ancestor_path(out_root)
+    du = disk_usage or shutil.disk_usage
+    avail = int(du(anchor).free)
+    return DiskSpaceEstimate(
+        dump_bytes=dump_bytes,
+        required_bytes=required,
+        available_bytes=avail,
+        enough=avail >= required,
+        pack_ffpkg=pack_ffpkg,
+        target_path=anchor,
+        loose_required_bytes=loose_req,
+    )
 
 
 @dataclass
