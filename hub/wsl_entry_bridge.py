@@ -15,6 +15,7 @@ Works 100% backwards-compatibly with EVERY existing Cloudiny Linux `.AppImage`!
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -98,14 +99,12 @@ def run_supervisor(data: dict[str, Any], bridge_script: Path) -> int:
         "entry",
         action,
     ]
-    return int(
-        wsl_supervisor.supervise(
-            data["options"],
-            data["cancel_file"],
-            child_command=child_cmd,
-            action=action,
-        )
-    )
+    kwargs: dict[str, Any] = {"child_command": child_cmd}
+    parameters = inspect.signature(wsl_supervisor.supervise).parameters
+    if "action" in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        kwargs["action"] = action
+
+    return int(wsl_supervisor.supervise(data["options"], data["cancel_file"], **kwargs))
 
 
 def main(argv: list[str] | None = None) -> int:
