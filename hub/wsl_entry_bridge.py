@@ -71,6 +71,21 @@ def _prepare_port_env(project_root: Path) -> None:
         os.environ["PS5_SDK_SRC"] = str(UNIVERSAL_SDK_DIR)
         os.environ["PS5_UNIVERSAL_SDK_DIR"] = str(UNIVERSAL_SDK_DIR)
 
+    # Expose unversioned clang/clang++/lld/llvm-ar from ps5-kit & LLVM toolchains on PATH
+    # so ports checking shutil.which("clang") succeed when only versioned clang-20 is in /usr/bin.
+    extra_bins = (
+        UNIVERSAL_SDK_DIR / "tools" / "bin",
+        Path("/usr/lib/llvm-20/bin"),
+        Path("/usr/lib/llvm-19/bin"),
+        Path("/usr/lib/llvm-18/bin"),
+    )
+    cur_path_parts = [p for p in os.environ.get("PATH", "").split(":") if p]
+    for bdir in extra_bins:
+        sdir = str(bdir)
+        if bdir.is_dir() and sdir not in cur_path_parts:
+            cur_path_parts.append(sdir)
+    os.environ["PATH"] = ":".join(cur_path_parts)
+
 
 def _patch_port_modules() -> tuple[Any, Any]:
     """Patch the port's builder.wsl_entry & builder.bundled_sdk in-memory for universal execution."""
