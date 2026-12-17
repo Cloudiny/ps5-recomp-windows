@@ -1094,3 +1094,39 @@ def test_normalize_port_options_prefers_source_cover_over_blurred_hub_card(
 
     opts = normalize_port_options(BuildRequest(port=_make_port("eow", "PPSA99203", "EoW")))
     assert opts["cover_image"] == str(src_cover)
+
+
+def test_family_c_eboot_only_and_python_abi_site_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Family C forwards --eboot-only (skipping shaders) and never prepends mismatched Python ABI wheels."""
+    _isolated_env(tmp_path, monkeypatch)
+    from hub import wsl_entry_bridge
+
+    totk = _make_port("totk", "PPSA99199", "TOTK")
+    opts = normalize_port_options(BuildRequest(port=totk, eboot_only=True, include_shaders=True))
+    assert "--eboot-only" in opts["cli_args"]
+    assert "--pretranslate-shaders" not in opts["cli_args"]
+
+    derived = wsl_entry_bridge._derive_family_c_cli_args("build", {"eboot_only": True, "include_shaders": True})
+    assert "--eboot-only" in derived
+    assert "--pretranslate-shaders" not in derived
+
+    # ABI-mismatched python3.99/site-packages must be appended at the END of sys.path, never index 0
+    proj = tmp_path / "totk_proj"
+    cur_sp = proj / "python" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    other_sp = proj / "python" / "lib" / "python3.99" / "site-packages"
+    cur_sp.mkdir(parents=True)
+    other_sp.mkdir(parents=True)
+    orig_sys_path = list(sys.path)
+    orig_pp = os.environ.get("PYTHONPATH")
+    try:
+        wsl_entry_bridge._prepare_port_env(proj)
+        assert sys.path.index(str(cur_sp)) < sys.path.index(str(other_sp))
+        assert sys.path[-1] == str(other_sp)
+    finally:
+        sys.path[:] = orig_sys_path
+        if orig_pp is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = orig_pp

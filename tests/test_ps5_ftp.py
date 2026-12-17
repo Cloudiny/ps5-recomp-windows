@@ -1236,3 +1236,86 @@ def test_uninstall_title_removes_game_and_ffpkg_while_preserving_saves() -> None
     assert "/mnt/ext1/fefw-ps5/saves" in summary.preserved_paths
     assert "slot0.sav" in tree["/mnt/ext1/fefw-ps5/saves"]
     assert tree["/mnt/ext1/fefw-ps5"] == {"saves"}
+
+
+def test_deploy_title_uploads_totk_sibling_data_dir_preserves_saves_and_rewrites_ini(tmp_path: Path) -> None:
+    """Family C (TOTK) sibling data_totk_ps5/ is deployed to <storage>/totk-ps5/ with ini rewrite & save protection."""
+    import ftplib
+
+    title_dir = tmp_path / "PPSA99199"
+    (title_dir / "sce_sys").mkdir(parents=True)
+    (title_dir / "eboot.bin").write_bytes(b"ELF-TOTK")
+    (title_dir / "sce_sys" / "param.json").write_text('{"titleId":"PPSA99199"}', encoding="utf-8")
+
+    sibling = tmp_path / "data_totk_ps5"
+    (sibling / "exefs").mkdir(parents=True)
+    (sibling / "romfs").mkdir(parents=True)
+    (sibling / "shader-cache").mkdir(parents=True)
+    (sibling / "saves" / "user0").mkdir(parents=True)
+    (sibling / ".work").mkdir(parents=True)
+    (sibling / "exefs" / "main").write_bytes(b"MAIN")
+    (sibling / "romfs" / "romfs.bin").write_bytes(b"ROMFS")
+    (sibling / "shader-cache" / "shader-cache.pack").write_bytes(b"SPV")
+    (sibling / "totk.ini").write_text("romfs=/data/totk-ps5/romfs/romfs.bin\n", encoding="utf-8")
+    (sibling / "saves" / "user0" / "slot0.sav").write_bytes(b"SAVE")
+    (sibling / ".work" / "scratch.o").write_bytes(b"TMP")
+
+    uploaded_blobs: dict[str, bytes] = {}
+    upload_order: list[str] = []
+
+    class _TotkFakeFTP:
+        def connect(self, host: str, port: int = 2121, timeout: float = 15.0) -> str:
+            return "220 Ready"
+
+        def login(self, user: str = "anonymous", passwd: str = "") -> str:
+            return "230 OK"
+
+        def set_pasv(self, val: bool) -> None:
+            return None
+
+        def voidcmd(self, cmd: str) -> str:
+            return "200 OK"
+
+        def cwd(self, path: str) -> str:
+            return "250 OK"
+
+        def mkd(self, path: str) -> str:
+            return "257 OK"
+
+        def size(self, path: str) -> int | None:
+            return None
+
+        def delete(self, path: str) -> str:
+            raise ftplib.error_perm("550 Not found")
+
+        def storbinary(self, cmd: str, fp, blocksize: int = 65536, callback=None) -> str:
+            remote = cmd.split(" ", 1)[1]
+            data = fp.read()
+            if callback is not None:
+                callback(data)
+            uploaded_blobs[remote] = data
+            upload_order.append(remote)
+            return "226 Done"
+
+        def quit(self) -> str:
+            return "221 Bye"
+
+        def close(self) -> None:
+            return None
+
+    cfg = PS5ConnectionConfig(host="10.0.0.195", port=2121, storage_root="/mnt/ext1")
+    summary = deploy_title(cfg, "PPSA99199", "totk-ps5", title_dir, include_appmeta=False, ftp_factory=_TotkFakeFTP)
+
+    assert "/mnt/ext1/homebrew/PPSA99199/eboot.bin" in uploaded_blobs
+    assert "/mnt/ext1/totk-ps5/exefs/main" in uploaded_blobs
+    assert "/mnt/ext1/totk-ps5/romfs/romfs.bin" in uploaded_blobs
+    assert "/mnt/ext1/totk-ps5/shader-cache/shader-cache.pack" in uploaded_blobs
+    assert "/mnt/ext1/totk-ps5/totk.ini" in uploaded_blobs
+    assert b"/mnt/ext1/totk-ps5/romfs/romfs.bin" in uploaded_blobs["/mnt/ext1/totk-ps5/totk.ini"]
+    # Local totk.ini must stay untouched
+    assert "/data/totk-ps5/romfs/romfs.bin" in (sibling / "totk.ini").read_text(encoding="utf-8")
+    # saves/ and .work/ must NEVER be uploaded
+    assert not any("slot0.sav" in k or ".work" in k for k in uploaded_blobs)
+    # param.json must still be uploaded strictly LAST
+    assert upload_order[-1] == "/mnt/ext1/homebrew/PPSA99199/sce_sys/param.json"
+    assert summary.storage_root == "/mnt/ext1"

@@ -769,6 +769,28 @@ def deploy_title(
                 else:
                     planned.append((local_file, rel, remote_path))
 
+        # Family C (e.g. TOTK) writes game data, shader-cache & *.ini into a sibling
+        # ``data_<data_slug_underscored>/`` directory beside ``<TITLE_ID>/``.
+        if data_root:
+            sibling_data_dir = local_root.parent / f"data_{slug.replace('-', '_')}"
+            if sibling_data_dir.is_dir():
+                for sf in sorted(sibling_data_dir.rglob("*")):
+                    if not sf.is_file():
+                        continue
+                    rel_parts = sf.relative_to(sibling_data_dir).parts
+                    if any(seg.startswith(".work") for seg in rel_parts):
+                        continue
+                    if rel_parts and rel_parts[0].lower().startswith("save"):
+                        continue
+                    rel = sf.relative_to(sibling_data_dir).as_posix()
+                    remote_path = _validate_remote_path(
+                        f"{data_root}/{rel}",
+                        title_id=title_id,
+                        data_slug=slug,
+                        write=True,
+                    )
+                    planned.append((sf, rel, remote_path))
+
         summary = DeploySummary(
             title_id=title_id,
             storage_root=storage_root,
@@ -830,6 +852,24 @@ def deploy_title(
 
             if progress_cb is not None:
                 progress_cb(f"upload {rel}")
+            if (
+                data_root
+                and storage_root != "/data"
+                and "/" not in rel
+                and rel.lower().endswith(".ini")
+            ):
+                try:
+                    raw_text = local_file.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    raw_text = ""
+                old_prefix = f"/data/{slug}"
+                if raw_text and old_prefix in raw_text:
+                    patched_bytes = raw_text.replace(old_prefix, data_root).encode("utf-8")
+                    _ftp_mkdir_p(ftp, posixpath.dirname(remote_path))
+                    ftp.storbinary(f"STOR {remote_path}", io.BytesIO(patched_bytes))
+                    summary.bytes_uploaded += len(patched_bytes)
+                    summary.uploaded.append(remote_path)
+                    continue
             summary.bytes_uploaded += _upload_file(
                 ftp, local_file, remote_path, progress_cb=progress_cb
             )

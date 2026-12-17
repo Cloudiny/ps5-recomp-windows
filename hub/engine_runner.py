@@ -440,7 +440,9 @@ def normalize_port_options(
             )
             if not request.include_prompts:
                 cli_args.append("--no-prompts")
-            if request.include_shaders:
+            if request.eboot_only:
+                cli_args.append("--eboot-only")
+            elif request.include_shaders:
                 cli_args.append("--pretranslate-shaders")
             if request.jobs:
                 cli_args.extend(["--jobs", str(int(request.jobs))])

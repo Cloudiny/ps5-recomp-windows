@@ -995,3 +995,100 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
     finally:
         ws.shutdown_workers()
         ws.close()
+
+
+def test_button_by_button_ui_regression_all_home_and_workspace_controls(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate every interactive button in Home and GameWorkspaceWidget does not crash or misbehave."""
+    app = _app()
+    import hub.gui as gui
+    from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+    # Suppress modal popups / file pickers / external browsers during automated clicks
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **kw: "")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **kw: ("", ""))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.No)
+
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        win.resize(1360, 840)
+        win.show()
+        app.processEvents()
+
+        # Home: view toggle Carousel <-> Grid
+        assert win._view_mode == "carousel"
+        win._view_btn.click()
+        app.processEvents()
+        assert win._view_mode == "grid"
+        win._view_btn.click()
+        app.processEvents()
+        assert win._view_mode == "carousel"
+
+        # Home: search filter & reset
+        win._search.setText("PPSA99199")
+        app.processEvents()
+        assert len(win._filtered_ports) == 1 and win._filtered_ports[0].id == "totk"
+        win._search.clear()
+        app.processEvents()
+        assert len(win._filtered_ports) >= 5
+
+        # Enter TOTK workspace (has Mods + FrameGen)
+        totk = next(p for p in win._filtered_ports if p.id == "totk")
+        win.open_port_workspace(totk)
+        app.processEvents()
+        ws = win._workspace
+        assert win._root_stack.currentIndex() == 1
+
+        # Build & Deploy tab buttons: poka-yoke + safe clicks when empty
+        assert ws._deploy_btn.isEnabled() is False
+        assert ws._fast_update_btn.isEnabled() is False
+        assert ws._report_fail_btn.isVisible() is False
+
+        # Toggle build log visibility button
+        initial_log_vis = ws._build_log.isVisible()
+        ws._log_toggle_btn.click()
+        app.processEvents()
+        assert ws._build_log.isVisible() is (not initial_log_vis)
+        ws._log_toggle_btn.click()
+        app.processEvents()
+        assert ws._build_log.isVisible() is initial_log_vis
+
+        # Browse buttons (cancelled picker leaves paths unchanged, no crash)
+        for btn_name in ("_browse_dump_btn", "_browse_nup_btn", "_browse_out_btn"):
+            btn = getattr(ws, btn_name, None)
+            if btn is not None and btn.isEnabled():
+                btn.click()
+                app.processEvents()
+
+        # Pack .ffpkg checkbox toggles cleanly without crashing
+        ws._ffpkg_check.click()
+        app.processEvents()
+        ws._ffpkg_check.setChecked(False)
+        app.processEvents()
+
+        # Cycle every visible tab in workspace without error
+        for tab_key in list(ws._tab_bar.visible_tab_keys()):
+            ws._tab_bar.set_current_tab(tab_key)
+            app.processEvents()
+            assert ws.current_tab_key() == tab_key
+
+        # Artwork tab: reset & sliders do not crash
+        ws.set_current_tab("artwork")
+        app.processEvents()
+        ws._zoom_slider.setValue(120)
+        ws._offset_x_slider.setValue(10)
+        ws._offset_y_slider.setValue(-10)
+        app.processEvents()
+        ws._reset_artwork_btn.click()
+        app.processEvents()
+
+        # Back Home button returns cleanly
+        ws._back_btn.click()
+        app.processEvents()
+        assert win._root_stack.currentIndex() == 0
+    finally:
+        win._workspace.shutdown_workers()
+        win.close()

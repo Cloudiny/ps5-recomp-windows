@@ -51,23 +51,38 @@ _INTERACTIVE_PROMPT_MARKERS = (
 
 
 def _prepare_port_env(project_root: Path) -> None:
-    """Expose the extracted AppImage's project root, pydeps/_pydeps & bundled site-packages."""
-    dep_dirs = [d for d in (project_root / "_pydeps", project_root / "pydeps") if d.is_dir()]
+    """Expose the extracted AppImage's project root, pydeps/_pydeps & ABI-compatible site-packages."""
+    cur_py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    front_dirs: list[Path] = [d for d in (project_root / "_pydeps", project_root / "pydeps") if d.is_dir()]
+    fallback_dirs: list[Path] = []
     for base in (project_root / "python" / "lib", project_root.parent.parent / "lib"):
         if base.is_dir():
             for sp in sorted(base.glob("python*/site-packages")):
-                if sp.is_dir() and sp not in dep_dirs:
-                    dep_dirs.append(sp)
-    for candidate in (project_root, *dep_dirs):
+                if not sp.is_dir():
+                    continue
+                if sp.parent.name == cur_py:
+                    if sp not in front_dirs:
+                        front_dirs.append(sp)
+                elif sp not in fallback_dirs:
+                    # Different CPython minor ABI (e.g. 3.13 wheel on Ubuntu 3.12):
+                    # append after system dist-packages so native .so modules like zstandard
+                    # are never shadowed by an ABI-incompatible wheel.
+                    fallback_dirs.append(sp)
+    for candidate in (project_root, *front_dirs):
         if candidate.is_dir():
             s = str(candidate)
             if s not in sys.path:
                 sys.path.insert(0, s)
+    for candidate in fallback_dirs:
+        s = str(candidate)
+        if s not in sys.path:
+            sys.path.append(s)
 
     existing_pp = os.environ.get("PYTHONPATH", "")
-    parts = [str(project_root), *(str(d) for d in dep_dirs)]
+    parts = [str(project_root), *(str(d) for d in front_dirs)]
     if existing_pp:
         parts.append(existing_pp)
+    parts.extend(str(d) for d in fallback_dirs)
     os.environ["PYTHONPATH"] = ":".join(parts)
 
     if UNIVERSAL_SDK_DIR.is_dir():
@@ -431,7 +446,9 @@ def _derive_family_c_cli_args(action: str, options: dict[str, Any]) -> list[str]
         args.extend(["--hz", str(options["hz"])])
     if options.get("frame_gen"):
         args.extend(["--frame-gen", str(options["frame_gen"])])
-    if options.get("include_shaders"):
+    if options.get("eboot_only"):
+        args.append("--eboot-only")
+    elif options.get("include_shaders"):
         args.append("--pretranslate-shaders")
     if not options.get("include_prompts", True):
         args.append("--no-prompts")
