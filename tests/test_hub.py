@@ -974,3 +974,82 @@ def test_ensure_wsl_7zip_installs_when_missing_and_tolerates_offline(
 
     monkeypatch.setattr(wrt, "_wsl", fake_wsl_offline)
     assert wrt.ensure_wsl_7zip("PS5RecompHub-v2") is False
+
+
+def _run_supervisor_with(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, supervise) -> int:
+    """Run the real wsl_entry_bridge.run_supervisor against a fake builder.wsl_supervisor."""
+    import types
+
+    from hub import wsl_entry_bridge
+
+    pkg = types.ModuleType("builder")
+    fake = types.ModuleType("builder.wsl_supervisor")
+    fake.supervise = supervise
+    pkg.wsl_supervisor = fake
+    monkeypatch.setitem(sys.modules, "builder", pkg)
+    monkeypatch.setitem(sys.modules, "builder.wsl_supervisor", fake)
+    monkeypatch.setattr(wsl_entry_bridge, "_prepare_port_env", lambda _root: None)
+    monkeypatch.setattr(wsl_entry_bridge, "_patch_port_modules", lambda: (None, None))
+    data = {"options": {}, "cancel_file": str(tmp_path / "cancel"), "action": "build"}
+    return wsl_entry_bridge.run_supervisor(data, tmp_path / "bridge.py")
+
+
+def test_run_supervisor_passes_action_only_when_supervisor_accepts_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: dict[str, object] = {}
+
+    def legacy(options, cancel_file, child_command):  # no action keyword
+        seen["legacy"] = child_command
+        return 0
+
+    def modern(options, cancel_file, child_command, action):
+        seen["modern"] = action
+        return 0
+
+    def var_kw(options, cancel_file, **kwargs):
+        seen["var_kw"] = sorted(kwargs)
+        return 0
+
+    assert _run_supervisor_with(monkeypatch, tmp_path, legacy) == 0
+    assert _run_supervisor_with(monkeypatch, tmp_path, modern) == 0
+    assert _run_supervisor_with(monkeypatch, tmp_path, var_kw) == 0
+    assert seen["legacy"] and seen["modern"] == "build" and seen["var_kw"] == ["action", "child_command"]
+
+
+def test_ensure_distro_accepts_emit_and_forwards_messages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Ports call ensure_private_distro(emit=...) with a one-argument message callback."""
+    import types
+
+    from hub import launch_port
+
+    sdk_calls: list[object] = []
+
+    def fake_ensure_shared_sdk(progress=None, base_root=None):
+        sdk_calls.append(progress)
+        if progress:
+            progress(28, "[SDK] ready.")
+        return "x"
+
+    fake_runtime = types.ModuleType("hub.wsl_runtime")
+    fake_runtime.ensure_shared_sdk = fake_ensure_shared_sdk
+    monkeypatch.setattr(launch_port, "ensure_shared_sdk", fake_ensure_shared_sdk)
+
+    wsl_backend = types.ModuleType("builder.wsl_backend")
+    wsl_backend.ensure_private_distro = None
+    pkg = types.ModuleType("builder")
+    pkg.wsl_backend = wsl_backend
+    pkg.TITLE_ID = "PPSA00000"
+    monkeypatch.setitem(sys.modules, "builder", pkg)
+    monkeypatch.setitem(sys.modules, "builder.wsl_backend", wsl_backend)
+    monkeypatch.setattr(launch_port, "_default_output_root", lambda: tmp_path)
+
+    extracted = types.SimpleNamespace(linux_project_root="/x")
+    launch_port.patch_port_backend(extracted, bridge_linux_path="/bridge.py")
+    ensure = wsl_backend.ensure_private_distro
+
+    got: list[str] = []
+    assert ensure(emit=got.append) == DISTRO
+    assert got == ["[SDK] ready."]
+    assert ensure() == DISTRO
+    assert ensure(None) == DISTRO
