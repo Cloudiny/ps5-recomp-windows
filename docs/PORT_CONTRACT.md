@@ -58,7 +58,7 @@ squashfs-root/
    - `game/*` (`*.nup`, `exefs/*`, `romfs/*`), `shader_cache/*`, and top-level `*.ini` → Hub deploys these to `<storage_root>/<data_slug>/`.
    - Keep intermediate caches in `.work-<TITLE_ID>/` beside `title_dir` (the Hub keeps `.work-*` in WSL ext4 and never uploads it to PS5).
 4. **Save protection:** Never write or delete anything under `<storage_root>/<data_slug>/saves/` or `/user/home/*/savedata*`.
-5. **GitHub Release assets:** Attach one `*-linux-x64.AppImage` and its matching `*.AppImage.sha256` to the GitHub Release. The Hub resolves `/releases/latest` automatically without needing a Hub update.
+5. **GitHub Release assets & Update Type Notice:** Attach one `*-linux-x64.AppImage` and its matching `*.AppImage.sha256` to the GitHub Release. The Hub resolves `/releases/latest` automatically without needing a Hub update. Every release's GitHub Release Notes **MUST** clearly state at the top whether users only need **`Send eboot.bin (Fast Update)`** (for runtime/code/HUD/audio/input/memory/FrameGen fixes) or a **`Full Build PS5`** (only when precompiled shaders, button prompts, or RomFS packing format changed).
 
 ---
 
