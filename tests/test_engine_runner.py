@@ -1071,3 +1071,26 @@ def test_fast_update_builds_eboot_only_when_no_local_eboot_exists(tmp_path, monk
     assert captured[0].include_shaders is False
     assert captured[0].pack_ffpkg is False
     ws.close()
+
+
+def test_normalize_port_options_prefers_source_cover_over_blurred_hub_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Port builders must receive source_cover.png (clean), never hub_card.png (blurred 2:3)."""
+    _isolated_env(tmp_path, monkeypatch)
+    from PIL import Image
+    from hub.artwork import apply_port_cover, source_cover_path
+    from hub.catalog import get_custom_cover
+
+    raw_cover = tmp_path / "eow_wide.png"
+    Image.new("RGB", (1920, 1080), (40, 140, 220)).save(raw_cover, format="PNG")
+    apply_port_cover("eow", raw_cover)
+
+    # Hub card is stored as custom cover (2:3 contain), while source_cover.png is the clean original
+    hub_card = get_custom_cover("eow")
+    src_cover = source_cover_path("eow")
+    assert hub_card is not None and hub_card.name == "hub_card.png"
+    assert src_cover is not None and src_cover.name == "source_cover.png"
+
+    opts = normalize_port_options(BuildRequest(port=_make_port("eow", "PPSA99203", "EoW")))
+    assert opts["cover_image"] == str(src_cover)

@@ -22,7 +22,7 @@ from typing import Any
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from hub import DISTRO, MARKER, MARKER_PATH, SHARED_SDK_LINUX_DIR, WSL_USER, data_home, default_output_root, hub_root
-from hub.artwork import staged_artwork_dir
+from hub.artwork import source_cover_path, staged_artwork_dir
 from hub.catalog import (
     PortEntry,
     cached_appimage_for,
@@ -356,7 +356,11 @@ def normalize_port_options(
             "Select your already-decrypted game dump folder (exefs/ + romfs/)."
         )
 
-    cover = custom_cover if custom_cover is not None else get_custom_cover(request.port.id)
+    cover = (
+        custom_cover
+        if custom_cover is not None
+        else (source_cover_path(request.port.id) or get_custom_cover(request.port.id))
+    )
     cover_str = str(cover) if cover is not None and Path(cover).is_file() else None
 
     storage_root = str(
