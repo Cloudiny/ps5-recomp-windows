@@ -1226,7 +1226,7 @@ class GameWorkspaceWidget(QWidget):
         port_name = port.name if port is not None else "this port"
         ver = (
             str(self._port_config.get("version") or "").strip()
-            or (port.version.strip() if port is not None else "")
+            or str(getattr(port, "version", "") or "").strip()
             or "0.x.x"
         )
         if not ver.lower().startswith("v"):

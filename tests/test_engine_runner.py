@@ -867,3 +867,37 @@ def test_port_has_classic_gui_hides_for_headless_ports(tmp_path):
     (headless_dir / "builder" / "gui.py").write_text("# gui\n", encoding="utf-8")
     assert GameWorkspaceWidget._port_has_classic_gui(p_local_no_gui, {}) is True
     assert GameWorkspaceWidget._port_has_classic_gui(p_local_no_gui, {"headless": True}) is False
+
+
+def test_ffpkg_warning_popup_handles_port_without_version_attr(monkeypatch):
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+    from hub.catalog import PortEntry
+    from hub.game_workspace import GameWorkspaceWidget
+
+    _app = QApplication.instance() or QApplication([])
+
+    port = PortEntry(
+        id="fefw", title_id="PPSA99206", name="Fire Emblem: Fortune's Weave",
+        series="Fire Emblem", repo="Cloudiny/fefw-ps5-recomp", status="playable",
+        resolution="1440p", fps="60", accent="#d97706", accent2="#f5c542",
+    )
+    ws = GameWorkspaceWidget()
+    ws.set_port(port)
+    seen = []
+
+    def fake_warn(parent, title, text, *args, **kwargs):
+        seen.append((title, text))
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "warning", fake_warn)
+    ws._ffpkg_check.setChecked(True)
+    ws._on_ffpkg_clicked(True)
+    assert len(seen) == 1
+    assert "v0.x.x" in seen[0][1]
+    assert ws._ffpkg_check.isChecked() is False
+
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+    ws._ffpkg_check.setChecked(True)
+    ws._on_ffpkg_clicked(True)
+    assert ws._ffpkg_check.isChecked() is True
+    ws.close()
