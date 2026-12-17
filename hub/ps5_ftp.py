@@ -686,6 +686,19 @@ def _sync_artwork_targets(
     return uploaded, deleted
 
 
+def _is_data_root_rel(rel: str) -> bool:
+    """Return True if *rel* belongs under ``<storage>/<data_slug>/`` rather than ``homebrew/<TITLE_ID>/``."""
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        return False
+    top = parts[0].lower()
+    if top in ("game", "shader_cache", "shader-cache") or top.startswith(("romfs-patches-", "aoc-")):
+        return True
+    if len(parts) == 1 and top.endswith(".ini"):
+        return True
+    return False
+
+
 def deploy_title(
     cfg: PS5ConnectionConfig,
     title_id: str,
@@ -697,40 +710,87 @@ def deploy_title(
     progress_cb: Callable[[str], None] | None = None,
     ftp_factory: Callable[[], ftplib.FTP] | None = None,
 ) -> DeploySummary:
-    """Deploy a built PS5 title directory over passive FTP with ``sce_sys/param.json`` uploaded LAST."""
+    """Deploy a built PS5 title directory over passive FTP with ``sce_sys/param.json`` uploaded LAST.
+
+    Routes ``game/``, ``shader_cache/``, ``shader-cache/``, and ``*.ini`` to
+    ``<storage>/<data_slug>/`` (matching PS5 port builders' hardware layout), writes
+    ``<port_slug>_data_root.txt`` inside ``<storage>/homebrew/<TITLE_ID>/``, and skips
+    internal ``.work*`` scratch folders.
+    """
     local_root = Path(title_dir)
     if not local_root.is_dir():
         raise FileNotFoundError(f"Title directory does not exist: {local_root}")
 
-    all_files = sorted(p for p in local_root.rglob("*") if p.is_file())
+    all_files = sorted(
+        p
+        for p in local_root.rglob("*")
+        if p.is_file() and not any(seg.startswith(".work") for seg in p.relative_to(local_root).parts)
+    )
     if not all_files:
         raise ValueError(f"No files found in title directory: {local_root}")
 
     with _open_ftp(cfg, ftp_factory) as ftp:
         storage_root = _resolve_target_storage_root(ftp, cfg)
         title_root = f"{storage_root}/homebrew/{title_id}"
+        slug = data_slug.strip()
+        data_root = f"{storage_root}/{slug}" if slug else ""
 
         # Pre-validate every local path before uploading anything so ProtectedSavePathError fails fast.
         planned: list[tuple[Path, str, str]] = []
         param_item: tuple[Path, str, str] | None = None
         for local_file in all_files:
             rel = local_file.relative_to(local_root).as_posix()
-            remote_path = _validate_remote_path(
-                f"{title_root}/{rel}",
-                title_id=title_id,
-                data_slug=data_slug,
-                write=True,
-            )
-            if rel == "sce_sys/param.json":
-                param_item = (local_file, rel, remote_path)
-            else:
+            if data_root and _is_data_root_rel(rel):
+                remote_path = _validate_remote_path(
+                    f"{data_root}/{rel}",
+                    title_id=title_id,
+                    data_slug=slug,
+                    write=True,
+                )
                 planned.append((local_file, rel, remote_path))
+                # Mirror tiny top-level .ini into homebrew/<TITLE_ID>/ too for compatibility.
+                if "/" not in rel and rel.lower().endswith(".ini"):
+                    mirror = _validate_remote_path(
+                        f"{title_root}/{rel}",
+                        title_id=title_id,
+                        data_slug=slug,
+                        write=True,
+                    )
+                    planned.append((local_file, rel, mirror))
+            else:
+                remote_path = _validate_remote_path(
+                    f"{title_root}/{rel}",
+                    title_id=title_id,
+                    data_slug=slug,
+                    write=True,
+                )
+                if rel == "sce_sys/param.json":
+                    param_item = (local_file, rel, remote_path)
+                else:
+                    planned.append((local_file, rel, remote_path))
 
         summary = DeploySummary(
             title_id=title_id,
             storage_root=storage_root,
             mode="fast_update" if fast_update else "loose",
         )
+
+        # Ensure standard writable data dirs exist (never overwrites existing saves/).
+        if data_root:
+            for sub in ("logs", "mods", "saves"):
+                _ftp_mkdir_p(ftp, f"{data_root}/{sub}")
+            port_slug = slug[:-4] if slug.endswith("-ps5") else slug
+            marker_remote = _validate_remote_path(
+                f"{title_root}/{port_slug}_data_root.txt",
+                title_id=title_id,
+                data_slug=slug,
+                write=True,
+            )
+            _ftp_mkdir_p(ftp, title_root)
+            marker_bytes = (data_root + "\n").encode("utf-8")
+            ftp.storbinary(f"STOR {marker_remote}", io.BytesIO(marker_bytes))
+            summary.uploaded.append(marker_remote)
+            summary.bytes_uploaded += len(marker_bytes)
 
         sce_sys_dir = local_root / "sce_sys"
         has_dds = (sce_sys_dir / "pic0.dds").is_file() or (sce_sys_dir / "pic1.dds").is_file()

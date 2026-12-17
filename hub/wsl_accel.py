@@ -159,10 +159,20 @@ def _tree_size(root: Path) -> int:
 
 
 # ----------------------------------------------------------------------------- copy
-def _copy_file(src: Path, dst: Path, st: os.stat_result, cancel_check: CancelCheck | None) -> None:
+def _copy_file(
+    src: Path,
+    dst: Path,
+    st: os.stat_result,
+    cancel_check: CancelCheck | None,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> None:
     """Copy with large buffered writes to a temp name, preserve mtime, then atomically replace."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.hubsync-part")
+    total_sz = st.st_size
+    written = 0
+    last_cb = time.monotonic()
     try:
         with open(src, "rb", buffering=0) as fsrc, open(tmp, "wb", buffering=COPY_BUF) as fdst:
             n = 0
@@ -171,9 +181,15 @@ def _copy_file(src: Path, dst: Path, st: os.stat_result, cancel_check: CancelChe
                 if not chunk:
                     break
                 fdst.write(chunk)
+                written += len(chunk)
                 n += 1
                 if cancel_check is not None and n % _CANCEL_EVERY_CHUNKS == 0 and cancel_check():
                     raise AccelCancelled()
+                if on_progress is not None and total_sz >= 32 * MIB:
+                    now = time.monotonic()
+                    if now - last_cb >= 1.5:
+                        last_cb = now
+                        on_progress(written, total_sz)
         os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
         os.replace(tmp, dst)
     except BaseException:
@@ -287,7 +303,17 @@ def sync_tree(
         for idx, (rel, full, st) in enumerate(pending, 1):
             if cancel_check is not None and cancel_check():
                 raise AccelCancelled()
-            _copy_file(full, dst / rel, st, cancel_check)
+            base_copied = stats.bytes_copied
+
+            def _intra(done_b: int, file_b: int, _name: str = rel.name, _base: int = base_copied) -> None:
+                frac_all = (_base + done_b) / total_bytes if total_bytes else idx / len(pending)
+                file_pct = min(99, int(done_b * 100 / max(1, file_b)))
+                emit(
+                    86 + int(frac_all * 9),
+                    f"[sync] Copying {_name}: {done_b / GIB:.2f} / {file_b / GIB:.2f} GiB ({file_pct}%)",
+                )
+
+            _copy_file(full, dst / rel, st, cancel_check, on_progress=_intra)
             stats.copied += 1
             stats.bytes_copied += st.st_size
             now = time.monotonic()

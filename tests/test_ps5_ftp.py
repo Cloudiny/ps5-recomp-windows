@@ -571,7 +571,7 @@ def test_deploy_title_full_param_json_last_and_size_quirks(tmp_path: Path) -> No
         # romfs.bin (same size -> must still upload because always-upload), and a precious save!
         srv.vfs.write_file("/mnt/ext1/homebrew/PPSA99206/assets/unchanged.bin", b"U" * 70_000)
         srv.vfs.write_file("/mnt/ext1/homebrew/PPSA99206/assets/small.bin", b"small_v1")
-        srv.vfs.write_file("/mnt/ext1/homebrew/PPSA99206/game/romfs/romfs.bin", b"R" * 70_000)
+        srv.vfs.write_file("/mnt/ext1/fefw-ps5/game/romfs/romfs.bin", b"R" * 70_000)
         srv.vfs.write_file("/mnt/ext1/fefw-ps5/saves/default/slot0.sav", b"DO_NOT_TOUCH")
 
         events: list[str] = []
@@ -595,8 +595,11 @@ def test_deploy_title_full_param_json_last_and_size_quirks(tmp_path: Path) -> No
         assert "/mnt/ext1/homebrew/PPSA99206/assets/unchanged.bin" not in srv.stor_paths
         assert "/mnt/ext1/homebrew/PPSA99206/assets/small.bin" in summary.uploaded
         assert "/mnt/ext1/homebrew/PPSA99206/assets/zero_missing.bin" in summary.uploaded
-        assert "/mnt/ext1/homebrew/PPSA99206/game/romfs/romfs.bin" in summary.uploaded
-        assert "/mnt/ext1/homebrew/PPSA99206/shader-cache/shader-cache.pack" in summary.uploaded
+        assert "/mnt/ext1/fefw-ps5/game/romfs/romfs.bin" in summary.uploaded
+        assert "/mnt/ext1/fefw-ps5/shader-cache/shader-cache.pack" in summary.uploaded
+        assert "/mnt/ext1/fefw-ps5/fefw.ini" in summary.uploaded
+        assert "/mnt/ext1/homebrew/PPSA99206/fefw_data_root.txt" in summary.uploaded
+        assert srv.vfs.read_file("/mnt/ext1/homebrew/PPSA99206/fefw_data_root.txt") == b"/mnt/ext1/fefw-ps5\n"
 
         # Verify appmeta mirrored before param.json
         assert "/user/appmeta/PPSA99206/icon0.png" in srv.stor_paths
@@ -631,13 +634,14 @@ def test_deploy_title_fast_update_uploads_only_runtime_and_keeps_saves(tmp_path:
         assert "/mnt/ext1/homebrew/PPSA99206/eboot.bin" in summary.uploaded
         assert "/mnt/ext1/homebrew/PPSA99206/sce_module/libc.prx" in summary.uploaded
         assert "/mnt/ext1/homebrew/PPSA99206/fefw.ini" in summary.uploaded
+        assert "/mnt/ext1/fefw-ps5/fefw.ini" in summary.uploaded
         assert "/user/appmeta/PPSA99206/icon0.png" in summary.uploaded
 
         # Heavy assets skipped
-        assert "/mnt/ext1/homebrew/PPSA99206/game/romfs/romfs.bin" in summary.skipped
-        assert "/mnt/ext1/homebrew/PPSA99206/shader-cache/shader-cache.pack" in summary.skipped
-        assert "/mnt/ext1/homebrew/PPSA99206/game/romfs/romfs.bin" not in srv.stor_paths
-        assert "/mnt/ext1/homebrew/PPSA99206/shader-cache/shader-cache.pack" not in srv.stor_paths
+        assert "/mnt/ext1/fefw-ps5/game/romfs/romfs.bin" in summary.skipped
+        assert "/mnt/ext1/fefw-ps5/shader-cache/shader-cache.pack" in summary.skipped
+        assert "/mnt/ext1/fefw-ps5/game/romfs/romfs.bin" not in srv.stor_paths
+        assert "/mnt/ext1/fefw-ps5/shader-cache/shader-cache.pack" not in srv.stor_paths
 
         assert srv.vfs.read_file("/mnt/ext1/fefw-ps5/saves/default/slot0.sav") == b"KEEP_ME"
 

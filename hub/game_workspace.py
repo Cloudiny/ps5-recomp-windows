@@ -451,6 +451,7 @@ class GameWorkspaceWidget(QWidget):
         self._ffpkg_check.setToolTip(
             "Package the PS5 build into a single .ffpkg image. Leave unchecked (loose files) for fast eboot.bin updates."
         )
+        self._ffpkg_check.clicked.connect(self._on_ffpkg_clicked)
         self._ffpkg_hint_lbl = QLabel("Tip: leave unchecked (loose files) for fast eboot.bin updates.", opts_box)
         self._ffpkg_hint_lbl.setStyleSheet("color: #f5c542; font-size: 11px; font-weight: 600;")
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
@@ -1213,6 +1214,34 @@ class GameWorkspaceWidget(QWidget):
             on_ok=self._on_ps5_title_detected,
             on_err=lambda e: self._ps5_status_badge.setText(f"PS5 Status Error: {e}"),
         )
+
+    def _on_ffpkg_clicked(self, checked: bool) -> None:
+        if not checked:
+            return
+        port = self._port
+        port_name = port.name if port is not None else "this port"
+        ver = (
+            str(self._port_config.get("version") or "").strip()
+            or (port.version.strip() if port is not None else "")
+            or "0.x.x"
+        )
+        if not ver.lower().startswith("v"):
+            ver = f"v{ver}"
+        choice = QMessageBox.warning(
+            self,
+            "Single-File .ffpkg Warning",
+            f"{port_name} is still in active development ({ver}) and may continue receiving "
+            "fixes, performance improvements, and shader updates.\n\n"
+            "Loose files (unchecked) are strongly recommended so you can send fast eboot.bin "
+            "or shader updates in seconds without rebuilding or re-uploading the entire image.\n\n"
+            "Do you still want to pack a single .ffpkg file?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if choice != QMessageBox.StandardButton.Yes:
+            self._ffpkg_check.blockSignals(True)
+            self._ffpkg_check.setChecked(False)
+            self._ffpkg_check.blockSignals(False)
 
     def _on_ps5_title_detected(self, st: Any) -> None:
         if st is None:
