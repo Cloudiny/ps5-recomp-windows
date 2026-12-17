@@ -598,7 +598,7 @@ def test_workspace_no_sync_probe_on_init_out_root_session_id_and_artwork_polish(
         monkeypatch.setattr(gw, "EngineBuildWorker", _FakeBuildWorker)
         ws._start_build("build")
         assert len(captured_reqs) == 1
-        assert captured_reqs[0].out_root == parent_out / "fefw"
+        assert captured_reqs[0].out_root == parent_out
         assert captured_reqs[0].eboot_only is False
         assert captured_reqs[0].include_shaders is True
         assert captured_reqs[0].storage_root == "/mnt/ext1"
@@ -742,6 +742,9 @@ def test_workspace_no_duplicate_controls_smart_deploy_and_appimage_output_root(
         # 3. Smart Deploy to PS5 (FTP) vs Send eboot.bin (Fast Update)
         ws.set_ps5_config(PS5ConnectionConfig(host="192.168.1.50", port=2121, storage_root="/data"))
         custom_out = tmp_path / "builds"
+        tdir = custom_out / f"{fefw.title_id}-vulkan"
+        tdir.mkdir(parents=True)
+        (tdir / "eboot.bin").write_bytes(b"ELF")
         ws._out_edit.setText(str(custom_out))
         app.processEvents()
 

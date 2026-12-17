@@ -901,3 +901,65 @@ def test_ffpkg_warning_popup_handles_port_without_version_attr(monkeypatch):
     ws._on_ffpkg_clicked(True)
     assert ws._ffpkg_check.isChecked() is True
     ws.close()
+
+
+def test_default_out_for_dump_uses_parent_sibling_out_and_no_double_nesting(tmp_path):
+    from PyQt6.QtWidgets import QApplication
+    from hub.catalog import PortEntry
+    from hub.game_workspace import GameWorkspaceWidget
+
+    _app = QApplication.instance() or QApplication([])
+    dump_dir = tmp_path / "eow" / "dump"
+    dump_dir.mkdir(parents=True)
+    nup_file = dump_dir / "game.nup"
+    nup_file.write_bytes(b"NUP")
+
+    assert GameWorkspaceWidget._default_out_for_dump(str(dump_dir)) == str(tmp_path / "eow" / "out")
+    assert GameWorkspaceWidget._default_out_for_dump(str(nup_file)) == str(tmp_path / "eow" / "out")
+
+    port = PortEntry(
+        id="eow", title_id="PPSA99203", name="Echoes of Wisdom",
+        series="Zelda", repo="Cloudiny/eow-ps5-recomp", status="playable",
+        resolution="1440p", fps="60", accent="#38bdf8", accent2="#f5c542",
+    )
+    ws = GameWorkspaceWidget()
+    ws.set_port(port)
+    ws._out_edit.setText(str(tmp_path / "eow" / "out"))
+    assert ws._resolved_out_root() == tmp_path / "eow" / "out"
+    ws.close()
+
+
+def test_deploy_poka_yoke_blocks_deploy_without_built_output(tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+    from hub.catalog import PortEntry
+    from hub.game_workspace import GameWorkspaceWidget
+
+    _app = QApplication.instance() or QApplication([])
+    out_dir = tmp_path / "eow" / "out"
+    out_dir.mkdir(parents=True)
+
+    port = PortEntry(
+        id="eow", title_id="PPSA99203", name="Echoes of Wisdom",
+        series="Zelda", repo="Cloudiny/eow-ps5-recomp", status="playable",
+        resolution="1440p", fps="60", accent="#38bdf8", accent2="#f5c542",
+    )
+    ws = GameWorkspaceWidget()
+    ws.set_port(port)
+    ws._out_edit.setText(str(out_dir))
+    assert ws._deploy_btn.isEnabled() is False
+    assert ws._fast_update_btn.isEnabled() is False
+
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: shown.append(a[1]))
+    ws._start_smart_deploy()
+    assert shown == ["Build Required First"]
+    assert ws._progress_bar.state() == "idle"
+
+    # Once eboot.bin exists, deploy buttons enable automatically
+    tdir = out_dir / "PPSA99203-vulkan"
+    tdir.mkdir(parents=True)
+    (tdir / "eboot.bin").write_bytes(b"ELF")
+    ws._refresh_deploy_buttons_state()
+    assert ws._deploy_btn.isEnabled() is True
+    assert ws._fast_update_btn.isEnabled() is True
+    ws.close()

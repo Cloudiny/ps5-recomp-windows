@@ -923,6 +923,7 @@ class GameWorkspaceWidget(QWidget):
         self._progress_bar.reset()
         self._refresh_ps5_target_badge()
         self._classic_btn.setVisible(self._port_has_classic_gui(port, self._port_config))
+        self._refresh_deploy_buttons_state()
         self._mods_browser.set_has_ps5(bool(self._ps5_cfg.host))
         if self._port is not None:
             slug = resolve_data_slug(self._port, self._port_config)
@@ -1091,6 +1092,15 @@ class GameWorkspaceWidget(QWidget):
             dump_path=self._dump_edit.text().strip(),
             out_root=raw_out,
         )
+        self._refresh_deploy_buttons_state()
+
+    @staticmethod
+    def _default_out_for_dump(dump_path: str) -> str:
+        """Derive sibling ``out`` folder one level above the selected dump (``F:/Game/Dump`` -> ``F:/Game/out``)."""
+        p = Path(dump_path)
+        base = p.parent if p.suffix.lower() == ".nup" else p
+        parent = base.parent if base.parent != base else base
+        return str(parent / "out")
 
     def _browse_dump_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -1100,6 +1110,7 @@ class GameWorkspaceWidget(QWidget):
         )
         if chosen:
             self._dump_edit.setText(chosen)
+            self._out_edit.setText(self._default_out_for_dump(chosen))
 
     def _browse_nup_file(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
@@ -1110,6 +1121,7 @@ class GameWorkspaceWidget(QWidget):
         )
         if chosen:
             self._dump_edit.setText(chosen)
+            self._out_edit.setText(self._default_out_for_dump(chosen))
 
     def _browse_out_dir(self) -> None:
         start_dir = self._out_edit.text().strip()
@@ -1127,9 +1139,17 @@ class GameWorkspaceWidget(QWidget):
         raw = self._out_edit.text().strip()
         if raw and is_ephemeral_mount_path(raw):
             raw = ""
-        base = Path(raw) if raw else default_output_root()
+        if raw:
+            base = Path(raw)
+            try:
+                if self._port is not None and base.resolve() == default_output_root().resolve():
+                    return base / self._port.id
+            except OSError:
+                pass
+            return base
+        base = default_output_root()
         if self._port is not None:
-            return base if base.name == self._port.id else (base / self._port.id)
+            return base / self._port.id
         return base
 
     def _resolved_title_dir(self) -> Path:
@@ -1138,11 +1158,50 @@ class GameWorkspaceWidget(QWidget):
         candidates = [
             out_root / f"{self._port.title_id}-vulkan",
             out_root / self._port.title_id,
+            # Legacy fallback when output was nested under <out>/<port_id>/
+            out_root / self._port.id / f"{self._port.title_id}-vulkan",
+            out_root / self._port.id / self._port.title_id,
         ]
         for c in candidates:
             if c.is_dir():
                 return c
         return candidates[0]
+
+    def _resolved_ffpkg_path(self) -> Path:
+        assert self._port is not None
+        out_root = self._resolved_out_root()
+        for cand in (
+            out_root / f"{self._port.title_id}.ffpkg",
+            out_root / self._port.id / f"{self._port.title_id}.ffpkg",
+        ):
+            if cand.is_file():
+                return cand
+        return out_root / f"{self._port.title_id}.ffpkg"
+
+    def _has_built_output(self) -> bool:
+        """Poka-yoke check: True only when a built eboot.bin or .ffpkg exists in Output Folder."""
+        if self._port is None:
+            return False
+        if self._resolved_ffpkg_path().is_file():
+            return True
+        tdir = self._resolved_title_dir()
+        return (tdir / "eboot.bin").is_file()
+
+    def _refresh_deploy_buttons_state(self) -> None:
+        ready = self._has_built_output() and not self.is_busy()
+        self._deploy_btn.setEnabled(ready)
+        self._fast_update_btn.setEnabled(ready)
+        if not self._has_built_output():
+            tip = "Run Build PS5 first — no built output found in Output Folder yet."
+            self._deploy_btn.setToolTip(tip)
+            self._fast_update_btn.setToolTip(tip)
+        else:
+            self._deploy_btn.setToolTip(
+                "Upload the built game to your PS5 over FTP (automatically sends .ffpkg when Pack .ffpkg is enabled)."
+            )
+            self._fast_update_btn.setToolTip(
+                "Fast Update: upload only the new eboot.bin + .ini + sce_sys to an already-installed loose game on PS5."
+            )
 
     def _start_build(self, action: str = "build") -> None:
         if self._port is None or self.is_busy():
@@ -1195,6 +1254,7 @@ class GameWorkspaceWidget(QWidget):
                 through_stage=4,
             )
         self._build_log.appendPlainText(f"[OK] Title output: {result.get('title_dir', '')}")
+        self._refresh_deploy_buttons_state()
 
     def _on_build_failed(self, err: str) -> None:
         self._progress_bar.set_failed(err.splitlines()[0] if err else "Build failed")
@@ -1328,15 +1388,33 @@ class GameWorkspaceWidget(QWidget):
     def _start_smart_deploy(self) -> None:
         if self._port is None or self.is_busy():
             return
-        ffpkg = self._resolved_out_root() / f"{self._port.title_id}.ffpkg"
+        if not self._has_built_output():
+            QMessageBox.information(
+                self,
+                "Build Required First",
+                f"No built PS5 output was found in:\n{self._resolved_out_root()}\n\n"
+                "Please run 'Build PS5' first before deploying to your PS5.",
+            )
+            self._refresh_deploy_buttons_state()
+            return
+        ffpkg = self._resolved_ffpkg_path()
         title_dir = self._resolved_title_dir()
-        if ffpkg.is_file() and (self._ffpkg_check.isChecked() or not title_dir.is_dir()):
+        if ffpkg.is_file() and (self._ffpkg_check.isChecked() or not (title_dir / "eboot.bin").is_file()):
             self._start_deploy_ffpkg()
             return
         self._start_deploy_title(fast_update=False)
 
     def _start_deploy_title(self, *, fast_update: bool) -> None:
         if self._port is None or self.is_busy():
+            return
+        if not self._has_built_output():
+            QMessageBox.information(
+                self,
+                "Build Required First",
+                f"No built PS5 output was found in:\n{self._resolved_out_root()}\n\n"
+                "Please run 'Build PS5' first before deploying to your PS5.",
+            )
+            self._refresh_deploy_buttons_state()
             return
         if not self._ps5_cfg.host:
             self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
@@ -1371,7 +1449,7 @@ class GameWorkspaceWidget(QWidget):
             self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
             return
         port = self._port
-        ffpkg = self._resolved_out_root() / f"{port.title_id}.ffpkg"
+        ffpkg = self._resolved_ffpkg_path()
         self._progress_bar.set_stage(5, f"Deploying {ffpkg.name} to PS5...", active=True)
         self._run_task(
             lambda cb: deploy_ffpkg(
