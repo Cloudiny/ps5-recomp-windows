@@ -425,23 +425,38 @@ class GameWorkspaceWidget(QWidget):
         lay.addWidget(paths_box)
 
         opts_box = QGroupBox("PS5 Build && Deployment Options", page)
-        o_grid = QGridLayout(opts_box)
-        o_grid.setSpacing(8)
+        o_lay = QVBoxLayout(opts_box)
+        o_lay.setSpacing(8)
 
-        o_grid.addWidget(QLabel("Resolution:", opts_box), 0, 0)
+        combos_row = QHBoxLayout()
+        combos_row.setSpacing(8)
+
+        res_lbl = QLabel("Resolution:", opts_box)
+        res_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        combos_row.addWidget(res_lbl)
         self._res_combo = QComboBox(opts_box)
         self._res_combo.addItems(["2560x1440", "3840x2160", "1920x1080", "1280x720"])
-        o_grid.addWidget(self._res_combo, 0, 1)
+        combos_row.addWidget(self._res_combo, 1)
 
-        o_grid.addWidget(QLabel("Target Hz:", opts_box), 0, 2)
+        combos_row.addSpacing(18)
+
+        fps_lbl = QLabel("Target Hz:", opts_box)
+        fps_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        combos_row.addWidget(fps_lbl)
         self._fps_combo = QComboBox(opts_box)
         self._fps_combo.addItems(["60", "120", "30"])
-        o_grid.addWidget(self._fps_combo, 0, 3)
+        combos_row.addWidget(self._fps_combo, 1)
 
-        o_grid.addWidget(QLabel("FrameGen:", opts_box), 0, 4)
+        combos_row.addSpacing(18)
+
+        fg_lbl = QLabel("FrameGen:", opts_box)
+        fg_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        combos_row.addWidget(fg_lbl)
         self._fg_combo = QComboBox(opts_box)
         self._fg_combo.addItems(["off", "2x"])
-        o_grid.addWidget(self._fg_combo, 0, 5)
+        combos_row.addWidget(self._fg_combo, 1)
+
+        o_lay.addLayout(combos_row)
 
         self._hud_check = QCheckBox("FPS HUD", opts_box)
         self._hud_check.setChecked(True)
@@ -457,11 +472,16 @@ class GameWorkspaceWidget(QWidget):
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
         self._auto_deploy_check.setToolTip("Automatically upload the completed build to your configured PS5 over FTP.")
 
-        o_grid.addWidget(self._hud_check, 1, 0, 1, 3)
-        o_grid.addWidget(self._prompts_check, 1, 3, 1, 3)
-        o_grid.addWidget(self._ffpkg_check, 2, 0, 1, 3)
-        o_grid.addWidget(self._auto_deploy_check, 2, 3, 1, 3)
-        o_grid.addWidget(self._ffpkg_hint_lbl, 3, 0, 1, 6)
+        checks_grid = QGridLayout()
+        checks_grid.setSpacing(8)
+        checks_grid.setColumnStretch(0, 1)
+        checks_grid.setColumnStretch(1, 1)
+        checks_grid.addWidget(self._hud_check, 0, 0)
+        checks_grid.addWidget(self._prompts_check, 0, 1)
+        checks_grid.addWidget(self._ffpkg_check, 1, 0)
+        checks_grid.addWidget(self._auto_deploy_check, 1, 1)
+        o_lay.addLayout(checks_grid)
+        o_lay.addWidget(self._ffpkg_hint_lbl)
 
         lay.addWidget(opts_box)
 
