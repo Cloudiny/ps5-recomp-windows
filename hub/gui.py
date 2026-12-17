@@ -2633,6 +2633,8 @@ class PS5RecompHubWindow(QMainWindow):
             self._status_label.setText(msg)
             self._workspace.show_busy_notice(msg)
             return
+        self._workspace._mods_browser.shutdown_workers()
+        self._workspace.clear_busy_notice()
         self._root_stack.setCurrentIndex(0)
         self._update_active_summary()
         self.setFocus()

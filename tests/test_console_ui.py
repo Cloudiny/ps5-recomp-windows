@@ -1092,3 +1092,70 @@ def test_button_by_button_ui_regression_all_home_and_workspace_controls(
     finally:
         win._workspace.shutdown_workers()
         win.close()
+
+
+def test_mods_browser_background_fetch_never_blocks_build_or_return_home(
+    isolated_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for issue #14: read-only Mods thumbnail/search threads must NEVER block Build PS5 or ← Home."""
+    app = _app()
+    import hub.game_workspace as gw
+    import hub.gui as gui
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    win = gui.PS5RecompHubWindow(offline_preview=True)
+    try:
+        win.resize(1360, 840)
+        win.show()
+        app.processEvents()
+
+        totk = next(p for p in win._filtered_ports if p.id == "totk")
+        win.open_port_workspace(totk)
+        app.processEvents()
+        ws = win._workspace
+
+        # Simulate a slow GameBanana search / thumbnail download still running in ModsBrowserWidget
+        monkeypatch.setattr(ws._mods_browser, "is_busy", lambda: True)
+        assert ws.is_busy() is True
+        assert ws.is_write_busy() is False
+
+        # Clicking Build PS5 must start the build (NOT silently return!)
+        started_reqs = []
+
+        class _FakeBuildWorker(QObject):
+            stage_changed = pyqtSignal(int, str)
+            progress = pyqtSignal(int, str)
+            log_line = pyqtSignal(str)
+            finished_ok = pyqtSignal(dict)
+            failed = pyqtSignal(str)
+            cancelled = pyqtSignal(str)
+            finished = pyqtSignal()
+
+            def __init__(self, req, parent=None):
+                super().__init__(parent)
+                started_reqs.append(req)
+
+            def start(self):
+                pass
+
+            def isRunning(self):
+                return False
+
+        dump_dir = tmp_path / "totk_dump"
+        dump_dir.mkdir()
+        ws._dump_edit.setText(str(dump_dir))
+        ws._out_edit.setText(str(tmp_path / "out"))
+        monkeypatch.setattr(gw, "EngineBuildWorker", _FakeBuildWorker)
+
+        ws._build_btn.click()
+        app.processEvents()
+        assert len(started_reqs) == 1
+
+        # Clicking ← Home must return immediately with NO yellow busy banner
+        ws._back_btn.click()
+        app.processEvents()
+        assert win._root_stack.currentIndex() == 0
+        assert ws._busy_banner.isVisible() is False
+    finally:
+        win._workspace.shutdown_workers()
+        win.close()

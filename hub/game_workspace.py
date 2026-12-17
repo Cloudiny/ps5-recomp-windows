@@ -515,6 +515,7 @@ class GameWorkspaceWidget(QWidget):
         checks_grid.addWidget(self._prompts_check, 0, 1)
         checks_grid.addWidget(self._ffpkg_check, 1, 0)
         checks_grid.addWidget(self._auto_deploy_check, 1, 1)
+        self._checks_grid = checks_grid
         o_lay.addLayout(checks_grid)
         o_lay.addWidget(self._ffpkg_hint_lbl)
 
@@ -962,10 +963,21 @@ class GameWorkspaceWidget(QWidget):
 
         has_hud = port_supports_fps_hud(port, self._port_config)
         has_hud_pos = port_supports_hud_position(port, self._port_config)
-        self._hud_group.setVisible(has_hud or has_hud_pos)
+        show_hud_row = has_hud or has_hud_pos
+        self._hud_group.setVisible(show_hud_row)
         self._hud_check.setVisible(has_hud)
         self._hud_pos_lbl.setVisible(has_hud_pos)
         self._hud_pos_combo.setVisible(has_hud_pos)
+        if show_hud_row:
+            self._checks_grid.addWidget(self._hud_group, 0, 0)
+            self._checks_grid.addWidget(self._prompts_check, 0, 1)
+            self._checks_grid.addWidget(self._ffpkg_check, 1, 0)
+            self._checks_grid.addWidget(self._auto_deploy_check, 1, 1)
+        else:
+            self._checks_grid.removeWidget(self._hud_group)
+            self._checks_grid.addWidget(self._prompts_check, 0, 0)
+            self._checks_grid.addWidget(self._auto_deploy_check, 0, 1)
+            self._checks_grid.addWidget(self._ffpkg_check, 1, 0)
         if has_hud_pos:
             def_pos = resolve_default_hud_pos(port, self._port_config)
             idx = self._hud_pos_combo.findData(def_pos)
@@ -1076,8 +1088,9 @@ class GameWorkspaceWidget(QWidget):
             self._build_worker = None
         if not worker.isRunning():
             worker.setParent(None)
-        if not self.is_busy():
+        if not self.is_write_busy():
             self.clear_busy_notice()
+        self._refresh_deploy_buttons_state()
 
     def is_busy(self) -> bool:
         if self._build_worker is not None and self._build_worker.isRunning():
@@ -1087,12 +1100,21 @@ class GameWorkspaceWidget(QWidget):
         return any(w.isRunning() for w in self._workers)
 
     def is_write_busy(self) -> bool:
-        """Return True if a build or mutating transfer/write worker is actively running."""
+        """Return True if a build or mutating transfer/write worker is actively running.
+
+        Read-only background queries (such as GameBanana mod search / thumbnail fetches in
+        ``ModsBrowserWidget``) must NEVER block ``Build PS5``, FTP actions, or ``← Home``.
+        """
         if self._build_worker is not None and self._build_worker.isRunning():
             return True
         if any(w.isRunning() for w in self._write_workers):
             return True
-        if self.is_busy() and not any(w.isRunning() for w in self._workers):
+        # Preserve test hooks that monkeypatch ``ws.is_busy`` without real threads running.
+        if (
+            not self._mods_browser.is_busy()
+            and not any(w.isRunning() for w in self._workers)
+            and self.is_busy()
+        ):
             return True
         return False
 
@@ -1281,7 +1303,7 @@ class GameWorkspaceWidget(QWidget):
         return bool(raw) and Path(raw).exists()
 
     def _refresh_deploy_buttons_state(self) -> None:
-        busy = self.is_busy()
+        busy = self.is_write_busy()
         has_build = self._has_built_output()
         has_eboot = self._has_built_eboot()
         has_dump = self._has_dump_selected()
@@ -1314,7 +1336,10 @@ class GameWorkspaceWidget(QWidget):
         eboot_only: bool = False,
         fast_update_deploy: bool = False,
     ) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None:
+            return
+        if self.is_write_busy():
+            self.show_busy_notice("A build or PS5 transfer is already in progress — please wait or cancel first.")
             return
         dump_raw = self._dump_edit.text().strip()
         if dump_raw and Path(dump_raw).suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz"):
@@ -1478,7 +1503,7 @@ class GameWorkspaceWidget(QWidget):
         )
 
     def _confirm_and_uninstall_ps5_title(self) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None or self.is_write_busy():
             return
         if not self._ps5_cfg.host:
             self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
@@ -1544,7 +1569,7 @@ class GameWorkspaceWidget(QWidget):
         )
 
     def _start_smart_deploy(self) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None or self.is_write_busy():
             return
         if not self._has_built_output():
             QMessageBox.information(
@@ -1563,7 +1588,7 @@ class GameWorkspaceWidget(QWidget):
         self._start_deploy_title(fast_update=False)
 
     def _start_deploy_title(self, *, fast_update: bool) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None or self.is_write_busy():
             return
         if not self._ps5_cfg.host:
             self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
@@ -1614,7 +1639,7 @@ class GameWorkspaceWidget(QWidget):
         )
 
     def _start_deploy_ffpkg(self) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None or self.is_write_busy():
             return
         if not self._ps5_cfg.host:
             self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
@@ -1926,7 +1951,7 @@ class GameWorkspaceWidget(QWidget):
         self._issue_shots_lbl.setText("No screenshots attached (optional)")
 
     def _run_bug_report(self, *, open_github: bool) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None or self.is_write_busy():
             return
         port = self._port
         slug = resolve_data_slug(port, self._port_config)
@@ -1993,7 +2018,7 @@ class GameWorkspaceWidget(QWidget):
             self._fetch_artwork_url()
 
     def _fetch_artwork_url(self, *, then_apply: bool = False, then_deploy: bool = False) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None or self.is_write_busy():
             return
         raw = self._cover_path_edit.text().strip()
         if not raw.lower().startswith(("http://", "https://")):
@@ -2090,7 +2115,7 @@ class GameWorkspaceWidget(QWidget):
         self.cover_updated.emit(self._port.id)
 
     def _deploy_artwork_to_ps5(self) -> None:
-        if self._port is None or self.is_busy():
+        if self._port is None or self.is_write_busy():
             return
         raw = self._cover_path_edit.text().strip()
         if raw.lower().startswith(("http://", "https://")):
