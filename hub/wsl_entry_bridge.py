@@ -51,18 +51,16 @@ _INTERACTIVE_PROMPT_MARKERS = (
 
 
 def _prepare_port_env(project_root: Path) -> None:
-    """Expose the extracted AppImage's project root & _pydeps to Python and child scripts."""
-    pydeps = project_root / "_pydeps"
-    for candidate in (project_root, pydeps):
+    """Expose the extracted AppImage's project root & pydeps/_pydeps to Python and child scripts."""
+    dep_dirs = [d for d in (project_root / "_pydeps", project_root / "pydeps") if d.is_dir()]
+    for candidate in (project_root, *dep_dirs):
         if candidate.is_dir():
             s = str(candidate)
             if s not in sys.path:
                 sys.path.insert(0, s)
 
     existing_pp = os.environ.get("PYTHONPATH", "")
-    parts = [str(project_root)]
-    if pydeps.is_dir():
-        parts.append(str(pydeps))
+    parts = [str(project_root), *(str(d) for d in dep_dirs)]
     if existing_pp:
         parts.append(existing_pp)
     os.environ["PYTHONPATH"] = ":".join(parts)
