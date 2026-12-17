@@ -116,8 +116,9 @@ def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) 
     def _validate(path: str | Path, *, allowed_distro: str = DISTRO) -> None:
         return orig_validate(path, allowed_distro=DISTRO)
 
-    def _ensure_distro(emit=None, progress=None) -> str:
-        # TOTK passes emit(msg); the hub's _invoke passes progress(pct, msg). Accept either.
+    def _ensure_distro(progress=None, *, emit=None) -> str:
+        # Positional arg is the (pct, msg) progress callback (hub _invoke and Bayonetta ports).
+        # TOTK passes a one-argument message callback as emit=.
         if emit is not None and progress is None:
             progress = lambda _pct, msg: emit(msg)  # noqa: E731
         ensure_shared_sdk(progress)
@@ -128,7 +129,7 @@ def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) 
             if options.get(key) is not None:
                 _validate(options[key])
 
-        distro = _ensure_distro(progress=progress)
+        distro = _ensure_distro(progress)
         mode = "supervisor" if cancel_file is not None else "entry"
         command = [
             "wsl.exe",

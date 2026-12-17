@@ -1052,8 +1052,8 @@ def test_ensure_distro_accepts_emit_and_forwards_messages(monkeypatch: pytest.Mo
     got: list[str] = []
     assert ensure(emit=got.append) == DISTRO
     assert got == ["[SDK] ready."]
-    # Hub _invoke caller: two-argument (pct, msg) progress.
+    # Bayonetta ports and hub _invoke: (pct, msg) progress passed POSITIONALLY.
     pct_calls: list[tuple[int, str]] = []
-    assert ensure(progress=lambda p, m: pct_calls.append((p, m))) == DISTRO
+    assert ensure(lambda p, m: pct_calls.append((p, m))) == DISTRO
     assert pct_calls == [(28, "[SDK] ready.")]
     assert ensure() == DISTRO
