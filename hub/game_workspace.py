@@ -525,6 +525,18 @@ class GameWorkspaceWidget(QWidget):
         self._log_toggle_btn.clicked.connect(self._toggle_build_log)
         log_hdr.addWidget(self._log_toggle_btn)
         log_hdr.addStretch(1)
+        self._report_fail_btn = QPushButton("Report Error on GitHub...", page)
+        self._report_fail_btn.setVisible(False)
+        self._report_fail_btn.setToolTip(
+            "Bundle this build/FTP log (sanitized) + PS5 logs into a diagnostic .zip and open a pre-filled GitHub Issue."
+        )
+        self._report_fail_btn.setStyleSheet(
+            "QPushButton { background: rgba(180, 83, 9, 150); color: #fef3c7; "
+            "border: 1px solid rgba(251, 191, 36, 160); border-radius: 8px; padding: 4px 12px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(217, 119, 6, 200); border-color: #fde68a; }"
+        )
+        self._report_fail_btn.clicked.connect(self._open_report_from_failure)
+        log_hdr.addWidget(self._report_fail_btn)
         lay.addLayout(log_hdr)
 
         self._build_log = QPlainTextEdit(page)
@@ -921,6 +933,7 @@ class GameWorkspaceWidget(QWidget):
         self._refresh_staged_mods_list()
         self.refresh_artwork_preview()
         self._progress_bar.reset()
+        self._report_fail_btn.setVisible(False)
         self._refresh_ps5_target_badge()
         self._classic_btn.setVisible(self._port_has_classic_gui(port, self._port_config))
         self._refresh_deploy_buttons_state()
@@ -1290,6 +1303,7 @@ class GameWorkspaceWidget(QWidget):
             ps5_config=self._ps5_cfg,
         )
         self._build_log.clear()
+        self._report_fail_btn.setVisible(False)
         if disk_note:
             self._build_log.appendPlainText(disk_note)
         self._progress_bar.set_stage(0, f"Starting {self._port.name} build...", active=True)
@@ -1305,6 +1319,7 @@ class GameWorkspaceWidget(QWidget):
         worker.start()
 
     def _on_build_ok(self, result: dict[str, Any]) -> None:
+        self._report_fail_btn.setVisible(False)
         if result.get("deploy_summary"):
             self._progress_bar.set_complete("Build & Deploy complete")
         else:
@@ -1316,8 +1331,16 @@ class GameWorkspaceWidget(QWidget):
         self._refresh_deploy_buttons_state()
 
     def _on_build_failed(self, err: str) -> None:
-        self._progress_bar.set_failed(err.splitlines()[0] if err else "Build failed")
+        first_line = err.splitlines()[0] if err else "Build failed"
+        self._progress_bar.set_failed(first_line)
         self._build_log.appendPlainText(f"[ERROR] {err}")
+        self._report_fail_btn.setVisible(True)
+        if self._port is not None and not self._issue_title_edit.text().strip():
+            self._issue_title_edit.setText(f"[{self._port.title_id}] {first_line[:90]}")
+
+    def _open_report_from_failure(self) -> None:
+        self.set_current_tab("saves")
+        self._issue_title_edit.setFocus()
 
     def _on_build_cancelled(self, msg: str) -> None:
         self._progress_bar.set_cancelled(msg)
@@ -1833,8 +1856,9 @@ class GameWorkspaceWidget(QWidget):
         slug = resolve_data_slug(port, self._port_config)
         title = self._issue_title_edit.text().strip()
         desc = self._issue_desc_edit.toPlainText().strip()
+        build_log = self._build_log.toPlainText()
         shots = list(self._issue_screenshots)
-        self._issue_status_lbl.setText("Extracting sanitized PS5 logs & building diagnostic .zip...")
+        self._issue_status_lbl.setText("Extracting sanitized PS5 & Hub build logs and building diagnostic .zip...")
 
         def _on_ok(res: BugReportResult) -> None:
             self._issue_status_lbl.setText(
@@ -1851,6 +1875,7 @@ class GameWorkspaceWidget(QWidget):
                 data_slug=slug,
                 issue_title=title,
                 description=desc,
+                build_log=build_log,
                 screenshots=shots,
                 progress_cb=cb,
                 ftp_factory=self._ftp_factory,

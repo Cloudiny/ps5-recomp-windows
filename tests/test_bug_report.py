@@ -120,3 +120,44 @@ def test_build_github_issue_url_and_create_bundle(tmp_path: Path, monkeypatch: p
         assert "192.168.1.99" not in sanitized_log
         assert "<LAN_IP>" in sanitized_log
         assert "<USER>" in sanitized_log
+
+
+def test_bug_report_includes_sanitized_hub_build_log_and_failure_button_visibility(tmp_path):
+    import zipfile
+    from PyQt6.QtWidgets import QApplication
+    from hub.bug_report import create_bug_report_bundle
+    from hub.catalog import PortEntry
+    from hub.ps5_ftp import PS5ConnectionConfig
+    from hub.game_workspace import GameWorkspaceWidget
+
+    port = PortEntry(
+        id="eow", title_id="PPSA99203", name="Echoes of Wisdom",
+        series="Zelda", repo="Cloudiny/eow-ps5-recomp", status="playable",
+        resolution="1440p", fps="60", accent="#38bdf8", accent2="#f5c542",
+    )
+    res = create_bug_report_bundle(
+        port,
+        PS5ConnectionConfig(host="", port=2121, storage_root="/data"),
+        data_slug="eow-ps5",
+        build_log="[1/7] Host 10.0.0.195\nFileNotFoundError: /home/alice/missing.h\n[ERROR] build failed",
+        out_dir=tmp_path,
+    )
+    assert "hub_build.log" in res.collected_logs
+    assert "hub_build.log" in res.issue_body
+    assert "10.0.0.195" not in res.issue_body
+    assert "alice" not in res.issue_body
+    with zipfile.ZipFile(res.zip_path) as zf:
+        raw = zf.read("logs/hub_build.log").decode("utf-8")
+        assert "10.0.0.195" not in raw
+        assert "[ERROR] build failed" in raw
+
+    _app = QApplication.instance() or QApplication([])
+    ws = GameWorkspaceWidget()
+    ws.set_port(port)
+    assert ws._report_fail_btn.isHidden() is True
+    ws._on_build_failed("RuntimeError: missing header")
+    assert ws._report_fail_btn.isHidden() is False
+    assert "PPSA99203" in ws._issue_title_edit.text()
+    ws._on_build_ok({"title_dir": str(tmp_path)})
+    assert ws._report_fail_btn.isHidden() is True
+    ws.close()

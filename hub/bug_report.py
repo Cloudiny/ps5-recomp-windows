@@ -119,6 +119,7 @@ def create_bug_report_bundle(
     data_slug: str,
     issue_title: str = "",
     description: str = "",
+    build_log: str = "",
     screenshots: list[Path] | None = None,
     out_dir: Path | None = None,
     progress_cb: Callable[[str], None] | None = None,
@@ -155,6 +156,7 @@ def create_bug_report_bundle(
 
         clean_title = sanitize_text(issue_title.strip()) or f"[{port.title_id}] Issue in {port.name}"
         clean_desc = sanitize_text(description.strip()) or "_No description provided._"
+        clean_build_log = sanitize_text(build_log.strip()) if build_log and build_log.strip() else ""
         excerpt = _extract_log_excerpt(pulled_logs)
 
         body_parts = [
@@ -164,11 +166,24 @@ def create_bug_report_bundle(
             f"- **Host OS:** `{platform.system()} {platform.release()}`",
             f"- **PS5 Storage Target:** `{ps5_cfg.storage_root}`",
             f"- **Diagnostic Archive:** `{zip_path.name}` *(drag & drop this `.zip` into the GitHub Issue box)*",
-            f"- **Log Collection:** {ps5_note}",
+            f"- **Log Collection:** {ps5_note}"
+            + (" + Hub build/FTP log." if clean_build_log else ""),
             "",
             "### Description / Steps to Reproduce",
             clean_desc,
         ]
+        if clean_build_log:
+            tail_lines = clean_build_log.splitlines()[-35:]
+            tail_txt = "\n".join(tail_lines)[-2200:]
+            body_parts.extend(
+                [
+                    "",
+                    "### Hub Build / FTP Log Excerpt (`hub_build.log`)",
+                    "```text",
+                    tail_txt,
+                    "```",
+                ]
+            )
         if excerpt:
             body_parts.extend(["", excerpt])
 
@@ -182,6 +197,10 @@ def create_bug_report_bundle(
             with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("report.md", issue_body.encode("utf-8"))
                 used_log_names: set[str] = set()
+                if clean_build_log:
+                    zf.writestr("logs/hub_build.log", (clean_build_log + "\n").encode("utf-8"))
+                    used_log_names.add("hub_build.log")
+                    collected_names.append("hub_build.log")
                 for lf in pulled_logs:
                     base_name = lf.name or "ps5.log"
                     name = base_name
