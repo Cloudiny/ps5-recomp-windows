@@ -1048,8 +1048,12 @@ def test_ensure_distro_accepts_emit_and_forwards_messages(monkeypatch: pytest.Mo
     launch_port.patch_port_backend(extracted, bridge_linux_path="/bridge.py")
     ensure = wsl_backend.ensure_private_distro
 
+    # TOTK caller: one-argument message callback.
     got: list[str] = []
     assert ensure(emit=got.append) == DISTRO
     assert got == ["[SDK] ready."]
+    # Hub _invoke caller: two-argument (pct, msg) progress.
+    pct_calls: list[tuple[int, str]] = []
+    assert ensure(progress=lambda p, m: pct_calls.append((p, m))) == DISTRO
+    assert pct_calls == [(28, "[SDK] ready.")]
     assert ensure() == DISTRO
-    assert ensure(None) == DISTRO
