@@ -1178,32 +1178,57 @@ class GameWorkspaceWidget(QWidget):
                 return cand
         return out_root / f"{self._port.title_id}.ffpkg"
 
+    def _has_built_eboot(self) -> bool:
+        if self._port is None:
+            return False
+        return (self._resolved_title_dir() / "eboot.bin").is_file()
+
     def _has_built_output(self) -> bool:
         """Poka-yoke check: True only when a built eboot.bin or .ffpkg exists in Output Folder."""
         if self._port is None:
             return False
         if self._resolved_ffpkg_path().is_file():
             return True
-        tdir = self._resolved_title_dir()
-        return (tdir / "eboot.bin").is_file()
+        return self._has_built_eboot()
+
+    def _has_dump_selected(self) -> bool:
+        raw = self._dump_edit.text().strip()
+        return bool(raw) and Path(raw).exists()
 
     def _refresh_deploy_buttons_state(self) -> None:
-        ready = self._has_built_output() and not self.is_busy()
-        self._deploy_btn.setEnabled(ready)
-        self._fast_update_btn.setEnabled(ready)
-        if not self._has_built_output():
-            tip = "Run Build PS5 first — no built output found in Output Folder yet."
-            self._deploy_btn.setToolTip(tip)
-            self._fast_update_btn.setToolTip(tip)
+        busy = self.is_busy()
+        has_build = self._has_built_output()
+        has_eboot = self._has_built_eboot()
+        has_dump = self._has_dump_selected()
+
+        self._deploy_btn.setEnabled(has_build and not busy)
+        self._fast_update_btn.setEnabled((has_eboot or has_dump) and not busy)
+
+        if not has_build:
+            self._deploy_btn.setToolTip("Run Build PS5 first — no built output found in Output Folder yet.")
         else:
             self._deploy_btn.setToolTip(
                 "Upload the built game to your PS5 over FTP (automatically sends .ffpkg when Pack .ffpkg is enabled)."
             )
+
+        if has_eboot:
             self._fast_update_btn.setToolTip(
                 "Fast Update: upload only the new eboot.bin + .ini + sce_sys to an already-installed loose game on PS5."
             )
+        elif has_dump:
+            self._fast_update_btn.setToolTip(
+                "Fast Update: build ONLY eboot.bin (skipping RomFS/shaders) and upload it directly to your PS5."
+            )
+        else:
+            self._fast_update_btn.setToolTip("Select your Decrypted Dump or run Build PS5 first.")
 
-    def _start_build(self, action: str = "build") -> None:
+    def _start_build(
+        self,
+        action: str = "build",
+        *,
+        eboot_only: bool = False,
+        fast_update_deploy: bool = False,
+    ) -> None:
         if self._port is None or self.is_busy():
             return
         dump_raw = self._dump_edit.text().strip()
@@ -1216,9 +1241,9 @@ class GameWorkspaceWidget(QWidget):
             )
             return
         out_root = self._resolved_out_root()
-        pack_ffpkg = self._ffpkg_check.isChecked() or action == "ffpkg"
+        pack_ffpkg = False if eboot_only else (self._ffpkg_check.isChecked() or action == "ffpkg")
         disk_note = ""
-        if action in ("build", "ffpkg") and dump_raw and Path(dump_raw).exists():
+        if action in ("build", "ffpkg") and not eboot_only and dump_raw and Path(dump_raw).exists():
             est = estimate_build_disk_space(Path(dump_raw), out_root, pack_ffpkg=pack_ffpkg)
             gib = 1024**3
             mode_lbl = "Single-file .ffpkg" if pack_ffpkg else "Loose files"
@@ -1256,11 +1281,12 @@ class GameWorkspaceWidget(QWidget):
             frame_gen=self._fg_combo.currentText(),
             fps_hud=self._hud_check.isChecked(),
             include_prompts=self._prompts_check.isChecked(),
-            include_shaders=True,
+            include_shaders=not eboot_only,
             storage_root=normalize_ps5_storage(self._ps5_cfg.storage_root),
             pack_ffpkg=pack_ffpkg,
-            eboot_only=False,
-            auto_deploy=self._auto_deploy_check.isChecked(),
+            eboot_only=eboot_only,
+            fast_update=fast_update_deploy,
+            auto_deploy=True if fast_update_deploy else self._auto_deploy_check.isChecked(),
             ps5_config=self._ps5_cfg,
         )
         self._build_log.clear()
@@ -1440,7 +1466,23 @@ class GameWorkspaceWidget(QWidget):
     def _start_deploy_title(self, *, fast_update: bool) -> None:
         if self._port is None or self.is_busy():
             return
-        if not self._has_built_output():
+        if not self._ps5_cfg.host:
+            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
+            return
+        if fast_update and not self._has_built_eboot():
+            if self._has_dump_selected():
+                self._start_build("build", eboot_only=True, fast_update_deploy=True)
+                return
+            QMessageBox.information(
+                self,
+                "Decrypted Dump Required",
+                "No local eboot.bin was found in Output Folder.\n\n"
+                "Select your Decrypted Dump folder so the Hub can quickly build eboot.bin only "
+                "(without repacking RomFS or shaders) and send it to your PS5.",
+            )
+            self._refresh_deploy_buttons_state()
+            return
+        if not fast_update and not self._has_built_output():
             QMessageBox.information(
                 self,
                 "Build Required First",
@@ -1448,9 +1490,6 @@ class GameWorkspaceWidget(QWidget):
                 "Please run 'Build PS5' first before deploying to your PS5.",
             )
             self._refresh_deploy_buttons_state()
-            return
-        if not self._ps5_cfg.host:
-            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
             return
         port = self._port
         title_dir = self._resolved_title_dir()

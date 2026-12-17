@@ -945,6 +945,7 @@ def test_deploy_poka_yoke_blocks_deploy_without_built_output(tmp_path, monkeypat
     )
     ws = GameWorkspaceWidget()
     ws.set_port(port)
+    ws._dump_edit.clear()
     ws._out_edit.setText(str(out_dir))
     assert ws._deploy_btn.isEnabled() is False
     assert ws._fast_update_btn.isEnabled() is False
@@ -1009,4 +1010,64 @@ def test_estimate_build_disk_space_loose_vs_ffpkg_and_blocks_low_space(tmp_path,
     assert len(warnings) == 1
     assert warnings[0][0] == "Not Enough Disk Space"
     assert "Unchecking 'Pack .ffpkg'" in warnings[0][1]
+    ws.close()
+
+
+def test_fast_update_builds_eboot_only_when_no_local_eboot_exists(tmp_path, monkeypatch):
+    from PyQt6.QtCore import QObject, pyqtSignal
+    from PyQt6.QtWidgets import QApplication
+    from hub.catalog import PortEntry
+    from hub.ps5_ftp import PS5ConnectionConfig
+    from hub import game_workspace as gw
+
+    _app = QApplication.instance() or QApplication([])
+    dump = tmp_path / "eow" / "dump"
+    dump.mkdir(parents=True)
+    out = tmp_path / "eow" / "out"
+    out.mkdir(parents=True)
+
+    port = PortEntry(
+        id="eow", title_id="PPSA99203", name="Echoes of Wisdom",
+        series="Zelda", repo="Cloudiny/eow-ps5-recomp", status="playable",
+        resolution="1440p", fps="60", accent="#38bdf8", accent2="#f5c542",
+    )
+    ws = gw.GameWorkspaceWidget()
+    ws.set_port(port)
+    ws.set_ps5_config(PS5ConnectionConfig(host="10.0.0.195", port=2121, storage_root="/mnt/ext1"))
+    ws._dump_edit.setText(str(dump))
+    ws._out_edit.setText(str(out))
+
+    # Full Deploy stays blocked, while Send eboot.bin (Fast Update) is enabled!
+    assert ws._deploy_btn.isEnabled() is False
+    assert ws._fast_update_btn.isEnabled() is True
+
+    captured = []
+
+    class _FakeWorker(QObject):
+        stage_changed = pyqtSignal(int, str)
+        progress = pyqtSignal(int, str)
+        log_line = pyqtSignal(str)
+        finished_ok = pyqtSignal(dict)
+        failed = pyqtSignal(str)
+        cancelled = pyqtSignal(str)
+        finished = pyqtSignal()
+
+        def __init__(self, req, parent=None):
+            super().__init__(parent)
+            captured.append(req)
+
+        def start(self):
+            pass
+
+        def isRunning(self):
+            return False
+
+    monkeypatch.setattr(gw, "EngineBuildWorker", _FakeWorker)
+    ws._fast_update_btn.click()
+    assert len(captured) == 1
+    assert captured[0].eboot_only is True
+    assert captured[0].fast_update is True
+    assert captured[0].auto_deploy is True
+    assert captured[0].include_shaders is False
+    assert captured[0].pack_ffpkg is False
     ws.close()
