@@ -51,8 +51,13 @@ _INTERACTIVE_PROMPT_MARKERS = (
 
 
 def _prepare_port_env(project_root: Path) -> None:
-    """Expose the extracted AppImage's project root & pydeps/_pydeps to Python and child scripts."""
+    """Expose the extracted AppImage's project root, pydeps/_pydeps & bundled site-packages."""
     dep_dirs = [d for d in (project_root / "_pydeps", project_root / "pydeps") if d.is_dir()]
+    for base in (project_root / "python" / "lib", project_root.parent.parent / "lib"):
+        if base.is_dir():
+            for sp in sorted(base.glob("python*/site-packages")):
+                if sp.is_dir() and sp not in dep_dirs:
+                    dep_dirs.append(sp)
     for candidate in (project_root, *dep_dirs):
         if candidate.is_dir():
             s = str(candidate)
@@ -69,13 +74,13 @@ def _prepare_port_env(project_root: Path) -> None:
         os.environ["PS5_SDK_SRC"] = str(UNIVERSAL_SDK_DIR)
         os.environ["PS5_UNIVERSAL_SDK_DIR"] = str(UNIVERSAL_SDK_DIR)
 
-    # Expose unversioned clang/clang++/lld/llvm-ar from ps5-kit & LLVM toolchains on PATH
-    # so ports checking shutil.which("clang") succeed when only versioned clang-20 is in /usr/bin.
+    # Expose unversioned host clang/clang++/lld/llvm-ar from system LLVM first (so clang and
+    # clang++ always match versions), with ps5-kit/tools/bin as fallback.
     extra_bins = (
-        UNIVERSAL_SDK_DIR / "tools" / "bin",
         Path("/usr/lib/llvm-20/bin"),
         Path("/usr/lib/llvm-19/bin"),
         Path("/usr/lib/llvm-18/bin"),
+        UNIVERSAL_SDK_DIR / "tools" / "bin",
     )
     cur_path_parts = [p for p in os.environ.get("PATH", "").split(":") if p]
     for bdir in extra_bins:
