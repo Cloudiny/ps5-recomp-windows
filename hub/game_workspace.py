@@ -1189,7 +1189,13 @@ class GameWorkspaceWidget(QWidget):
         worker.start()
 
     def _on_build_ok(self, result: dict[str, Any]) -> None:
-        self._progress_bar.set_complete("Build complete")
+        if result.get("deploy_summary"):
+            self._progress_bar.set_complete("Build & Deploy complete")
+        else:
+            self._progress_bar.set_complete(
+                "Build complete (local only) — click 'Deploy to PS5 (FTP)' to install on PS5.",
+                through_stage=4,
+            )
         self._build_log.appendPlainText(f"[OK] Title output: {result.get('title_dir', '')}")
 
     def _on_build_failed(self, err: str) -> None:

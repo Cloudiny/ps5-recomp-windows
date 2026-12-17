@@ -694,9 +694,11 @@ class SixStageProgressBar(QFrame):
         self._start_pulse()
         self._render_nodes()
 
-    def set_complete(self, message: str = "Complete") -> None:
+    def set_complete(self, message: str = "Complete", *, through_stage: int | None = None) -> None:
         self._state = "complete"
-        self._stage_idx = len(BUILD_STAGES) - 1
+        last_idx = len(BUILD_STAGES) - 1
+        self._completed_through = last_idx if through_stage is None else max(0, min(last_idx, int(through_stage)))
+        self._stage_idx = self._completed_through
         self._percent = 100
         self._pct_badge.setText("100%")
         self._status_lbl.setText(message or "Complete")
@@ -727,6 +729,7 @@ class SixStageProgressBar(QFrame):
     def reset(self) -> None:
         self._state = "idle"
         self._stage_idx = 0
+        self._completed_through = len(BUILD_STAGES) - 1
         self._percent = 0
         self._start_ts = None
         self._last_eta_sec = -1
@@ -744,7 +747,10 @@ class SixStageProgressBar(QFrame):
         a = self._accent
         a2 = self._accent2
         for idx, (frame, dot, lbl) in enumerate(zip(self._node_frames, self._node_dots, self._node_labels)):
-            is_done = self._state == "complete" or (self._state != "idle" and idx < self._stage_idx)
+            is_done = (
+                (self._state == "complete" and idx <= self._completed_through)
+                or (self._state not in ("idle", "complete") and idx < self._stage_idx)
+            )
             is_current = self._state == "running" and idx == self._stage_idx
             is_err = self._state == "failed" and idx == self._stage_idx
             is_cancel = self._state == "cancelled" and idx == self._stage_idx
