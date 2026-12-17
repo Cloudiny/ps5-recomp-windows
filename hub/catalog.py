@@ -46,6 +46,9 @@ class PortEntry:
     data_slug: str = ""
     gamebanana_game_id: int = 0
     supports_mods: bool | None = None
+    has_gui: bool | None = None
+    local_appimage: str = ""
+    local_project_root: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> PortEntry:
@@ -59,6 +62,11 @@ class PortEntry:
             gamebanana_game_id = 0
         raw_mods = raw.get("supports_mods")
         supports_mods = None if raw_mods is None else bool(raw_mods)
+        raw_gui = raw.get("has_gui")
+        if raw_gui is None and raw.get("headless") is True:
+            has_gui: bool | None = False
+        else:
+            has_gui = None if raw_gui is None else bool(raw_gui)
         return cls(
             id=port_id,
             title_id=str(raw.get("title_id", "")).strip(),
@@ -80,6 +88,9 @@ class PortEntry:
             data_slug=data_slug,
             gamebanana_game_id=gamebanana_game_id,
             supports_mods=supports_mods,
+            has_gui=has_gui,
+            local_appimage=str(raw.get("local_appimage") or "").strip(),
+            local_project_root=str(raw.get("local_project_root") or "").strip(),
         )
 
 
@@ -383,23 +394,68 @@ def fetch_youtube_thumb(youtube_id: str, *, timeout: float = 8.0) -> Path | None
         return None
 
 
+def local_ports_path() -> Path:
+    """Path to optional private/unreleased developer ports overlay (``local_ports.json``)."""
+    return config_home() / "local_ports.json"
+
+
+def load_local_ports(path: Path | None = None) -> list[PortEntry]:
+    """Load optional developer-local ports from ``local_ports.json`` (never published)."""
+    target = path if path is not None else local_ports_path()
+    if not target.is_file():
+        return []
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        entries: list[PortEntry] = []
+        for item in raw:
+            if not isinstance(item, dict) or not str(item.get("id", "")).strip():
+                continue
+            entry = PortEntry.from_dict(item)
+            if "LOCAL DEV" not in entry.badges:
+                entry.badges.append("LOCAL DEV")
+            entries.append(entry)
+        return entries
+    except Exception:
+        return []
+
+
+def _merge_local_ports(base: list[PortEntry], local_entries: list[PortEntry]) -> list[PortEntry]:
+    if not local_entries:
+        return base
+    by_id: dict[str, int] = {e.id: i for i, e in enumerate(base)}
+    merged = list(base)
+    for loc in local_entries:
+        if loc.id in by_id:
+            merged[by_id[loc.id]] = loc
+        else:
+            by_id[loc.id] = len(merged)
+            merged.append(loc)
+    return merged
+
+
 def load_catalog(*, prefer_live: bool = True, timeout: float = 6.0) -> tuple[list[PortEntry], bool]:
-    """Load catalog entries from cloudiny.github.io (falling back to bundled offline JSON).
+    """Load catalog entries from cloudiny.github.io (falling back to bundled offline JSON)
+    and overlay any private developer ports from ``local_ports.json``.
 
     Returns ``(entries, is_live)``.
     """
+    entries: list[PortEntry] = []
+    is_live = False
     if prefer_live:
         try:
             raw = _http_get_json(CATALOG_URL, timeout=timeout)
             if isinstance(raw, list) and raw:
-                return [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)], True
+                entries = [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)]
+                is_live = True
         except Exception:
             pass
-    if FALLBACK_CATALOG_PATH.is_file():
+    if not entries and FALLBACK_CATALOG_PATH.is_file():
         raw = json.loads(FALLBACK_CATALOG_PATH.read_text(encoding="utf-8"))
         if isinstance(raw, list):
-            return [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)], False
-    return [], False
+            entries = [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)]
+    return _merge_local_ports(entries, load_local_ports()), is_live
 
 
 def filter_ports(entries: list[PortEntry], query: str) -> list[PortEntry]:

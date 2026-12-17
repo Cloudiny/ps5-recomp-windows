@@ -925,6 +925,7 @@ class GameWorkspaceWidget(QWidget):
         self.refresh_artwork_preview()
         self._progress_bar.reset()
         self._refresh_ps5_target_badge()
+        self._classic_btn.setVisible(self._port_has_classic_gui(port, self._port_config))
         self._mods_browser.set_has_ps5(bool(self._ps5_cfg.host))
         if self._port is not None:
             slug = resolve_data_slug(self._port, self._port_config)
@@ -1876,6 +1877,19 @@ class GameWorkspaceWidget(QWidget):
             save_ps5_config(cfg)
             self.set_ps5_config(cfg)
             self.ps5_config_changed.emit(cfg)
+
+    @staticmethod
+    def _port_has_classic_gui(port: PortEntry, port_config: dict[str, Any]) -> bool:
+        """Return False when a port is headless (no per-port desktop GUI)."""
+        if port.has_gui is False:
+            return False
+        if port_config.get("has_gui") is False or port_config.get("headless") is True:
+            return False
+        if port.local_project_root:
+            lpath = Path(port.local_project_root)
+            if lpath.is_dir() and not (lpath / "builder" / "gui.py").is_file():
+                return False
+        return True
 
     def _on_classic_clicked(self) -> None:
         if self._port is not None:

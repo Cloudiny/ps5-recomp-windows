@@ -562,7 +562,34 @@ class EngineBuildWorker(QThread):
             return self.request.extracted
 
         port = self.request.port
+        if port.local_project_root:
+            lroot = port.local_project_root.strip()
+            cfg: dict[str, Any] = {}
+            lpath = Path(lroot)
+            cfg_file = lpath / "port_config.json"
+            if cfg_file.is_file():
+                try:
+                    loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cfg = loaded
+                except Exception:
+                    cfg = {}
+            self.progress.emit(4, f"[Engine] Using local dev port: {lroot}")
+            return ExtractedAppImage(
+                cache_id=f"local-{port.id}",
+                appimage_sha256="local-dev",
+                slug=str(cfg.get("slug") or port.id),
+                linux_project_root=lroot,
+                windows_project_root=lpath,
+                port_config=cfg,
+            )
+
         appimage = self.request.appimage_path
+        if appimage is None and port.local_appimage:
+            cand = Path(port.local_appimage)
+            if not cand.is_file():
+                raise FileNotFoundError(f"Configured local_appimage not found: {cand}")
+            appimage = cand
         if appimage is None:
             cached = cached_appimage_for(port.id)
             if cached is not None:

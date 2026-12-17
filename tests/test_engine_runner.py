@@ -780,3 +780,90 @@ def test_progress_tracker_build_subprogress_from_archives():
     mid = t.update(15, "[ok] rtld   :   2 TUs (built=0, cached=2) -> librtld.a (0.1 MiB) in 1.2s")
     mid2 = t.update(15, "[ok] sdk    :  51 TUs (built=0, cached=51) -> libsdk.a (53.4 MiB) in 47.6s")
     assert before < mid < mid2 < 80
+
+
+# --- Headless ports & local_ports.json private dev overlay ---
+def test_local_ports_overlay_merges_and_overrides(tmp_path, monkeypatch):
+    import json
+    from hub import catalog
+
+    lp = tmp_path / "local_ports.json"
+    lp.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "secretport",
+                    "title_id": "PPSA99999",
+                    "name": "Secret Dev Port",
+                    "repo": None,
+                    "status": "wip",
+                    "has_gui": False,
+                    "local_project_root": "/tmp/secretport",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(catalog, "local_ports_path", lambda: lp)
+    entries, _live = catalog.load_catalog(prefer_live=False)
+    found = [e for e in entries if e.id == "secretport"]
+    assert len(found) == 1
+    assert found[0].has_gui is False
+    assert found[0].local_project_root == "/tmp/secretport"
+    assert "LOCAL DEV" in found[0].badges
+
+
+def test_resolve_extracted_uses_local_project_root(tmp_path):
+    import json
+    from hub.catalog import PortEntry
+    from hub.engine_runner import BuildRequest, EngineBuildWorker
+
+    proj = tmp_path / "my_private_port"
+    (proj / "builder").mkdir(parents=True)
+    (proj / "port_config.json").write_text(json.dumps({"slug": "mypriv", "has_gui": False}), encoding="utf-8")
+
+    port = PortEntry(
+        id="mypriv",
+        title_id="PPSA99998",
+        name="My Private Port",
+        series="",
+        repo=None,
+        status="wip",
+        resolution="",
+        fps="",
+        accent="#1a75ff",
+        accent2="#f5c542",
+        has_gui=False,
+        local_project_root=str(proj),
+    )
+    worker = EngineBuildWorker(BuildRequest(port=port, action="check"))
+    ext = worker._resolve_extracted()
+    assert ext.linux_project_root == str(proj)
+    assert ext.slug == "mypriv"
+    assert ext.port_config.get("has_gui") is False
+
+
+def test_port_has_classic_gui_hides_for_headless_ports(tmp_path):
+    from hub.catalog import PortEntry
+    from hub.game_workspace import GameWorkspaceWidget
+
+    headless_dir = tmp_path / "headless_port"
+    (headless_dir / "builder").mkdir(parents=True)
+
+    p_headless_flag = PortEntry(
+        id="fefw", title_id="PPSA99206", name="FEFW", series="", repo=None,
+        status="playable", resolution="", fps="", accent="#1a75ff", accent2="#f5c542",
+        has_gui=False,
+    )
+    assert GameWorkspaceWidget._port_has_classic_gui(p_headless_flag, {}) is False
+
+    p_local_no_gui = PortEntry(
+        id="priv", title_id="PPSA99999", name="Priv", series="", repo=None,
+        status="wip", resolution="", fps="", accent="#1a75ff", accent2="#f5c542",
+        local_project_root=str(headless_dir),
+    )
+    assert GameWorkspaceWidget._port_has_classic_gui(p_local_no_gui, {}) is False
+
+    (headless_dir / "builder" / "gui.py").write_text("# gui\n", encoding="utf-8")
+    assert GameWorkspaceWidget._port_has_classic_gui(p_local_no_gui, {}) is True
+    assert GameWorkspaceWidget._port_has_classic_gui(p_local_no_gui, {"headless": True}) is False
