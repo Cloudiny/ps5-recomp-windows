@@ -1350,6 +1350,11 @@ def stream_dump_to_wsl_cache(
     Returns a copy of *norm* pointing at the cached ``\\\\wsl.localhost\\...`` path, or *norm*
     marked with ``_hub_skip_wsl_dump_cache=True`` if caching is skipped/unavailable.
     """
+    if norm.get("eboot_only"):
+        out = dict(norm)
+        out["_hub_skip_wsl_dump_cache"] = True
+        return out
+
     groups, is_single_file = _collect_windows_dump_groups(norm)
     if not groups:
         return norm
@@ -1388,10 +1393,11 @@ def stream_dump_to_wsl_cache(
         "others = [d for d in base.iterdir() if d.is_dir() and d.name != cache.name]\n"
         "ob = 0\n"
         "for d in others:\n"
-        "  for dp, _ds, fs in os.walk(d):\n"
-        "    for f in fs:\n"
-        "      try: ob += os.lstat(os.path.join(dp, f)).st_size\n"
-        "      except OSError: pass\n"
+        "  sf = base / f'.{d.name}.win_stamp.json'\n"
+        "  try:\n"
+        "    if sf.is_file(): ob += int(json.loads(sf.read_text('utf-8')).get('total_bytes', 0))\n"
+        "  except Exception:\n"
+        "    pass\n"
         "free = shutil.disk_usage(base).free\n"
         "print(json.dumps({'free': free, 'others_bytes': ob, 'others': [d.name for d in others], "
         "'exists': cache.is_dir() and any(cache.iterdir()), 'stamp': stamp}))"
@@ -1434,23 +1440,23 @@ def stream_dump_to_wsl_cache(
     # Evict other cached dumps (LRU=1) and prepare clean destination dirs inside WSL.
     subdirs = sorted({sub for _c, _i, sub in groups if sub != "."})
     prep_py = (
-        "import shutil; from pathlib import Path; "
+        "import subprocess; from pathlib import Path; "
         "base = Path.home() / '.cache' / 'ps5recomp-hub' / 'dumps'; "
         f"cache = base / {safe!r}; "
         f"stamp_f = base / {f'.{safe}.win_stamp.json'!r}; "
         "stamp_f.unlink(missing_ok=True)\n"
         "for d in list(base.iterdir()):\n"
         "  if d.is_dir() and d.name != cache.name:\n"
-        "    shutil.rmtree(d, ignore_errors=True)\n"
+        "    subprocess.run(['/bin/rm', '-rf', str(d)], check=False)\n"
         "  elif d.is_file() and d.name.endswith('.json') and d != stamp_f:\n"
         "    d.unlink(missing_ok=True)\n"
-        "if cache.exists(): shutil.rmtree(cache, ignore_errors=True)\n"
+        "if cache.exists(): subprocess.run(['/bin/rm', '-rf', str(cache)], check=False)\n"
         "cache.mkdir(parents=True, exist_ok=True)\n"
         f"for s in {subdirs!r}: (cache / s).mkdir(parents=True, exist_ok=True)\n"
     )
     for other_name in info.get("others") or []:
         progress_cb(6, f"[cache] Evicting cached game dump for {other_name}...")
-    prep = _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", prep_py, timeout=180)
+    prep = _wsl("-d", distro, "-u", wsl_user, "--cd", "/", "--exec", "/usr/bin/python3", "-c", prep_py, timeout=600)
     if prep.returncode != 0:
         out = dict(norm)
         out["_hub_skip_wsl_dump_cache"] = True
