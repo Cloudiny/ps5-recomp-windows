@@ -1360,3 +1360,18 @@ def test_ensure_distro_accepts_emit_and_forwards_messages(monkeypatch: pytest.Mo
     assert ensure(lambda p, m: pct_calls.append((p, m))) == DISTRO
     assert pct_calls == [(28, "[SDK] ready.")]
     assert ensure() == DISTRO
+
+
+def test_ensure_backports_zstd_compat_exposes_backports_zstd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native Linux hosts without the backports.zstd wheel still satisfy `from backports import zstd`."""
+    from hub import wsl_entry_bridge
+
+    monkeypatch.delitem(sys.modules, "backports.zstd", raising=False)
+    monkeypatch.delitem(sys.modules, "backports", raising=False)
+
+    wsl_entry_bridge._ensure_backports_zstd_compat()
+    from backports import zstd  # type: ignore[import-not-found]
+
+    payload = b"hello ps5 recomp hub " * 32
+    compressed = zstd.compress(payload)
+    assert zstd.decompress(compressed) == payload

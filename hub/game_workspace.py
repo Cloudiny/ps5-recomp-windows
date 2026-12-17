@@ -47,6 +47,7 @@ from hub.artwork import (
     CoverFrameOptions,
     apply_port_cover,
     clear_port_cover,
+    ensure_port_dds_artwork,
     fetch_cover_from_url,
     render_preview_pixmap,
     source_cover_path,
@@ -834,18 +835,18 @@ class GameWorkspaceWidget(QWidget):
         s_lay.addWidget(mode_note)
         lay.addWidget(src_box)
 
-        prev_box = QGroupBox("Live Previews (Hub 2:3 Card · PS5 512×512 Icon · PS5 1920×1080 Home Hero)", page)
+        prev_box = QGroupBox("Live Previews (Hub 2:3 Card · PS5 512×512 Icon · PS5 4K BC7 Home Hero)", page)
         pv_lay = QHBoxLayout(prev_box)
         pv_lay.setSpacing(14)
 
         self._preview_card_lbl = self._make_preview_slot(prev_box, "2:3 Hub Card", (160, 240))
         self._preview_icon_lbl = self._make_preview_slot(prev_box, "icon0.png (512×512)", (200, 200))
-        self._preview_hero_lbl = self._make_preview_slot(prev_box, "pic0.png (1920×1080)", (356, 200))
+        self._preview_hero_lbl = self._make_preview_slot(prev_box, "pic0.dds / pic1.dds (4K BC7)", (356, 200))
 
         for title, lbl in (
             ("2:3 Hub Card", self._preview_card_lbl),
             ("PS5 icon0.png (512×512)", self._preview_icon_lbl),
-            ("PS5 pic0.png (1920×1080)", self._preview_hero_lbl),
+            ("PS5 pic0.dds / pic1.dds (4K BC7)", self._preview_hero_lbl),
         ):
             col = QVBoxLayout()
             col.setSpacing(8)
@@ -874,7 +875,7 @@ class GameWorkspaceWidget(QWidget):
         self._apply_artwork_btn.clicked.connect(self._apply_artwork_cover)
         self._deploy_artwork_btn = QPushButton("Deploy Artwork to PS5", page)
         self._deploy_artwork_btn.clicked.connect(self._deploy_artwork_to_ps5)
-        self._artwork_status_lbl = QLabel("Select 1 cover image to generate 24-bit RGB icon0.png + pic0.png + pic1.png.", page)
+        self._artwork_status_lbl = QLabel("Select 1 cover image to generate PS5 icon0.png (512×512) + 4K BC7 pic0.dds / pic1.dds.", page)
         self._artwork_status_lbl.setStyleSheet("color: #9eb3d2; font-size: 11.5px;")
         art_btns.addWidget(self._apply_artwork_btn)
         art_btns.addWidget(self._deploy_artwork_btn)
@@ -2116,7 +2117,7 @@ class GameWorkspaceWidget(QWidget):
             self._preview_icon_lbl.setPixmap(QPixmap())
             self._preview_icon_lbl.setText("icon0.png (512×512)")
             self._preview_hero_lbl.setPixmap(QPixmap())
-            self._preview_hero_lbl.setText("pic0.png (1920×1080)")
+            self._preview_hero_lbl.setText("pic0.dds / pic1.dds (4K BC7)")
             return
 
         cover = Path(raw)
@@ -2189,27 +2190,43 @@ class GameWorkspaceWidget(QWidget):
             return
         port = self._port
         art_dir = staged_artwork_dir(port.id)
-        if raw and Path(raw).is_file():
-            try:
-                sce_sys = self._resolved_title_dir() / "sce_sys"
-                mirror = sce_sys if sce_sys.is_dir() else None
-                apply_port_cover(port.id, Path(raw), options=self._artwork_options(), also_mirror_sce_sys=mirror)
-            except Exception as exc:
-                self._artwork_status_lbl.setText(f"Artwork error: {exc}")
-                QMessageBox.warning(self, "Artwork Error", str(exc))
-                return
-        self._artwork_status_lbl.setText(f"Deploying artwork for {port.title_id} to PS5...")
-        self._run_task(
-            lambda cb: deploy_appmeta(
+        opts = self._artwork_options()
+        cover_file = Path(raw) if raw and Path(raw).is_file() else None
+        sce_sys = self._resolved_title_dir() / "sce_sys"
+        mirror = sce_sys if sce_sys.is_dir() else None
+        self._artwork_status_lbl.setText(f"Encoding 4K BC7 artwork & deploying {port.title_id} to PS5...")
+
+        def _encode_and_deploy(cb: Callable[[str], None]) -> list[str]:
+            cb(f"Encoding 4K BC7 PS5 background (pic0.dds / pic1.dds) for {port.title_id}...")
+            if cover_file is not None:
+                apply_port_cover(
+                    port.id,
+                    cover_file,
+                    options=opts,
+                    also_mirror_sce_sys=mirror,
+                    generate_dds=True,
+                )
+            else:
+                ensure_port_dds_artwork(
+                    port.id,
+                    options=opts,
+                    also_mirror_sce_sys=mirror,
+                )
+            return deploy_appmeta(
                 self._ps5_cfg, port.title_id, art_dir, progress_cb=cb, ftp_factory=self._ftp_factory
-            ),
+            )
+
+        self._run_task(
+            _encode_and_deploy,
             on_ok=lambda files: (
-                self._artwork_status_lbl.setText(f"✓ Deployed {len(files)} artwork files to PS5!"),
-                self._artwork_banner.setText(f"✓ Deployed {len(files)} artwork files to PS5 ({port.title_id})!"),
+                self._artwork_status_lbl.setText(f"✓ Deployed {len(files)} artwork files (icon0.png + 4K BC7 pic0/pic1.dds) to PS5!"),
+                self._artwork_banner.setText(f"✓ Deployed {len(files)} artwork files (icon0.png + 4K BC7 pic0/pic1.dds) to PS5 ({port.title_id})!"),
                 self._artwork_banner.setVisible(True),
             ),
             on_err=lambda e: self._artwork_status_lbl.setText(f"Artwork deploy failed: {e}"),
+            on_msg=lambda msg: self._artwork_status_lbl.setText(msg),
             write=True,
+            label="Deploy Artwork to PS5",
         )
 
     # ── Global PS5 Setup Dialog ──────────────────────────────────────────────

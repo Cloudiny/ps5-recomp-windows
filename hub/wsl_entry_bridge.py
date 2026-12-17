@@ -16,14 +16,18 @@ Works 100% backwards-compatibly with EVERY existing Cloudiny Linux `.AppImage`!
 from __future__ import annotations
 
 import builtins
+import importlib
 import inspect
 import io
 import json
 import os
 import platform
+import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
+import types
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +107,80 @@ def _prepare_port_env(project_root: Path) -> None:
         if bdir.is_dir() and sdir not in cur_path_parts:
             cur_path_parts.append(sdir)
     os.environ["PATH"] = ":".join(cur_path_parts)
+    _ensure_backports_zstd_compat()
+
+
+def _ensure_backports_zstd_compat() -> None:
+    """Expose ``backports.zstd`` on native Linux hosts (e.g. SteamOS/Arch Python 3.13/3.14).
+
+    Ports such as ``orbitals`` import ``from backports import zstd`` inside ``builder/wsl_entry.py``.
+    On Python 3.14+, ``compression.zstd`` provides the exact same PEP 784 stdlib API; on older
+    Pythons without the ``backports.zstd`` wheel, fall back to ``zstandard`` or the ``zstd`` CLI.
+    """
+    try:
+        importlib.import_module("backports.zstd")
+        return
+    except ImportError:
+        pass
+
+    zstd_mod: Any = None
+    try:
+        zstd_mod = importlib.import_module("compression.zstd")
+    except ImportError:
+        zstd_mod = None
+
+    if zstd_mod is None:
+        try:
+            import zstandard as _zstandard
+
+            shim = types.ModuleType("backports.zstd")
+            shim.compress = lambda data, level=3: _zstandard.ZstdCompressor(level=level).compress(data)  # type: ignore[attr-defined]
+            shim.decompress = lambda data: _zstandard.ZstdDecompressor().decompress(data)  # type: ignore[attr-defined]
+            shim.open = _zstandard.open  # type: ignore[attr-defined]
+            shim.ZstdCompressor = _zstandard.ZstdCompressor  # type: ignore[attr-defined]
+            shim.ZstdDecompressor = _zstandard.ZstdDecompressor  # type: ignore[attr-defined]
+            zstd_mod = shim
+        except ImportError:
+            zstd_mod = None
+
+    if zstd_mod is None and shutil.which("zstd"):
+        shim = types.ModuleType("backports.zstd")
+
+        def _cli_compress(data: bytes, level: int = 3) -> bytes:
+            res = subprocess.run(
+                ["zstd", f"-{int(level)}", "-q", "-c"],
+                input=data,
+                capture_output=True,
+                check=True,
+            )
+            return res.stdout
+
+        def _cli_decompress(data: bytes) -> bytes:
+            res = subprocess.run(
+                ["zstd", "-d", "-q", "-c"],
+                input=data,
+                capture_output=True,
+                check=True,
+            )
+            return res.stdout
+
+        shim.compress = _cli_compress  # type: ignore[attr-defined]
+        shim.decompress = _cli_decompress  # type: ignore[attr-defined]
+        zstd_mod = shim
+
+    if zstd_mod is None:
+        return
+
+    bp_pkg = sys.modules.get("backports")
+    if bp_pkg is None:
+        try:
+            bp_pkg = importlib.import_module("backports")
+        except ImportError:
+            bp_pkg = types.ModuleType("backports")
+            bp_pkg.__path__ = []  # type: ignore[attr-defined]
+            sys.modules["backports"] = bp_pkg
+    setattr(bp_pkg, "zstd", zstd_mod)
+    sys.modules["backports.zstd"] = zstd_mod
 
 
 def _patch_port_modules() -> tuple[Any, Any]:

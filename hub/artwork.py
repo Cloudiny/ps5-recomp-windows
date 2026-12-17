@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 from PIL import Image, ImageEnhance, ImageFilter, UnidentifiedImageError
 
 from hub import data_home, urlopen_tls
+from hub.bc7_dds import PS5_HOME_DDS_SIZE, encode_image_to_bc7_dds
 from hub.catalog import set_custom_cover
 
 if TYPE_CHECKING:
@@ -389,12 +390,56 @@ def generate_unified_artwork(
     return written
 
 
+def generate_ps5_dds_artwork(
+    cover_path: Path | str,
+    out_dir: Path | str,
+    options: CoverFrameOptions | None = None,
+    *,
+    size: tuple[int, int] = PS5_HOME_DDS_SIZE,
+    also_mirror_sce_sys: Path | str | None = None,
+) -> dict[str, Path]:
+    """Generate native PS5 Home Screen 4K ``pic0.dds`` and ``pic1.dds`` (``DXGI_FORMAT_BC7_UNORM``).
+
+    SceShellUI ignores ``pic0.png`` and ``pic1.png`` for the full-screen Home hero background,
+    so we compose a crisp 4K ``Cover (Fill Crop)`` frame, encode ``pic0.dds`` once, copy it to
+    ``pic1.dds``, and remove any stale ``pic0.png`` / ``pic1.png`` from the target folder(s).
+    """
+    base = options or CoverFrameOptions()
+    ps5_opts = CoverFrameOptions(
+        fit_mode="cover",
+        zoom=base.zoom,
+        offset_x=base.offset_x,
+        offset_y=base.offset_y,
+    )
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    src_rgba = _load_cover_rgba(cover_path)
+    hero_frame = _compose_frame(src_rgba, size, options=ps5_opts, icon_boost=False)
+
+    pic0_dds = encode_image_to_bc7_dds(hero_frame, target_dir / "pic0.dds")
+    pic1_dds = target_dir / "pic1.dds"
+    _copy_atomic(pic0_dds, pic1_dds)
+    for stale_png in ("pic0.png", "pic1.png"):
+        (target_dir / stale_png).unlink(missing_ok=True)
+
+    written = {"pic0.dds": pic0_dds, "pic1.dds": pic1_dds}
+    if also_mirror_sce_sys is not None:
+        mirror_dir = Path(also_mirror_sce_sys)
+        if mirror_dir.is_dir():
+            for fname, src_file in written.items():
+                _copy_atomic(src_file, mirror_dir / fname)
+            for stale_png in ("pic0.png", "pic1.png"):
+                (mirror_dir / stale_png).unlink(missing_ok=True)
+    return written
+
+
 def apply_port_cover(
     port_id: str,
     cover_path: Path | str,
     options: CoverFrameOptions | None = None,
     *,
     also_mirror_sce_sys: Path | str | None = None,
+    generate_dds: bool = False,
 ) -> dict[str, Path]:
     """Generate staged PS5 artwork (Cover / Fill Crop) and Hub 2:3 card (Contain / Blurred Backdrop)."""
     base = options or CoverFrameOptions()
@@ -410,7 +455,7 @@ def apply_port_cover(
         offset_x=base.offset_x,
         offset_y=base.offset_y,
     )
-    return generate_unified_artwork(
+    written = generate_unified_artwork(
         port_id=port_id,
         cover_image=cover_path,
         options=ps5_opts,
@@ -418,6 +463,51 @@ def apply_port_cover(
         out_dir=staged_artwork_dir(port_id),
         also_mirror_sce_sys=also_mirror_sce_sys,
         update_hub_cover=True,
+    )
+    if generate_dds:
+        dds_written = generate_ps5_dds_artwork(
+            cover_path,
+            staged_artwork_dir(port_id),
+            options=ps5_opts,
+            also_mirror_sce_sys=also_mirror_sce_sys,
+        )
+        written.pop("pic0.png", None)
+        written.pop("pic1.png", None)
+        written.update(dds_written)
+    return written
+
+
+def ensure_port_dds_artwork(
+    port_id: str,
+    cover_path: Path | str | None = None,
+    options: CoverFrameOptions | None = None,
+    *,
+    also_mirror_sce_sys: Path | str | None = None,
+) -> dict[str, Path]:
+    """Ensure staged ``icon0.png`` + 4K BC7 ``pic0.dds`` / ``pic1.dds`` exist for PS5 FTP deploy."""
+    art_dir = staged_artwork_dir(port_id)
+    src: Path | None = None
+    if cover_path is not None and Path(cover_path).is_file():
+        src = Path(cover_path)
+    elif source_cover_path(port_id) is not None:
+        src = source_cover_path(port_id)
+    elif (art_dir / "pic0.png").is_file():
+        src = art_dir / "pic0.png"
+    elif (art_dir / "icon0.png").is_file():
+        src = art_dir / "icon0.png"
+
+    if src is not None:
+        return apply_port_cover(
+            port_id,
+            src,
+            options=options,
+            also_mirror_sce_sys=also_mirror_sce_sys,
+            generate_dds=True,
+        )
+    if (art_dir / "pic0.dds").is_file() and (art_dir / "pic1.dds").is_file():
+        return {"pic0.dds": art_dir / "pic0.dds", "pic1.dds": art_dir / "pic1.dds"}
+    raise FileNotFoundError(
+        "No cover image selected or staged yet. Choose a cover image or fetch an image URL first."
     )
 
 

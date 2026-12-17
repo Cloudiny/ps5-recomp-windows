@@ -39,7 +39,7 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_version_and_abi() -> None:
-    assert hub.__version__ == "0.3.4"
+    assert hub.__version__ == "0.3.5"
     assert hub.RUNTIME_ABI_VERSION == 2
 
 
@@ -420,3 +420,72 @@ def test_fetch_cover_from_url_downloads_validates_and_rejects_bad_schemes(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_bc7_dds_header_and_encoders_match(tmp_path: Path) -> None:
+    import struct
+
+    from hub.bc7_dds import (
+        DDS_TOTAL_HEADER_SIZE,
+        DXGI_FORMAT_BC7_UNORM,
+        PS5_HOME_DDS_BYTES,
+        PS5_HOME_DDS_SIZE,
+        _encode_bc7_mode6_python,
+        build_dds_bc7_header,
+        encode_rgba_to_bc7_dds,
+    )
+
+    hdr = build_dds_bc7_header(*PS5_HOME_DDS_SIZE)
+    assert len(hdr) == DDS_TOTAL_HEADER_SIZE == 148
+    assert hdr[:4] == b"DDS "
+    assert hdr[84:88] == b"DX10"
+    assert struct.unpack_from("<I", hdr, 12)[0] == 2160
+    assert struct.unpack_from("<I", hdr, 16)[0] == 3840
+    assert struct.unpack_from("<I", hdr, 128)[0] == DXGI_FORMAT_BC7_UNORM
+    assert PS5_HOME_DDS_BYTES == 8_294_548
+
+    # Verify native C encoder and pure-Python encoder produce byte-identical output on 16x12 RGBA
+    w, h = 16, 12
+    im = Image.new("RGBA", (w, h))
+    for y in range(h):
+        for x in range(w):
+            im.putpixel((x, y), (x * 15, y * 20, (x + y) * 9, 255))
+    rgba = im.tobytes()
+
+    py_bytes = _encode_bc7_mode6_python(rgba, w, h)
+    expected_len = DDS_TOTAL_HEADER_SIZE + (w // 4) * (h // 4) * 16
+    assert len(py_bytes) == expected_len
+
+    out_dds = encode_rgba_to_bc7_dds(rgba, w, h, tmp_path / "sample.dds")
+    assert out_dds.read_bytes() == py_bytes
+
+
+def test_ensure_port_dds_artwork_generates_4k_bc7_and_cleans_stale_pngs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    from hub.artwork import ensure_port_dds_artwork
+    from hub.bc7_dds import PS5_HOME_DDS_BYTES
+
+    src = _make_rgba_test_cover(tmp_path / "totk_cover.png")
+    sce_sys = tmp_path / "title_dir" / "sce_sys"
+    sce_sys.mkdir(parents=True)
+    # Seed stale PNGs to ensure DDS generation deletes them
+    (sce_sys / "pic0.png").write_bytes(b"stale")
+    (sce_sys / "pic1.png").write_bytes(b"stale")
+
+    written = ensure_port_dds_artwork("totk", cover_path=src, also_mirror_sce_sys=sce_sys)
+    staged = staged_artwork_dir("totk")
+
+    assert (staged / "icon0.png").is_file()
+    assert (staged / "pic0.dds").is_file()
+    assert (staged / "pic1.dds").is_file()
+    assert (staged / "pic0.dds").stat().st_size == PS5_HOME_DDS_BYTES
+    assert (staged / "pic1.dds").stat().st_size == PS5_HOME_DDS_BYTES
+    assert not (staged / "pic0.png").exists()
+    assert not (staged / "pic1.png").exists()
+    assert (sce_sys / "pic0.dds").stat().st_size == PS5_HOME_DDS_BYTES
+    assert (sce_sys / "pic1.dds").stat().st_size == PS5_HOME_DDS_BYTES
+    assert not (sce_sys / "pic0.png").exists()
+    assert not (sce_sys / "pic1.png").exists()
+    assert "pic0.dds" in written and "pic1.dds" in written
