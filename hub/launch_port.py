@@ -116,8 +116,9 @@ def patch_port_backend(extracted: ExtractedAppImage, *, bridge_linux_path: str) 
     def _validate(path: str | Path, *, allowed_distro: str = DISTRO) -> None:
         return orig_validate(path, allowed_distro=DISTRO)
 
-    def _ensure_distro(progress=None) -> str:
-        ensure_shared_sdk(progress)
+    def _ensure_distro(emit=None) -> str:
+        # Ports pass a one-argument message callback (emit(msg)); the hub's progress is (pct, msg).
+        ensure_shared_sdk((lambda _pct, msg: emit(msg)) if emit else None)
         return DISTRO
 
     def _invoke(action: str, options: dict[str, Any], progress=None, cancel_file: Path | None = None) -> Any:
