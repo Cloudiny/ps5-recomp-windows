@@ -199,6 +199,12 @@ def classify_build_stage(pct: int, message: str) -> int:
         for tok in ("[appimage]", "[sdk]", "[wsl]", "appimage", "wsl2", "ps5-kit", "readiness", "engine")
     ):
         return 0
+    # Compiler/lifter lines (e.g. "[12/45] CC .../nvn_shaders.cpp") belong to Build (2),
+    # never Shaders (3) even if the C/C++ filename contains "shader".
+    if re.match(r"^\[\d+/\d+\]\s+(?:cc|cxx|ar|link|as)\b", lower) or any(
+        tok in lower for tok in ("[gen]", "[lift]", "[lifted]", "[runtime]", "[link]", "lifting ")
+    ):
+        return 2
     if any(tok in lower for tok in ("shader", "spirv", "spir-v", "pretranslat")):
         return 3
     if any(tok in lower for tok in ("ffpkg", "sce_sys", "artwork", "bc7", ".dds")) or (
@@ -263,6 +269,7 @@ class BuildProgressTracker:
         self._archives_ok = 0
         self._lifted_seen = False
         self._eboot_done = False
+        self._ninja_frac = 0.0
 
     def _observe_build_detail(self, lower: str) -> None:
         m = re.search(r"\[lift\]\s+(?:lifting|cached)\s+([a-z0-9_]+)", lower)
@@ -272,6 +279,11 @@ class BuildProgressTracker:
             self._lifted_seen = True
         if lower.startswith("[ok]") and "tus (built=" in lower:
             self._archives_ok += 1
+        nm = re.match(r"^\[(\d+)/(\d+)\]\s+(?:cc|cxx|ar|link|as)\b", lower)
+        if nm:
+            cur, tot = int(nm.group(1)), int(nm.group(2))
+            if tot > 0:
+                self._ninja_frac = max(self._ninja_frac, min(1.0, cur / float(tot)))
         if "eboot" in lower and ("built" in lower or "signed" in lower):
             self._eboot_done = True
 
@@ -280,7 +292,7 @@ class BuildProgressTracker:
             return 1.0
         total = max(1, len(self._lift_modules))
         lift = 1.0 if self._lifted_seen else len(self._lift_modules) / float(total + 1)
-        compile_frac = min(1.0, self._archives_ok / float(total))
+        compile_frac = max(min(1.0, self._archives_ok / float(total)), self._ninja_frac)
         return min(1.0, 0.35 * lift + 0.65 * compile_frac)
 
     def update(self, builder_pct: int, message: str) -> int:
