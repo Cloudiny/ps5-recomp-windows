@@ -83,11 +83,13 @@ from hub.ps5_ftp import (
     PS5ConnectionConfig,
     RemoteLogFile,
     STORAGE_ROOT_LABELS,
+    UninstallSummary,
     delete_remote_mod,
     deploy_appmeta,
     deploy_ffpkg,
     deploy_title,
     detect_installed_title,
+    uninstall_title,
     export_saves,
     import_saves,
     list_remote_mods,
@@ -477,6 +479,18 @@ class GameWorkspaceWidget(QWidget):
         self._detect_ps5_btn = QPushButton("Detect on PS5", page)
         self._detect_ps5_btn.clicked.connect(self._detect_ps5_title)
         ps5_row.addWidget(self._detect_ps5_btn)
+        self._uninstall_ps5_btn = QPushButton("Uninstall from PS5...", page)
+        self._uninstall_ps5_btn.setToolTip(
+            "Cleanly remove this game's files or .ffpkg from PS5 over FTP without touching your save games."
+        )
+        self._uninstall_ps5_btn.setStyleSheet(
+            "QPushButton { background: rgba(127, 29, 29, 150); color: #fecaca; "
+            "border: 1px solid rgba(248, 113, 113, 130); border-radius: 8px; padding: 6px 12px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(185, 28, 28, 200); border-color: rgba(252, 165, 165, 200); }"
+            "QPushButton:disabled { background: rgba(40, 44, 58, 120); color: #64748b; border-color: rgba(255,255,255,20); }"
+        )
+        self._uninstall_ps5_btn.clicked.connect(self._confirm_and_uninstall_ps5_title)
+        ps5_row.addWidget(self._uninstall_ps5_btn)
         lay.addLayout(ps5_row)
 
         self._progress_bar = SixStageProgressBar(page)
@@ -1210,6 +1224,72 @@ class GameWorkspaceWidget(QWidget):
             return
         self._ps5_status_badge.setText(
             f"PS5 Status: Installed ({st.mode}) on {st.storage_root} · saves={'yes' if st.has_saves else 'no'}"
+        )
+
+    def _confirm_and_uninstall_ps5_title(self) -> None:
+        if self._port is None or self.is_busy():
+            return
+        if not self._ps5_cfg.host:
+            self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
+            return
+        port = self._port
+        slug = resolve_data_slug(port, self._port_config)
+        storage = self._ps5_cfg.storage_root or DEFAULT_STORAGE_ROOT
+
+        # Confirmation 1: explain exact scope + guarantee save safety
+        first = QMessageBox.question(
+            self,
+            f"Uninstall {port.name} from PS5",
+            f"This will remove {port.name} ({port.title_id}) from your PS5 ({self._ps5_cfg.host}) "
+            f"on {storage}:\n\n"
+            f"• {storage}/homebrew/{port.title_id}/ (loose files)\n"
+            f"• {storage}/homebrew/{port.title_id}.ffpkg (if installed)\n"
+            f"• Game data & caches inside {storage}/{slug}/\n\n"
+            "Your save games (saves/ and PS5 profile savedata) will NOT be touched.\n\n"
+            "Useful if you want to switch cleanly between .ffpkg and loose files.\n"
+            "Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if first != QMessageBox.StandardButton.Yes:
+            return
+
+        # Confirmation 2: explicit final warning with No as default
+        second = QMessageBox.warning(
+            self,
+            "Confirm PS5 Uninstall",
+            f"Final confirmation: permanently delete {port.name} ({port.title_id}) game files "
+            f"from {storage} on {self._ps5_cfg.host}?\n\n"
+            "Save games will remain untouched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if second != QMessageBox.StandardButton.Yes:
+            return
+
+        self._ps5_status_badge.setText(f"PS5 Status: Uninstalling {port.title_id} from {storage}...")
+        self._build_log.appendPlainText(f"[ps5] Uninstalling {port.title_id} ({slug}) from {storage} (save-safe)...")
+
+        def _on_done(summary: UninstallSummary) -> None:
+            saves_msg = " · saves preserved" if summary.preserved_paths else " · saves untouched"
+            self._ps5_status_badge.setText(
+                f"PS5 Status: Uninstalled {summary.title_id} ({summary.deleted_files} files removed{saves_msg})"
+            )
+            self._build_log.appendPlainText(
+                f"[ps5] Uninstall complete: {summary.deleted_files} files, {summary.deleted_dirs} dirs removed"
+                + (f"; preserved: {', '.join(summary.preserved_paths)}" if summary.preserved_paths else "")
+            )
+
+        self._run_task(
+            lambda cb: uninstall_title(
+                self._ps5_cfg,
+                port.title_id,
+                slug,
+                progress_cb=cb,
+                ftp_factory=self._ftp_factory,
+            ),
+            on_ok=_on_done,
+            on_err=lambda e: self._ps5_status_badge.setText(f"PS5 Uninstall Error: {e}"),
         )
 
     def _start_smart_deploy(self) -> None:

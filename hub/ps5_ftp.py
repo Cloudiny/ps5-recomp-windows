@@ -127,6 +127,19 @@ class DeploySummary:
     bytes_uploaded: int = 0
 
 
+@dataclass
+class UninstallSummary:
+    """Summary returned by save-safe PS5 title uninstall."""
+
+    title_id: str
+    data_slug: str
+    storage_root: str
+    deleted_files: int = 0
+    deleted_dirs: int = 0
+    removed_ffpkg: bool = False
+    preserved_paths: list[str] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class SaveProfileInfo:
     """Summary of one save profile directory on the PS5."""
@@ -1397,3 +1410,94 @@ def delete_remote_mod(
             ftp.rmd(mod_root)
             removed += 1
     return removed
+
+
+def _ftp_rmd(ftp: Any, remote_dir: str) -> bool:
+    """Remove an empty directory, tolerating PS5 ``226`` reply and ``550`` errors."""
+    try:
+        ftp.rmd(remote_dir)
+        return True
+    except ftplib.error_perm:
+        return False
+    except ftplib.error_reply as exc:
+        if str(exc).strip().startswith("226"):
+            return True
+        raise
+
+
+def uninstall_title(
+    cfg: PS5ConnectionConfig,
+    title_id: str,
+    data_slug: str,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> UninstallSummary:
+    """Remove a port's loose files, ``.ffpkg``, and data cache from PS5 while preserving saves.
+
+    Never touches ``saves/``, any entry starting with ``save``, or ``/user/home/*/savedata*``.
+    """
+    tid = title_id.strip().upper()
+    slug = data_slug.strip()
+    if not tid:
+        raise ValueError("title_id is required")
+
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        storage_root = _resolve_target_storage_root(ftp, cfg)
+        summary = UninstallSummary(title_id=tid, data_slug=slug, storage_root=storage_root)
+
+        def _rm_tree_save_safe(path: str, *, remove_root: bool) -> bool:
+            if _is_protected_save_target(path, storage_roots=SUPPORTED_STORAGE_ROOTS, title_id=tid, data_slug=slug):
+                summary.preserved_paths.append(path)
+                return False
+            entries = _ftp_list_entries(ftp, path)
+            kept_any = False
+            for name, is_dir, _size in entries:
+                if "/" in name or "\\" in name or name in (".", ".."):
+                    continue
+                child = f"{path.rstrip('/')}/{name}"
+                if name.lower().startswith("save") or _is_protected_save_target(
+                    child, storage_roots=SUPPORTED_STORAGE_ROOTS, title_id=tid, data_slug=slug
+                ):
+                    summary.preserved_paths.append(child)
+                    kept_any = True
+                    continue
+                safe_child = _validate_remote_path(child, title_id=tid, data_slug=slug, write=True)
+                if is_dir:
+                    if not _rm_tree_save_safe(safe_child, remove_root=True):
+                        kept_any = True
+                else:
+                    if progress_cb is not None:
+                        progress_cb(f"delete {safe_child}")
+                    if _ftp_delete(ftp, safe_child):
+                        summary.deleted_files += 1
+            if remove_root and not kept_any:
+                if _ftp_rmd(ftp, path):
+                    summary.deleted_dirs += 1
+                return True
+            return not kept_any
+
+        # 1. Remove loose homebrew title directory
+        title_root = _validate_remote_path(f"{storage_root}/homebrew/{tid}", title_id=tid, data_slug=slug, write=True)
+        if progress_cb is not None:
+            progress_cb(f"Removing {title_root}...")
+        _rm_tree_save_safe(title_root, remove_root=True)
+
+        # 2. Remove .ffpkg package if present
+        ffpkg_path = _validate_remote_path(
+            f"{storage_root}/homebrew/{tid}.ffpkg", title_id=tid, data_slug=slug, write=True
+        )
+        if _ftp_delete(ftp, ffpkg_path):
+            summary.deleted_files += 1
+            summary.removed_ffpkg = True
+            if progress_cb is not None:
+                progress_cb(f"Removed {ffpkg_path}")
+
+        # 3. Clean non-save files/dirs in <storage>/<data_slug>/ (always keeping saves/)
+        if slug:
+            data_root = _validate_remote_path(f"{storage_root}/{slug}", title_id=tid, data_slug=slug, write=True)
+            if progress_cb is not None:
+                progress_cb(f"Cleaning {data_root} (preserving saves/)...")
+            _rm_tree_save_safe(data_root, remove_root=False)
+
+    return summary

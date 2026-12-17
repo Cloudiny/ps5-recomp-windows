@@ -1146,3 +1146,89 @@ def test_list_remote_mods_detects_mods_when_ps5_pwd_resolves_data_symlink_to_use
     cfg = PS5ConnectionConfig(host="192.168.1.50", port=2121, storage_root="/data")
     mods = list_remote_mods(cfg, "totk-ps5", ftp_factory=_PS5SymlinkFTP)
     assert [m["name"] for m in mods] == ["maliketh_s_black_blade", "serfrost_s_defogger_native"]
+
+
+def test_uninstall_title_removes_game_and_ffpkg_while_preserving_saves() -> None:
+    import ftplib
+    from hub.ps5_ftp import uninstall_title
+
+    tree: dict[str, set[str]] = {
+        "/mnt/ext1": {"homebrew", "fefw-ps5"},
+        "/mnt/ext1/homebrew": {"PPSA99206", "PPSA99206.ffpkg"},
+        "/mnt/ext1/homebrew/PPSA99206": {"eboot.bin", "sce_sys"},
+        "/mnt/ext1/homebrew/PPSA99206/sce_sys": {"param.json"},
+        "/mnt/ext1/fefw-ps5": {"game", "saves", "fefw.ini"},
+        "/mnt/ext1/fefw-ps5/game": {"fefw.nup"},
+        "/mnt/ext1/fefw-ps5/saves": {"slot0.sav"},
+    }
+    dirs = {
+        "/mnt/ext1",
+        "/mnt/ext1/homebrew",
+        "/mnt/ext1/homebrew/PPSA99206",
+        "/mnt/ext1/homebrew/PPSA99206/sce_sys",
+        "/mnt/ext1/fefw-ps5",
+        "/mnt/ext1/fefw-ps5/game",
+        "/mnt/ext1/fefw-ps5/saves",
+    }
+
+    class _UninstallFakeFTP:
+        def __init__(self) -> None:
+            self.cwd_path = "/"
+
+        def connect(self, host: str, port: int = 21, timeout: float = 20.0) -> str:
+            return "220 ready"
+
+        def login(self, user: str = "anonymous", passwd: str = "") -> str:
+            return "230 ok"
+
+        def set_pasv(self, val: bool) -> None:
+            return None
+
+        def pwd(self) -> str:
+            return self.cwd_path
+
+        def cwd(self, path: str) -> str:
+            if path in dirs:
+                self.cwd_path = path
+                return "250 OK"
+            raise ftplib.error_perm("550 Not found")
+
+        def retrlines(self, cmd: str, cb) -> str:
+            for name in sorted(tree.get(self.cwd_path, set())):
+                full = f"{self.cwd_path.rstrip('/')}/{name}"
+                prefix = "drwxrwxrwx" if full in dirs else "-rw-rw-rw-"
+                cb(f"{prefix} 1 0 0 123 Dec 16 12:00 {name}")
+            return "226 OK"
+
+        def delete(self, path: str) -> str:
+            parent, name = path.rsplit("/", 1)
+            if name not in tree.get(parent, set()):
+                raise ftplib.error_perm("550 Not found")
+            tree[parent].remove(name)
+            # Simulate real PS5 ftpsrv replying 226 instead of 250!
+            raise ftplib.error_reply("226 File deleted")
+
+        def rmd(self, path: str) -> str:
+            if path not in dirs or tree.get(path):
+                raise ftplib.error_perm("550 Not empty")
+            dirs.remove(path)
+            tree.pop(path, None)
+            parent, name = path.rsplit("/", 1)
+            tree.get(parent, set()).discard(name)
+            return "250 OK"
+
+        def quit(self) -> str:
+            return "221 Bye"
+
+        def close(self) -> None:
+            return None
+
+    cfg = PS5ConnectionConfig(host="10.0.0.195", port=2121, storage_root="/mnt/ext1")
+    summary = uninstall_title(cfg, "PPSA99206", "fefw-ps5", ftp_factory=_UninstallFakeFTP)
+    assert summary.removed_ffpkg is True
+    assert summary.deleted_files == 5  # eboot.bin, param.json, PPSA99206.ffpkg, fefw.nup, fefw.ini
+    assert "/mnt/ext1/homebrew/PPSA99206" not in dirs
+    assert "PPSA99206.ffpkg" not in tree["/mnt/ext1/homebrew"]
+    assert "/mnt/ext1/fefw-ps5/saves" in summary.preserved_paths
+    assert "slot0.sav" in tree["/mnt/ext1/fefw-ps5/saves"]
+    assert tree["/mnt/ext1/fefw-ps5"] == {"saves"}
