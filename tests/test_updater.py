@@ -89,7 +89,7 @@ def _write_core_zip(
 
 
 def test_version_abi_and_dynamic_user_agents() -> None:
-    assert hub.__version__ == "0.3.5"
+    assert hub.__version__ == "0.3.6"
     assert hub.RUNTIME_ABI_VERSION == 2
     assert f"PS5RecompHub/{hub.__version__}" in catalog.USER_AGENT
     assert f"PS5RecompHub/{hub.__version__}" in wsl_runtime.USER_AGENT
@@ -943,7 +943,7 @@ def test_v0_2_x_install_upgrades_cleanly_to_v0_3_0_core_update_zip(tmp_path: Pat
     from hub.updater import apply_windows_core_update
     from scripts.make_windows_hub import build_core_update_zip
 
-    core_zip = build_core_update_zip(tmp_path / "PS5RecompHub-v0.3.5-windows-core-update.zip")
+    core_zip = build_core_update_zip(tmp_path / "PS5RecompHub-v0.3.6-windows-core-update.zip")
     assert core_zip.is_file()
 
     expected_new_modules = {
@@ -959,7 +959,7 @@ def test_v0_2_x_install_upgrades_cleanly_to_v0_3_0_core_update_zip(tmp_path: Pat
         names = set(zf.namelist())
         assert "manifest.json" in names
         manifest_in_zip = json.loads(zf.read("manifest.json").decode("utf-8"))
-        assert manifest_in_zip["version"] == "0.3.5"
+        assert manifest_in_zip["version"] == "0.3.6"
         assert manifest_in_zip["min_runtime_abi"] == 2
         assert expected_new_modules.issubset(names)
         assert not any("wsl-rootfs.tar" in n for n in names)
@@ -973,11 +973,11 @@ def test_v0_2_x_install_upgrades_cleanly_to_v0_3_0_core_update_zip(tmp_path: Pat
     (install / "project" / ".core-update-staging-99999").mkdir(parents=True, exist_ok=True)
 
     applied_manifest = apply_windows_core_update(core_zip, install)
-    assert applied_manifest["version"] == "0.3.5"
+    assert applied_manifest["version"] == "0.3.6"
     assert applied_manifest["min_runtime_abi"] == 2
 
     upgraded_hub = install / "project" / "hub"
-    assert '0.3.5' in (upgraded_hub / "__init__.py").read_text(encoding="utf-8")
+    assert '0.3.6' in (upgraded_hub / "__init__.py").read_text(encoding="utf-8")
     assert not (upgraded_hub / "stale_old_module.py").exists()
     assert not (upgraded_hub / "__pycache__").exists()
     assert not (install / "project" / ".hub.old.99999").exists()

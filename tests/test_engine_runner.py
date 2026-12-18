@@ -1130,3 +1130,79 @@ def test_family_c_eboot_only_and_python_abi_site_packages(
             os.environ.pop("PYTHONPATH", None)
         else:
             os.environ["PYTHONPATH"] = orig_pp
+
+
+def test_resolve_extracted_updates_stale_cached_appimage_and_supports_offline_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EngineBuildWorker checks latest GitHub release even when an older AppImage is cached."""
+    import hub.engine_runner as er
+    from hub.catalog import PortEntry, ReleaseAsset
+    from hub.wsl_runtime import ExtractedAppImage
+
+    old_app = tmp_path / "ps5totkbuilder-v0.1.13-linux-x64.AppImage"
+    new_app = tmp_path / "ps5totkbuilder-v0.1.14-linux-x64.AppImage"
+    old_app.write_bytes(b"old")
+    new_app.write_bytes(b"new")
+
+    port = PortEntry(
+        id="totk",
+        title_id="PPSA99199",
+        name="TOTK",
+        series="",
+        repo="Cloudiny/totk-ps5-recomp",
+        status="playable",
+        resolution="",
+        fps="",
+        accent="#1a75ff",
+        accent2="#f5c542",
+    )
+
+    extracted_seen: list[Path] = []
+
+    def fake_extract(path: Path, **_kw):
+        extracted_seen.append(path)
+        return ExtractedAppImage(
+            cache_id=path.stem,
+            appimage_sha256="deadbeef",
+            slug="totk",
+            linux_project_root="/tmp/totk",
+            windows_project_root=tmp_path,
+            port_config={},
+        )
+
+    monkeypatch.setattr(er, "cached_appimage_for", lambda _pid: ("v0.1.13", old_app))
+    monkeypatch.setattr(er, "ensure_linux_ps5_kit", lambda **_kw: tmp_path)
+    monkeypatch.setattr(er, "extract_appimage_linux", fake_extract)
+    monkeypatch.setattr(er, "extract_appimage_windows", fake_extract)
+
+    # 1. Online: newer v0.1.14 release must replace stale cached v0.1.13
+    monkeypatch.setattr(
+        er,
+        "resolve_latest_appimage",
+        lambda _repo, **_kw: ReleaseAsset(
+            tag="v0.1.14",
+            name=new_app.name,
+            url="https://example.invalid/new.AppImage",
+            size=3,
+        ),
+    )
+    monkeypatch.setattr(er, "download_appimage", lambda _pid, _asset, **_kw: new_app)
+
+    worker = er.EngineBuildWorker(er.BuildRequest(port=port, action="build"))
+    worker._resolve_extracted()
+    assert extracted_seen[-1] == new_app
+
+    # 2. Offline / rate-limit: must cleanly fall back to cached v0.1.13
+    monkeypatch.setattr(
+        er,
+        "resolve_latest_appimage",
+        lambda _repo, **_kw: (_ for _ in ()).throw(OSError("network unreachable")),
+    )
+    worker._resolve_extracted()
+    assert extracted_seen[-1] == old_app
+
+    # 3. Offline with NO cached AppImage: must raise a clear RuntimeError
+    monkeypatch.setattr(er, "cached_appimage_for", lambda _pid: None)
+    with pytest.raises(RuntimeError, match="Cloudiny/totk-ps5-recomp"):
+        worker._resolve_extracted()

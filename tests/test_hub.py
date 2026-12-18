@@ -662,9 +662,13 @@ def test_carousel_editorial_strip_stars_and_video_controls(
 
 
 def test_tilt_card_3d_parallax_hit_testing_and_release_guard(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     from PyQt6.QtCore import QEvent, QPointF, QSize, Qt
     from PyQt6.QtGui import QMouseEvent
     from PyQt6.QtWidgets import QApplication

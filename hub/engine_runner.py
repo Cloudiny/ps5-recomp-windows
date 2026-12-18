@@ -711,18 +711,35 @@ class EngineBuildWorker(QThread):
             appimage = cand
         if appimage is None:
             cached = cached_appimage_for(port.id)
-            if cached is not None:
+            if port.repo:
+                self.progress.emit(3, f"[Engine] Checking latest release for {port.repo}...")
+                try:
+                    asset = resolve_latest_appimage(port.repo, timeout=6.0)
+                    if cached is not None and cached[0] != asset.tag:
+                        self.progress.emit(
+                            3,
+                            f"[Engine] Updating {port.id} engine {cached[0]} -> {asset.tag}...",
+                        )
+                    appimage = download_appimage(
+                        port.id,
+                        asset,
+                        progress_cb=lambda p, m: self.progress.emit(max(2, min(4, 2 + int(p) // 50)), m),
+                    )
+                except Exception as net_exc:
+                    if cached is not None:
+                        self.progress.emit(
+                            3,
+                            f"[Engine] Offline fallback: using cached {cached[1].name} ({cached[0]})",
+                        )
+                        appimage = cached[1]
+                    else:
+                        raise RuntimeError(
+                            f"Could not fetch latest .AppImage from github.com/{port.repo}: {net_exc}"
+                        ) from net_exc
+            elif cached is not None:
                 appimage = cached[1]
             else:
-                if not port.repo:
-                    raise RuntimeError(f"Port {port.id} has no GitHub repository configured.")
-                self.progress.emit(3, f"[Engine] Resolving latest {port.id} AppImage...")
-                asset = resolve_latest_appimage(port.repo)
-                appimage = download_appimage(
-                    port.id,
-                    asset,
-                    progress_cb=lambda p, m: self.progress.emit(max(2, min(4, 2 + int(p) // 50)), m),
-                )
+                raise RuntimeError(f"Port {port.id} has no GitHub repository configured.")
 
         if sys.platform == "win32":
             return extract_appimage_windows(
