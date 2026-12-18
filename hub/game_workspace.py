@@ -42,7 +42,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import GITHUB_PROFILE_URL, data_home, default_output_root, hub_root, is_ephemeral_mount_path
+from hub import GITHUB_PROFILE_URL, SUPPORT_URL, data_home, default_output_root, hub_root, is_ephemeral_mount_path
 from hub.artwork import (
     CoverFrameOptions,
     apply_port_cover,
@@ -234,6 +234,15 @@ class GameWorkspaceWidget(QWidget):
         )
         self._ws_github_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GITHUB_PROFILE_URL)))
         footer_row.addWidget(self._ws_github_btn)
+        self._ws_coffee_btn = QPushButton("Buy Me a Coffee ↗", self)
+        self._ws_coffee_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ws_coffee_btn.setToolTip(SUPPORT_URL)
+        self._ws_coffee_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #ffdd00; border: none; font-size: 11.5px; font-weight: 700; padding: 0; }"
+            "QPushButton:hover { color: #fff176; text-decoration: underline; }"
+        )
+        self._ws_coffee_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(SUPPORT_URL)))
+        footer_row.addWidget(self._ws_coffee_btn)
         root.addLayout(footer_row)
 
         self._tab_bar.tab_changed.connect(self._on_tab_changed)

@@ -62,7 +62,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import APP_NAME, APP_TITLE, DISTRO, GITHUB_PROFILE_URL, HUB_URL, __version__, data_home, hub_root
+from hub import APP_NAME, APP_TITLE, DISTRO, GITHUB_PROFILE_URL, HUB_URL, SUPPORT_URL, __version__, data_home, hub_root
 from hub.catalog import (
     PortEntry,
     cached_appimage_for,
@@ -2110,6 +2110,16 @@ class PS5RecompHubWindow(QMainWindow):
         )
         self._site_btn.clicked.connect(lambda: webbrowser.open(GITHUB_PROFILE_URL))
         bottom.addWidget(self._site_btn)
+
+        self._coffee_btn = QPushButton("Buy Me a Coffee ↗")
+        self._coffee_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._coffee_btn.setToolTip(SUPPORT_URL)
+        self._coffee_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #ffdd00; border: none; font-size: 11.5px; font-weight: 700; }"
+            "QPushButton:hover { color: #fff176; text-decoration: underline; }"
+        )
+        self._coffee_btn.clicked.connect(lambda: webbrowser.open(SUPPORT_URL))
+        bottom.addWidget(self._coffee_btn)
 
         root.addLayout(bottom)
 

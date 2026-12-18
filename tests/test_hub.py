@@ -1019,6 +1019,8 @@ def test_home_workspace_switching_conditional_mods_and_live_cover_sync(
         assert "cloudiny" not in gui.STRINGS["eyebrow"].lower()
         assert "Developed by Cloudiny" in win._credit_lbl.text()
         assert "GitHub" in win._site_btn.text()
+        assert "Buy Me a Coffee" in win._coffee_btn.text()
+        assert "Buy Me a Coffee" in win._workspace._ws_coffee_btn.text()
         assert not hasattr(win, "_hint_bar")
 
         assert win._root_stack.currentIndex() == 0

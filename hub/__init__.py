@@ -17,6 +17,7 @@ APP_TITLE = "PS5 Recomp Hub"
 GITHUB_OWNER = "Cloudiny"
 GITHUB_REPO = "Cloudiny/ps5-recomp-windows"
 GITHUB_PROFILE_URL = "https://github.com/Cloudiny"
+SUPPORT_URL = "https://buymeacoffee.com/Cloudiny"
 CATALOG_URL = "https://cloudiny.github.io/data/ports.json"
 HUB_URL = "https://cloudiny.github.io"
 
