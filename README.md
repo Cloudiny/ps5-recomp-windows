@@ -10,6 +10,15 @@
 
 ---
 
+> [!TIP]
+> ### 💙 Enjoying PS5RecompHub?
+>
+> If you've gotten some enjoyment out of this project, voluntary tips are always appreciated. Every bit helps support ongoing open-source PS5 homebrew and porting work — thank you!
+>
+> [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/Cloudiny)
+
+---
+
 ## What's New & Full Feature Set (`v0.3.0`)
 
 ### Unified Per-Game Workspace (No Per-Port GUI Required)
