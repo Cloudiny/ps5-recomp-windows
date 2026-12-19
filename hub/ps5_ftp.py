@@ -594,7 +594,7 @@ def _is_always_upload(rel_posix: str) -> bool:
 
 def _is_fast_update_file(rel_posix: str) -> bool:
     name = posixpath.basename(rel_posix)
-    if rel_posix == "eboot.bin" or name == "libc.prx":
+    if rel_posix == "eboot.bin" or name == "libc.prx" or name == "ent_table.bin":
         return True
     if rel_posix.startswith("sce_sys/"):
         return True
@@ -724,7 +724,8 @@ def deploy_title(
     all_files = sorted(
         p
         for p in local_root.rglob("*")
-        if p.is_file() and not any(seg.startswith(".work") for seg in p.relative_to(local_root).parts)
+        if p.is_file()
+        and not any(seg.startswith((".work", "_work")) for seg in p.relative_to(local_root).parts)
     )
     if not all_files:
         raise ValueError(f"No files found in title directory: {local_root}")
@@ -769,8 +770,9 @@ def deploy_title(
                 else:
                     planned.append((local_file, rel, remote_path))
 
-        # Family C (e.g. TOTK) writes game data, shader-cache & *.ini into a sibling
+        # Family C / modern headless ports write game data, shader-cache & *.ini into a sibling
         # ``data_<data_slug_underscored>/`` directory beside ``<TITLE_ID>/``.
+        sibling_has_shaders = False
         if data_root:
             sibling_data_dir = local_root.parent / f"data_{slug.replace('-', '_')}"
             if sibling_data_dir.is_dir():
@@ -778,11 +780,13 @@ def deploy_title(
                     if not sf.is_file():
                         continue
                     rel_parts = sf.relative_to(sibling_data_dir).parts
-                    if any(seg.startswith(".work") for seg in rel_parts):
+                    if any(seg.startswith((".work", "_work")) for seg in rel_parts):
                         continue
                     if rel_parts and rel_parts[0].lower().startswith("save"):
                         continue
                     rel = sf.relative_to(sibling_data_dir).as_posix()
+                    if "shader" in rel.lower() or rel.lower().endswith(".pack"):
+                        sibling_has_shaders = True
                     remote_path = _validate_remote_path(
                         f"{data_root}/{rel}",
                         title_id=title_id,
@@ -790,6 +794,27 @@ def deploy_title(
                         write=True,
                     )
                     planned.append((sf, rel, remote_path))
+
+            # Legacy ports (e.g. orbitals v0.2.8, dkb) may write ``shader_cache/`` or
+            # ``shader-cache/`` as a sibling directory beside ``<TITLE_ID>/``.
+            if not sibling_has_shaders and not any(
+                rel.startswith(("shader_cache/", "shader-cache/")) for _, rel, _ in planned
+            ):
+                for sc_name in ("shader_cache", "shader-cache"):
+                    sibling_sc = local_root.parent / sc_name
+                    if not sibling_sc.is_dir():
+                        continue
+                    for sf in sorted(sibling_sc.rglob("*")):
+                        if not sf.is_file():
+                            continue
+                        rel = f"{sc_name}/{sf.relative_to(sibling_sc).as_posix()}"
+                        remote_path = _validate_remote_path(
+                            f"{data_root}/{rel}",
+                            title_id=title_id,
+                            data_slug=slug,
+                            write=True,
+                        )
+                        planned.append((sf, rel, remote_path))
 
         summary = DeploySummary(
             title_id=title_id,

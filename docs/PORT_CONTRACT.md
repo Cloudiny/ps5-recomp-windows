@@ -81,10 +81,11 @@ Capability flags may alternatively be nested under `"capabilities": { "framegen"
    `builder/wsl_entry.py` receives a JSON options dictionary containing `title_dir`, `game_dir` / `game_input`, `shader_cache_dir`, `storage_root` (`"/data"` or `"/mnt/ext1"`), `res`, `hz`, `frame_gen`, `fps_hud`, `fps_hud_pos`, `include_prompts`, `include_shaders`, `eboot_only`, and `pack_ffpkg` / `out_ffpkg`. Engines should read fields via `options.get(...)` rather than strict keyword unpacking so newly added Hub options remain backwards-compatible.
 3. **Fast `eboot.bin` Updates (`eboot_only=True`):**
    When `options.get("eboot_only")` is `True` (or `--eboot-only` for CLI-style engines), the engine compiles and signs `eboot.bin` (+ `.ini` and `sce_sys`) from `exefs/` only, skipping RomFS packing/copying, shader pre-translation, and `.ffpkg` packaging.
-4. **PS5 Output Directory Layout (`title_dir`):**
-   - `eboot.bin`, `sce_module/*`, `sce_sys/{param.json, icon0.png, pic0.dds, pic1.dds}` are deployed by the Hub to `<storage_root>/homebrew/<TITLE_ID>/` (with `<slug>_data_root.txt` written automatically, `sce_sys` artwork mirrored to `/user/appmeta/<TITLE_ID>/`, and `param.json` uploaded strictly last).
-   - `game/*`, `shader_cache/*`, and top-level `*.ini` files are deployed to `<storage_root>/<data_slug>/`.
-   - Intermediate build caches live in `.work-<TITLE_ID>/` beside `title_dir` and are never uploaded to the console.
+4. **PS5 Output Directory Layout (`title_dir`) — Mandatory Complete Loose-Files Output:**
+   - Every port in Loose Files mode (`pack_ffpkg=False`, `eboot_only=False`) **MUST** produce a complete, ready-to-deploy output without requiring manual assembly by the user:
+     - `title_dir/` (`<TITLE_ID>/`): `eboot.bin`, `sce_module/*`, `sce_sys/{param.json, icon0.png, pic0.dds, pic1.dds}` -> Hub deploys these to `<storage_root>/homebrew/<TITLE_ID>/` (writing `<slug>_data_root.txt`, mirroring `sce_sys` artwork to `/user/appmeta/<TITLE_ID>/`, and uploading `param.json` strictly last).
+     - Game data (`game/*` / `romfs/` / `romfs.bin` / `.nup` / `exefs/`), precompiled `shader_cache/*` (`*.pack`), button prompt patches, and `*.ini`: staged either inside `title_dir/` or in a sibling **`data_<data_slug_underscored>/`** folder beside `title_dir/` (e.g. `data_orbitals_ps5/`, `data_totk_ps5/`, `data_dkb_ps5/`) -> Hub deploys all of it automatically to `<storage_root>/<data_slug>/`. Never emit an `eboot.bin`-only 700 MB folder on a full loose build.
+     - Intermediate build/compile caches **MUST** live in `.work`, `.work-<TITLE_ID>`, `_work`, or `_work-<TITLE_ID>` so `PS5RecompHub` keeps them on fast WSL2 `ext4` and never syncs them to Windows or uploads them to PS5.
 5. **Save Data Protection:**
    Engines and deployment routines must never modify or delete `<storage_root>/<data_slug>/saves/` or `/user/home/*/savedata*`.
 6. **Automatic Release Resolution:**

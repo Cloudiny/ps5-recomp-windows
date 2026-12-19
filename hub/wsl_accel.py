@@ -50,7 +50,16 @@ OUTPUT_FLAGS: tuple[str, ...] = ("--out",)
 DUMP_FLAGS: tuple[str, ...] = ("--exefs", "--romfs")
 STAGE_STATE_NAME = ".hub-stage.json"
 MAX_OTHER_STAGES = 1  # keep the current port's stage + 1 most recently used other port
-SYNC_EXCLUDES: tuple[str, ...] = (".work-*", ".build-session.json", "*.hubsync-part", STAGE_STATE_NAME)
+SYNC_EXCLUDES: tuple[str, ...] = (
+    ".work",
+    ".work-*",
+    "_work",
+    "_work-*",
+    ".build-session.json",
+    ".orbitals-build-session.json",
+    "*.hubsync-part",
+    STAGE_STATE_NAME,
+)
 
 Emit = Callable[[int, str], None]
 CancelCheck = Callable[[], bool]
