@@ -682,6 +682,22 @@ def move_wsl_distro(
     report(10, f"Moving the build engine to {target}...")
     _wsl("--terminate", distro, timeout=120)  # again, right before the move (a probe may have woken it)
     moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600, timeout_msg=slow_msg)
+    detail = "\n".join(p for p in (decode_wsl(moved.stdout), decode_wsl(moved.stderr)) if p)
+    if moved.returncode != 0 and (
+        "ERROR_SHARING_VIOLATION" in detail or "being used by another process" in detail.lower()
+    ):
+        # Hyper-V / wslservice can keep ext4.vhdx open briefly after --terminate; shut down
+        # the WSL2 lightweight VM and retry the move once the handle is released.
+        for attempt in range(2):
+            report(10, f"Waiting for WSL2 to release ext4.vhdx (retry {attempt + 1}/2)...")
+            _wsl("--terminate", distro, timeout=120)
+            if attempt == 1:
+                _wsl("--shutdown", timeout=120)
+            time.sleep(3.0)
+            moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600, timeout_msg=slow_msg)
+            if moved.returncode == 0:
+                break
+            detail = "\n".join(p for p in (decode_wsl(moved.stdout), decode_wsl(moved.stderr)) if p)
     if moved.returncode == 0:
         report(90, "Verifying the build engine at its new location...")
         if not _verify_engine(distro):
@@ -689,7 +705,6 @@ def move_wsl_distro(
         report(100, f"Build engine moved to {target}.")
         return target
 
-    detail = "\n".join(p for p in (decode_wsl(moved.stdout), decode_wsl(moved.stderr)) if p)
     if not _MOVE_UNSUPPORTED_RE.search(detail):
         raise RuntimeError(f"Moving the build engine failed (rc={moved.returncode}): {detail}")
 
