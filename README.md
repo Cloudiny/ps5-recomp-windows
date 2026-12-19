@@ -85,15 +85,15 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
    ```
    *(Reboot if Windows prompts.)*
 2. **Already on `v0.2.x` / `v0.3.x`?** Just open `PS5RecompHub.exe` and click the top-left **`↑ Update`** badge — it applies the tiny `~400 KB` core update automatically while keeping your `PS5RecompHub-v2` engine and caches intact.
-3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.0-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) and double-click **`PS5RecompHub.exe`**.
+3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.1-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) and double-click **`PS5RecompHub.exe`**.
 4. Configure your PS5 IP/port/SSD via the top-right **`PS5`** badge, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
 
 ### Linux (x86_64)
-1. Download **`PS5RecompHub-v0.4.0-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
+1. Download **`PS5RecompHub-v0.4.1-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
 2. Make it executable and launch:
    ```bash
-   chmod +x PS5RecompHub-v0.4.0-linux-x64.AppImage
-   ./PS5RecompHub-v0.4.0-linux-x64.AppImage
+   chmod +x PS5RecompHub-v0.4.1-linux-x64.AppImage
+   ./PS5RecompHub-v0.4.1-linux-x64.AppImage
    ```
 3. On first build (or via the top-right **`Linux · Install ps5-kit`** badge), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit).
 4. Future Hub updates install in 1 click directly from the top-left version badge.
@@ -127,7 +127,7 @@ python3 scripts/make_windows_hub.py \
   --rootfs-sha256 build/wsl-rootfs.tar.sha256 \
   --package-manifest /path/to/wsl-rootfs-packages.txt \
   --sdk-archive /path/to/ps5-kit-v1.tar.zst \
-  --out out/PS5RecompHub-v0.4.0-windows-x64.zip
+  --out out/PS5RecompHub-v0.4.1-windows-x64.zip
 ```
 
 ---

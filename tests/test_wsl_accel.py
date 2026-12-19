@@ -647,6 +647,22 @@ def test_staging_evicts_least_recently_used_other_ports(fake_mnt: Path) -> None:
     assert any("kept .work compile cache" in m for m in lines)
 
 
+def test_sync_tree_excludes_extracted_dumps_sibling_dir(tmp_path: Path) -> None:
+    """PR #8: extracted-dumps staged beside <TITLE_ID>-vulkan must never be synced back to Windows."""
+    stage = tmp_path / "stage"
+    dest = tmp_path / "win_out"
+    _mk(stage / "PPSA99206-vulkan" / "eboot.bin", b"EBOOT")
+    _mk(stage / "PPSA99206-vulkan" / "game" / "fefw.nup", b"NUP")
+    _mk(stage / "extracted-dumps" / "romfs" / "tiny_0001.bin", b"TINY1")
+    _mk(stage / "extracted-dumps" / "romfs" / "tiny_0002.bin", b"TINY2")
+
+    summary = wsl_accel.sync_tree(stage, dest, label="F:\\out", emit=lambda p, m: None)
+    assert summary.copied == 2
+    assert (dest / "PPSA99206-vulkan" / "eboot.bin").is_file()
+    assert (dest / "PPSA99206-vulkan" / "game" / "fefw.nup").is_file()
+    assert not (dest / "extracted-dumps").exists()
+
+
 def test_dump_cache_is_not_used_for_ffpkg(fake_mnt: Path) -> None:
     _mk(fake_mnt / "f" / "dump" / "exefs" / "main", b"M")
     lines: list[str] = []
