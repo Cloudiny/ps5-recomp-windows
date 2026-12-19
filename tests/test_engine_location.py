@@ -124,3 +124,31 @@ def test_main_window_engine_location_menu_windows_only(monkeypatch: pytest.Monke
         assert "Build Engine Location..." in texts
     finally:
         win2.close()
+
+
+def test_run_wsl_move_with_progress_emits_live_percentage_and_speed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import time
+    from hub import wsl_runtime as wrt
+
+    def slow_wsl(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        time.sleep(0.18)
+        return subprocess.CompletedProcess(args=["wsl"], returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(wrt, "_wsl", slow_wsl)
+    updates: list[tuple[int, str]] = []
+    res = wrt._run_wsl_move_with_progress(
+        "PS5RecompHub-v2",
+        Path("G:/PS5RecompHub-Engine"),
+        10 * GIB,
+        lambda pct, msg: updates.append((pct, msg)),
+        "timeout",
+        poll_interval=0.05,
+        sample_write_bps=lambda _drive: 2 * GIB,
+    )
+    assert res.returncode == 0
+    assert len(updates) >= 2
+    assert any(pct > 10 for pct, _ in updates)
+    assert any("MB/s" in msg for _, msg in updates)
