@@ -124,6 +124,11 @@ python3 scripts/make_windows_hub.py \
 
 ---
 
-## License
+## License, Forking & Attribution
 
-GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE](NOTICE). No copyrighted game files, covers, ROMs, keys, or proprietary Sony SDK files are included.
+Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). No copyrighted game files, covers, ROMs, keys, or proprietary Sony SDK files are included.
+
+**Forking / Adapting this project:** You are welcome to fork, modify, or adapt `PS5RecompHub`, provided you comply with **GPLv3 (Sections 4, 5, and 7(b))**:
+- **Preserve original author credits & copyright notices** (`Cloudiny` / `https://github.com/Cloudiny/ps5-recomp-windows`) in the source tree, `NOTICE`, `README.md`, and visible UI attributions — do not strip or replace original credits.
+- **Release derivative works under GPL-3.0-or-later** with full source code made available.
+- **Clearly state your modifications** and do not misrepresent an unofficial fork as an official Cloudiny release.
