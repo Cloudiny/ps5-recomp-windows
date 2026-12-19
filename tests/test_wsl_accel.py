@@ -633,10 +633,18 @@ def test_staging_evicts_least_recently_used_other_ports(fake_mnt: Path) -> None:
     base = wsl_accel.CACHE_ROOT / "staging"
     for name, used in (("old-a", 1.0), ("recent-b", 2.0)):
         wsl_accel.save_stage_state(base / name, {"real_root": "/x", "mode": "staged", "last_used": used})
+    # Also verify a port with a nested .work compile cache keeps its .work/ while bulky outputs are pruned
+    _mk(base / "dkb-cached" / "PPSA99200-vulkan" / ".work" / "build" / "chunk_000.o", b"OBJ")
+    _mk(base / "dkb-cached" / "PPSA99200-vulkan" / "game" / "romfs.bin", b"BULK")
+    wsl_accel.save_stage_state(base / "dkb-cached", {"real_root": "/x", "mode": "staged", "last_used": 1.5})
+
     lines: list[str] = []
     assert _accel(_build_payload("F:\\out"), lines).plan is not None
-    assert sorted(p.name for p in base.iterdir()) == ["fefw", "recent-b"]
+    assert sorted(p.name for p in base.iterdir()) == ["dkb-cached", "fefw", "recent-b"]
+    assert (base / "dkb-cached" / "PPSA99200-vulkan" / ".work" / "build" / "chunk_000.o").is_file()
+    assert not (base / "dkb-cached" / "PPSA99200-vulkan" / "game" / "romfs.bin").exists()
     assert any(m.startswith("[staging] Evicted staged build cache for old-a") for m in lines)
+    assert any("kept .work compile cache" in m for m in lines)
 
 
 def test_dump_cache_is_not_used_for_ffpkg(fake_mnt: Path) -> None:

@@ -49,7 +49,8 @@ OUTPUT_KEYS: tuple[str, ...] = ("title_dir", "shader_cache_dir", "shaders_dir", 
 OUTPUT_FLAGS: tuple[str, ...] = ("--out",)
 DUMP_FLAGS: tuple[str, ...] = ("--exefs", "--romfs")
 STAGE_STATE_NAME = ".hub-stage.json"
-MAX_OTHER_STAGES = 1  # keep the current port's stage + 1 most recently used other port
+MAX_OTHER_STAGES = 12  # keep compile caches (.work*) across all ports; prune bulky synced payloads on older ports
+MAX_FULL_OTHER_STAGES = 1  # keep full synced output payload for only 1 other port; prune non-.work files on older ones
 SYNC_EXCLUDES: tuple[str, ...] = (
     ".work",
     ".work-*",
@@ -389,25 +390,61 @@ def mark_direct_build(slug: str) -> None:
         save_stage_state(stage_root, state)
 
 
+def _is_work_cache_name(name: str) -> bool:
+    return (
+        name == ".work"
+        or name.startswith(".work-")
+        or name == "_work"
+        or name.startswith("_work-")
+    )
+
+
+def _dir_has_work_cache(root: Path) -> bool:
+    if not root.is_dir():
+        return False
+    for dirpath, dirnames, _ in os.walk(root):
+        if any(_is_work_cache_name(d) for d in dirnames):
+            return True
+    return False
+
+
 def _clear_stage(stage_root: Path) -> None:
-    """Remove everything in the stage except ``.work-*`` caches and the state file."""
-    for child in stage_root.iterdir():
-        if child.name.startswith(".work-") or child.name == STAGE_STATE_NAME:
+    """Remove bulky staged outputs while preserving all ``.work*`` / ``_work*`` compile caches (top-level & nested)."""
+    if not stage_root.is_dir():
+        return
+    for child in list(stage_root.iterdir()):
+        if _is_work_cache_name(child.name) or child.name == STAGE_STATE_NAME:
             continue
         if child.is_dir() and not child.is_symlink():
-            shutil.rmtree(child)
+            if _dir_has_work_cache(child):
+                _clear_stage(child)
+                try:
+                    if not any(child.iterdir()):
+                        child.rmdir()
+                except OSError:
+                    pass
+            else:
+                shutil.rmtree(child, ignore_errors=True)
         else:
-            child.unlink()
+            child.unlink(missing_ok=True)
 
 
 def _stage_has_output(stage_root: Path) -> bool:
     if not stage_root.is_dir():
         return False
-    return any(not c.name.startswith(".work-") and c.name != STAGE_STATE_NAME for c in stage_root.iterdir())
+    for child in stage_root.iterdir():
+        if _is_work_cache_name(child.name) or child.name == STAGE_STATE_NAME:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            if _stage_has_output(child):
+                return True
+        else:
+            return True
+    return False
 
 
 def _evict_old_stages(current: Path, emit: Emit) -> None:
-    """Keep the current port's stage plus the most recently used other one."""
+    """Keep compile caches (.work*) across all ports while pruning bulky synced outputs from older ports."""
     base = current.parent
     if not base.is_dir():
         return
@@ -420,6 +457,18 @@ def _evict_old_stages(current: Path, emit: Emit) -> None:
             return 0.0
 
     others = sorted((d for d in base.iterdir() if d.is_dir() and d != current), key=last_used, reverse=True)
+    # 1) For ports beyond the single most recent other port, prune bulky already-synced payloads
+    #    (romfs/data_*/shader_cache/.ffpkg) while preserving .work* Ninja/lifted compile caches so
+    #    Fast Updates stay ~30-60s instead of recompiling all lifted C chunks from scratch.
+    for d in others[MAX_FULL_OTHER_STAGES:MAX_OTHER_STAGES]:
+        if _dir_has_work_cache(d):
+            if _stage_has_output(d):
+                _clear_stage(d)
+                emit(9, f"[staging] Pruned synced outputs for {d.name} (kept .work compile cache for Fast Updates).")
+        else:
+            emit(9, f"[staging] Evicted staged build cache for {d.name} (keeping the most recent ports only).")
+            shutil.rmtree(d, ignore_errors=True)
+    # 2) Evict entire stages beyond MAX_OTHER_STAGES.
     for d in others[MAX_OTHER_STAGES:]:
         emit(9, f"[staging] Evicted staged build cache for {d.name} (keeping the most recent ports only).")
         shutil.rmtree(d, ignore_errors=True)

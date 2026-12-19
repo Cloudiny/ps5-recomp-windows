@@ -299,8 +299,8 @@ class PortUpdatesProbeThread(QThread):
         cached_map = prefs.get("port_updates_cache") if isinstance(prefs.get("port_updates_cache"), dict) else {}
         cached_ts = float(prefs.get("port_updates_cache_ts") or 0.0)
         now = _time.time()
-        # Use cached GitHub release metadata for 15 minutes unless forced (avoids 60 req/hr API limit).
-        if not self._force and cached_map and (now - cached_ts) < 900.0:
+        # Use cached GitHub release metadata for 2 minutes unless forced (releases.atom has no 60/hr limit).
+        if not self._force and cached_map and (now - cached_ts) < 120.0:
             refreshed: dict[str, dict[str, str]] = {}
             for port in self._ports:
                 item = cached_map.get(port.id)
