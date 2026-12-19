@@ -56,6 +56,7 @@ SYNC_EXCLUDES: tuple[str, ...] = (
     ".work-*",
     "_work",
     "_work-*",
+    "extracted-dumps",
     ".build-session.json",
     ".orbitals-build-session.json",
     "*.hubsync-part",
