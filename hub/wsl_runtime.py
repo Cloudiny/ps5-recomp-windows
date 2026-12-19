@@ -625,6 +625,88 @@ def _verify_engine(distro: str) -> bool:
     return proc.returncode == 0 and decode_wsl(proc.stdout).strip() == MARKER
 
 
+def _sample_drive_write_bps(drive_letter: str) -> int:
+    """Return current disk write bytes/sec for *drive_letter* (e.g. ``'G:'``) via locale-neutral CIM."""
+    if not _is_windows() or not drive_letter:
+        return 0
+    drive = drive_letter.rstrip("\\/")
+    if len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
+        return 0
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfDisk_LogicalDisk -Filter \"Name='{drive}'\").DiskWriteBytesPersec",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
+            if val.isdigit():
+                return int(val)
+    except Exception:
+        pass
+    return 0
+
+
+def _run_wsl_move_with_progress(
+    distro: str,
+    target: Path,
+    vhdx_size: int,
+    report: Callable[[int, str], None],
+    slow_msg: str,
+    *,
+    poll_interval: float = 2.0,
+    sample_write_bps: Callable[[str], int] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``wsl --manage <distro> --move <target>`` while emitting live progress updates (10% -> 89%)."""
+    import threading
+
+    stop_evt = threading.Event()
+    sampler = sample_write_bps or _sample_drive_write_bps
+    drive = target.drive or (str(target)[:2] if len(str(target)) >= 2 and str(target)[1] == ":" else "")
+    t0 = time.monotonic()
+
+    def _poll() -> None:
+        written = 0.0
+        last_t = t0
+        while not stop_evt.wait(poll_interval):
+            now = time.monotonic()
+            dt = max(0.1, now - last_t)
+            last_t = now
+            elapsed = int(now - t0)
+            em, es = divmod(elapsed, 60)
+            elapsed_str = f"{em}m {es:02d}s" if em else f"{es}s"
+            bps = sampler(drive) if drive else 0
+            if bps > 0 and vhdx_size > 0:
+                written = min(float(vhdx_size), written + bps * dt)
+                frac = min(0.99, written / float(vhdx_size))
+                pct = 10 + int(frac * 79)
+                mb_s = bps / (1024**2)
+                report(
+                    pct,
+                    f"Moving the build engine to {target}... "
+                    f"{written / 1024**3:.1f} / {vhdx_size / 1024**3:.1f} GB ({mb_s:.0f} MB/s · {elapsed_str})",
+                )
+            else:
+                pct = 10 + int(min(79, (written / float(vhdx_size)) * 79)) if (vhdx_size > 0 and written > 0) else 10
+                report(pct, f"Moving the build engine to {target}... ({elapsed_str})")
+
+    thr = threading.Thread(target=_poll, name="wsl-move-progress", daemon=True)
+    thr.start()
+    try:
+        return _wsl("--manage", distro, "--move", target, timeout=4 * 3600, timeout_msg=slow_msg)
+    finally:
+        stop_evt.set()
+        thr.join(timeout=3.0)
+
+
 def move_wsl_distro(
     target_dir: Path | str,
     progress_cb: ProgressCb | None = None,
@@ -681,7 +763,7 @@ def move_wsl_distro(
     )
     report(10, f"Moving the build engine to {target}...")
     _wsl("--terminate", distro, timeout=120)  # again, right before the move (a probe may have woken it)
-    moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600, timeout_msg=slow_msg)
+    moved = _run_wsl_move_with_progress(distro, target, vhdx_size, report, slow_msg)
     detail = "\n".join(p for p in (decode_wsl(moved.stdout), decode_wsl(moved.stderr)) if p)
     if moved.returncode != 0 and (
         "ERROR_SHARING_VIOLATION" in detail or "being used by another process" in detail.lower()
@@ -694,7 +776,7 @@ def move_wsl_distro(
             if attempt == 1:
                 _wsl("--shutdown", timeout=120)
             time.sleep(3.0)
-            moved = _wsl("--manage", distro, "--move", target, timeout=4 * 3600, timeout_msg=slow_msg)
+            moved = _run_wsl_move_with_progress(distro, target, vhdx_size, report, slow_msg)
             if moved.returncode == 0:
                 break
             detail = "\n".join(p for p in (decode_wsl(moved.stdout), decode_wsl(moved.stderr)) if p)
