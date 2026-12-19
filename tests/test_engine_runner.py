@@ -1206,3 +1206,89 @@ def test_resolve_extracted_updates_stale_cached_appimage_and_supports_offline_fa
     monkeypatch.setattr(er, "cached_appimage_for", lambda _pid: None)
     with pytest.raises(RuntimeError, match="Cloudiny/totk-ps5-recomp"):
         worker._resolve_extracted()
+
+
+def test_orbitals_family_b_forwards_eboot_only_and_varkw_bridge(tmp_path, monkeypatch):
+    import types
+    import hub.engine_runner as er
+
+    port = PortEntry(
+        id="orbitals",
+        title_id="PPSA99201",
+        name="Orbitals",
+        series="",
+        repo="Cloudiny/orb-ps5-recomp",
+        status="playable",
+        resolution="1080p / 1440p",
+        fps="30 FPS / 60 FG2X",
+        accent="#8b5cf6",
+        accent2="#06b6d4",
+        data_slug="orbitals-ps5",
+        has_gui=False,
+        supports_framegen=True,
+        supports_fps_hud=False,
+        supports_hud_position=False,
+    )
+    req = BuildRequest(
+        port=port,
+        action="build",
+        out_root=tmp_path / "out",
+        game_path=tmp_path / "game",
+        eboot_only=True,
+        storage_root="/mnt/ext1",
+        res="2560x1440",
+        hz=30,
+        frame_gen="2x",
+    )
+    opts = er.normalize_port_options(req, {"family": "B"})
+    assert opts["eboot_only"] is True
+    assert opts["storage_root"] == "/mnt/ext1"
+    assert opts["resolution"] == "1440"
+    assert "fps_hud" not in opts
+    assert "fps_hud_pos" not in opts
+    assert "frame_gen" not in opts
+
+    # Now test wsl_entry_bridge.run_hub_entry with both **kwargs (v0.3.0+) and fixed kwargs (<v0.3.0)
+    monkeypatch.chdir(tmp_path)
+    captured: list[dict[str, Any]] = []
+
+    def fake_builder_setup(has_varkw: bool):
+        builder_mod = types.ModuleType("builder")
+        builder_mod.PORT_SLUG = "orbitals"
+        builder_mod.TITLE_ID = "PPSA99201"
+        cli_mod = types.ModuleType("builder.cli")
+        if has_varkw:
+            def run_full_build(*, game_input=None, title_dir=None, **_ignored):
+                return title_dir
+        else:
+            def run_full_build(*, game_input=None, title_dir=None):
+                return title_dir
+        cli_mod.run_full_build = run_full_build
+        wsl_backend_mod = types.ModuleType("builder.wsl_backend")
+        wsl_backend_mod.PROGRESS = "__PROG__"
+        wsl_backend_mod.RESULT = "__RES__"
+        wsl_entry_mod = types.ModuleType("builder.wsl_entry")
+        wsl_entry_mod.dispatch = lambda action, opt: captured.append(dict(opt)) or {"ok": True}
+        monkeypatch.setitem(sys.modules, "builder", builder_mod)
+        monkeypatch.setitem(sys.modules, "builder.cli", cli_mod)
+        monkeypatch.setitem(sys.modules, "builder.wsl_backend", wsl_backend_mod)
+        monkeypatch.setitem(sys.modules, "builder.wsl_entry", wsl_entry_mod)
+        monkeypatch.setattr(
+            wsl_entry_bridge,
+            "_patch_port_modules_hub",
+            lambda **_kw: (builder_mod, wsl_backend_mod, wsl_entry_mod),
+        )
+
+    fake_builder_setup(True)
+    rc = wsl_entry_bridge.run_hub_entry("build", dict(opts), native_linux=True)
+    assert rc == 0
+    assert captured[-1]["eboot_only"] is True
+    assert captured[-1]["storage_root"] == "/mnt/ext1"
+    assert captured[-1]["out_ffpkg"] == str(tmp_path / "out" / "PPSA99201.ffpkg")
+
+    fake_builder_setup(False)
+    rc2 = wsl_entry_bridge.run_hub_entry("build", dict(opts), native_linux=True)
+    assert rc2 == 0
+    assert "eboot_only" not in captured[-1]
+    assert "storage_root" not in captured[-1]
+    assert "out_ffpkg" not in captured[-1]

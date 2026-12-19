@@ -39,7 +39,7 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_version_and_abi() -> None:
-    assert hub.__version__ == "0.3.7"
+    assert hub.__version__ == "0.4.0"
     assert hub.RUNTIME_ABI_VERSION == 2
 
 
@@ -130,11 +130,11 @@ def test_atomic_prefs_helpers_roundtrip_and_concurrency(
     assert catalog.get_port_paths("fefw")["dump_path"] == "/dumps/fefw"
     assert catalog.get_port_paths("fefw")["out_root"] == "/out/fefw-v2"
 
-    assert catalog.get_start_fullscreen() is False
-    catalog.set_start_fullscreen(True)
     assert catalog.get_start_fullscreen() is True
     catalog.set_start_fullscreen(False)
     assert catalog.get_start_fullscreen() is False
+    catalog.set_start_fullscreen(True)
+    assert catalog.get_start_fullscreen() is True
 
     # Concurrent updates across sibling ports must not clobber each other
     errors: list[BaseException] = []

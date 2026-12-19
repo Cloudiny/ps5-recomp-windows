@@ -31,6 +31,11 @@ from hub.catalog import (
     port_supports_fps_hud,
     port_supports_framegen,
     port_supports_hud_position,
+    resolve_default_fps_cap,
+    resolve_default_fps_hud,
+    resolve_default_framegen,
+    resolve_default_hud_pos,
+    resolve_default_resolution,
     resolve_latest_appimage,
 )
 from hub.ps5_ftp import (
@@ -176,6 +181,7 @@ class BuildRequest:
     jobs: int | None = None
     auto_deploy: bool = False
     fast_update: bool = False
+    use_contract_defaults: bool = False
     ps5_config: PS5ConnectionConfig | None = None
     extra_options: dict[str, Any] = field(default_factory=dict)
     appimage_path: Path | None = None
@@ -371,8 +377,23 @@ def normalize_port_options(
     if storage_root not in ("/data", "/mnt/ext1"):
         storage_root = "/data"
 
-    supports_fg = port_supports_framegen(request.port)
-    raw_fg = str(request.frame_gen or "off").strip().lower()
+    supports_fg = port_supports_framegen(request.port, port_config)
+    supports_hud = port_supports_fps_hud(request.port, port_config)
+    supports_hud_pos = port_supports_hud_position(request.port, port_config)
+
+    if request.use_contract_defaults:
+        eff_res = resolve_default_resolution(request.port, port_config)
+        eff_hz = resolve_default_fps_cap(request.port, port_config)
+        raw_fg = resolve_default_framegen(request.port, port_config)
+        eff_fps_hud = resolve_default_fps_hud(request.port, port_config)
+        norm_hud_pos = resolve_default_hud_pos(request.port, port_config)
+    else:
+        eff_res = str(request.res)
+        eff_hz = int(request.hz)
+        raw_fg = str(request.frame_gen or "off").strip().lower()
+        eff_fps_hud = bool(request.fps_hud)
+        norm_hud_pos = str(request.fps_hud_pos or "top_right").strip().lower().replace("-", "_")
+
     if not supports_fg:
         norm_fg = "off"
     elif raw_fg in ("2x", "on", "true", "1", "fsr3"):
@@ -380,18 +401,14 @@ def normalize_port_options(
     else:
         norm_fg = "off"
 
-    supports_hud = port_supports_fps_hud(request.port)
-    supports_hud_pos = port_supports_hud_position(request.port)
-    norm_hud_pos = str(request.fps_hud_pos or "top_right").strip().lower().replace("-", "_")
-
     if family == "B":
         # Orbitals rejects action="ffpkg", requires title_dir.name == "PPSA99201" even for "check",
         # unpacks **options directly into cli.run_full_build(), and reads game_input + shader_cache_dir.
         norm_action = "build" if action == "ffpkg" else action
         pack_ffpkg = bool(request.pack_ffpkg or action == "ffpkg")
         res_map = {"3840x2160": "2160", "2560x1440": "1440", "1920x1080": "1080", "1280x720": "720"}
-        orb_res = res_map.get(str(request.res).strip().lower(), "1080")
-        orb_fps = 30 if int(request.hz) <= 30 else 60
+        orb_res = res_map.get(str(eff_res).strip().lower(), "1080")
+        orb_fps = 30 if int(eff_hz) <= 30 else 60
         opts: dict[str, Any] = {
             "family": "B",
             "action": norm_action,
@@ -403,6 +420,8 @@ def normalize_port_options(
             "framegen": norm_fg != "off",
             "build_shaders": bool(request.include_shaders),
             "pack_ffpkg": pack_ffpkg,
+            "eboot_only": bool(request.eboot_only),
+            "storage_root": storage_root,
             "out_ffpkg": str(out_root / f"{title_id}.ffpkg"),
             "jobs": request.jobs,
         }
@@ -425,13 +444,13 @@ def normalize_port_options(
             cli_args.extend(
                 [
                     "--res",
-                    str(request.res),
+                    str(eff_res),
                     "--hz",
-                    str(int(request.hz)),
+                    str(int(eff_hz)),
                     "--frame-gen",
                     norm_fg,
                     "--fps-limit",
-                    str(request.fps_limit),
+                    str(eff_hz if request.use_contract_defaults else request.fps_limit),
                     "--scale",
                     str(request.scale),
                     "--lang",
@@ -471,8 +490,8 @@ def normalize_port_options(
             "game_input": game_str,
             "shader_cache_dir": shader_dir,
             "shaders_dir": shader_dir,
-            "res": str(request.res),
-            "hz": int(request.hz),
+            "res": str(eff_res),
+            "hz": int(eff_hz),
             "frame_gen": norm_fg,
             "include_shaders": bool(request.include_shaders),
             "include_prompts": bool(request.include_prompts),
@@ -485,9 +504,9 @@ def normalize_port_options(
             "jobs": request.jobs,
         }
         if supports_hud:
-            opts["fps_hud"] = bool(request.fps_hud)
+            opts["fps_hud"] = bool(eff_fps_hud)
         if supports_hud_pos:
-            opts["fps_hud_pos"] = norm_hud_pos if request.fps_hud else "off"
+            opts["fps_hud_pos"] = norm_hud_pos if eff_fps_hud else "off"
 
     if cover_str is not None:
         opts["cover_image"] = cover_str
@@ -764,6 +783,18 @@ class EngineBuildWorker(QThread):
             extracted = self._resolve_extracted()
             norm = normalize_port_options(self.request, extracted.port_config)
             action = str(norm["action"])
+            if action in ("build", "ffpkg"):
+                cfg_res = resolve_default_resolution(self.request.port, extracted.port_config) if self.request.use_contract_defaults else self.request.res
+                cfg_hz = resolve_default_fps_cap(self.request.port, extracted.port_config) if self.request.use_contract_defaults else self.request.hz
+                cfg_fg = (
+                    resolve_default_framegen(self.request.port, extracted.port_config)
+                    if self.request.use_contract_defaults
+                    else self.request.frame_gen
+                )
+                self.log_line.emit(
+                    f"[config] Port defaults: {cfg_res} · {cfg_hz} Hz · FrameGen={cfg_fg} "
+                    f"(adjustable anytime in the in-game PS5 menu)"
+                )
 
             cancel_tmp_dir = tempfile.TemporaryDirectory(prefix="ps5hub-cancel-")
             cancel_file = Path(cancel_tmp_dir.name) / "cancel.flag"
@@ -990,6 +1021,21 @@ class EngineBuildWorker(QThread):
                         progress_cb=lambda m: self.log_line.emit(f"[ftp] {m}"),
                     )
                 result_payload["deploy_summary"] = summary
+                try:
+                    from hub.catalog import cached_appimage_for
+                    from hub.ps5_ftp import write_ps5_installed_version
+                    from hub.updater import extract_tag_from_appimage_name
+
+                    cached = cached_appimage_for(self.request.port.id)
+                    dep_tag = (
+                        (extract_tag_from_appimage_name(cached[0]) if cached else None)
+                        or (cached[0] if cached else None)
+                    )
+                    if dep_tag:
+                        write_ps5_installed_version(ps5_cfg, self.request.port.title_id, dep_tag)
+                        result_payload["deployed_version"] = dep_tag
+                except Exception:
+                    pass
 
             self.progress.emit(100, "Complete")
             self.finished_ok.emit(result_payload)

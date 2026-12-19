@@ -916,7 +916,7 @@ def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
 
 
 def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_env: Path) -> None:
-    """FrameGen only appears on totk/dkb/orbitals; FPS HUD + Position only where supported."""
+    """Option A: graphics/HUD selectors stay hidden and auto-populate from each port's contract defaults."""
     _app()
     from hub.engine_runner import BuildRequest, normalize_port_options
     from hub.game_workspace import GameWorkspaceWidget
@@ -930,44 +930,58 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
         assert not hasattr(ws._tab_bar, "_l1_btn")
         assert not hasattr(ws._tab_bar, "_r1_btn")
 
-        # fefw: supports HUD position (top_right), does NOT support FrameGen
-        fefw = _catalog_port("fefw")
-        ws.set_port(fefw)
-        assert ws._fg_combo.isHidden() is True
-        assert ws._fg_lbl.isHidden() is True
-        assert ws._hud_check.isHidden() is False
-        assert ws._hud_pos_combo.isHidden() is False
-        assert ws._hud_pos_combo.currentData() == "top_right"
+        # All graphics/HUD selectors stay hidden while internal defaults follow each port contract
+        expected = {
+            "fefw": ("2560x1440", "60", "off", True, "top_right"),
+            "xc3n2": ("2560x1440", "60", "off", True, "bottom_left"),
+            "eow": ("2560x1440", "60", "off", True, "bottom_left"),
+            "hwai": ("1920x1080", "60", "fsr3", True, "top_left"),
+            "orbitals": ("2560x1440", "30", "fsr3", False, "top_left"),
+            "dkb": ("2560x1440", "30", "fsr3", True, "top_center"),
+            "totk": ("2560x1440", "60", "fsr3", True, "top_right"),
+            "bayo2": ("2560x1440", "60", "off", True, "top_right"),
+            "bayo3": ("2560x1440", "60", "off", True, "top_right"),
+        }
+        for pid, (res, hz, fg, hud_on, hud_pos) in expected.items():
+            ws.set_port(_catalog_port(pid))
+            assert ws._res_combo.isHidden() is True, pid
+            assert ws._fps_combo.isHidden() is True, pid
+            assert ws._fg_combo.isHidden() is True, pid
+            assert ws._fg_lbl.isHidden() is True, pid
+            assert ws._hud_group.isHidden() is True, pid
+            assert ws._contract_defaults_lbl.isHidden() is False, pid
+            assert ws._res_combo.currentText() == res, pid
+            assert ws._fps_combo.currentText() == hz, pid
+            assert ws._fg_combo.currentText() == fg, pid
+            assert ws._hud_check.isChecked() is hud_on, pid
+            assert ws._hud_pos_combo.currentData() == hud_pos, pid
+            assert res in ws._contract_defaults_lbl.text(), pid
 
-        # xc3n2: default HUD position is bottom_left, no FrameGen
-        xc3 = _catalog_port("xc3n2")
-        ws.set_port(xc3)
-        assert ws._fg_combo.isHidden() is True
-        assert ws._hud_pos_combo.isHidden() is False
-        assert ws._hud_pos_combo.currentData() == "bottom_left"
-
-        # eow: neither FrameGen nor HUD position
+        # Future port overrides via port_config.json take priority over catalog defaults
         eow = _catalog_port("eow")
-        ws.set_port(eow)
+        ws.set_port(
+            eow,
+            port_config={
+                "default_res": "3840x2160",
+                "default_fps_cap": 120,
+                "supports_framegen": True,
+                "default_framegen": "fsr3",
+                "supports_fps_hud": True,
+                "default_fps_hud": True,
+                "supports_hud_position": True,
+                "default_hud_pos": "top_left",
+            },
+        )
+        assert ws._res_combo.isHidden() is True
         assert ws._fg_combo.isHidden() is True
         assert ws._hud_group.isHidden() is True
-
-        # totk, dkb, orbitals: FrameGen visible with off/fsr3, HUD hidden
-        for fg_id in ("totk", "dkb", "orbitals"):
-            p = _catalog_port(fg_id)
-            ws.set_port(p)
-            assert ws._fg_combo.isHidden() is False, fg_id
-            items = [ws._fg_combo.itemText(i) for i in range(ws._fg_combo.count())]
-            assert items == ["off", "fsr3"]
-            assert ws._hud_group.isHidden() is True, fg_id
-
-        # Future port opt-in via port_config.json overrides
-        ws.set_port(eow, port_config={"supports_framegen": True, "supports_hud_position": True, "default_hud_pos": "top_left"})
-        assert ws._fg_combo.isHidden() is False
-        assert ws._hud_pos_combo.isHidden() is False
+        assert ws._res_combo.currentText() == "3840x2160"
+        assert ws._fps_combo.currentText() == "120"
+        assert ws._fg_combo.currentText() == "fsr3"
         assert ws._hud_pos_combo.currentData() == "top_left"
 
         # normalize_port_options() safety:
+        fefw = _catalog_port("fefw")
         # 1) fefw receives snake_case fps_hud_pos and forced frame_gen="off"
         fefw_opts = normalize_port_options(
             BuildRequest(port=fefw, res="2560x1440", hz=60, frame_gen="fsr3", fps_hud=True, fps_hud_pos="bottom-right")
@@ -976,22 +990,34 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
         assert fefw_opts["fps_hud"] is True
         assert fefw_opts["fps_hud_pos"] == "bottom_right"
 
-        # 2) eow omits fps_hud/fps_hud_pos and forces frame_gen="off"
-        eow_opts = normalize_port_options(BuildRequest(port=eow, frame_gen="fsr3", fps_hud=True, fps_hud_pos="top_left"))
+        # 2) port_config can disable fps_hud/fps_hud_pos and normalize_port_options respects it
+        eow_opts = normalize_port_options(
+            BuildRequest(port=eow, frame_gen="fsr3", fps_hud=True, fps_hud_pos="top_left"),
+            port_config={"supports_fps_hud": False, "supports_hud_position": False},
+        )
         assert eow_opts["frame_gen"] == "off"
         assert "fps_hud" not in eow_opts
         assert "fps_hud_pos" not in eow_opts
 
-        # 3) orbitals (Family B) maps resolution/ue_fps/framegen(bool)/build_shaders with no stray keys
+        # 3) orbitals (Family B) with use_contract_defaults=True gets 1440p + 30Hz + FSR3 automatically
         orb = _catalog_port("orbitals")
-        orb_opts = normalize_port_options(BuildRequest(port=orb, res="2560x1440", hz=60, frame_gen="fsr3", include_shaders=True))
+        orb_opts = normalize_port_options(BuildRequest(port=orb, use_contract_defaults=True, include_shaders=True))
         assert orb_opts["resolution"] == "1440"
-        assert orb_opts["ue_fps"] == 60
+        assert orb_opts["ue_fps"] == 30
         assert orb_opts["framegen"] is True
         assert orb_opts["build_shaders"] is True
         assert "fps_hud" not in orb_opts
         assert "fps_hud_pos" not in orb_opts
         assert "frame_gen" not in orb_opts
+
+        # 4) hwai with use_contract_defaults=True gets 1080p + 60Hz + FSR3 + top_left HUD
+        hwai = _catalog_port("hwai")
+        hwai_opts = normalize_port_options(BuildRequest(port=hwai, use_contract_defaults=True))
+        assert hwai_opts["res"] == "1920x1080"
+        assert hwai_opts["hz"] == 60
+        assert hwai_opts["frame_gen"] == "fsr3"
+        assert hwai_opts["fps_hud"] is True
+        assert hwai_opts["fps_hud_pos"] == "top_left"
     finally:
         ws.shutdown_workers()
         ws.close()

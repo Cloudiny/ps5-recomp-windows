@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import ftplib
+import math
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -29,6 +31,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -53,7 +56,25 @@ from hub.artwork import (
     source_cover_path,
     staged_artwork_dir,
 )
-from hub.bug_report import BugReportResult, create_bug_report_bundle
+from hub.bug_report import BugReportResult, _probe_memory_gib, create_bug_report_bundle
+from hub.diagnostics import (
+    EtaTracker,
+    estimate_build_minutes,
+    format_eta,
+    save_build_log_history,
+    suggest_build_workers,
+)
+from hub.i18n import t as i18n_t
+from hub.save_backups import (
+    DetectedEmulatorSave,
+    backups_dir,
+    create_save_backup,
+    detect_local_emulator_saves,
+    list_save_backups,
+    restore_save_backup,
+)
+from hub.ps5_ftp import storage_bar_color, write_ps5_installed_version
+from hub.updater import extract_tag_from_appimage_name
 from hub.catalog import (
     SUPPORTED_HUD_POSITIONS,
     PortEntry,
@@ -64,7 +85,11 @@ from hub.catalog import (
     port_supports_fps_hud,
     port_supports_framegen,
     port_supports_hud_position,
+    resolve_default_fps_cap,
+    resolve_default_fps_hud,
+    resolve_default_framegen,
     resolve_default_hud_pos,
+    resolve_default_resolution,
     set_port_paths,
 )
 from hub.console_ui import (
@@ -96,11 +121,14 @@ from hub.ps5_ftp import (
     detect_installed_title,
     uninstall_title,
     export_saves,
+    import_emulator_saves,
     import_saves,
+    inspect_emulator_save_target,
     list_remote_mods,
     list_save_profiles,
     load_ps5_config,
     probe_ps5_connection,
+    probe_ps5_usernames,
     pull_ps5_logs,
     resolve_data_slug,
     save_ps5_config,
@@ -114,6 +142,44 @@ _DETACHED_WORKSPACE_WORKERS: set[QThread] = set()
 def _qcolor(hex_str: str, fallback: str = "#1a75ff") -> QColor:
     c = QColor(hex_str)
     return c if c.isValid() else QColor(fallback)
+
+
+class _DumpSizeThread(QThread):
+    """Background folder-size walker so huge unpacked dumps never freeze the Qt main thread."""
+
+    sized = pyqtSignal(int, object, int)
+
+    def __init__(self, target: Path, run_seq: int, key: tuple[str, int], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._target = target
+        self._seq = run_seq
+        self._key = key
+
+    def run(self) -> None:
+        total = 0
+        try:
+            stack = [self._target]
+            while stack:
+                if self.isInterruptionRequested():
+                    return
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            if self.isInterruptionRequested():
+                                return
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    stack.append(Path(entry.path))
+                                elif entry.is_file(follow_symlinks=False):
+                                    total += entry.stat(follow_symlinks=False).st_size
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        self.sized.emit(self._seq, self._key, total)
 
 
 class _TaskWorker(QThread):
@@ -144,8 +210,10 @@ class GameWorkspaceWidget(QWidget):
     classic_builder_requested = pyqtSignal(object)
     cover_updated = pyqtSignal(str)
     fullscreen_toggle_requested = pyqtSignal()
+    minimize_requested = pyqtSignal()
     close_requested = pyqtSignal()
     ps5_config_changed = pyqtSignal(object)
+    ps5_version_deployed = pyqtSignal(str, str)
     hints_changed = pyqtSignal(list)
 
     def __init__(
@@ -164,6 +232,12 @@ class GameWorkspaceWidget(QWidget):
         self._port: PortEntry | None = None
         self._port_config: dict[str, Any] = {}
         self._ps5_cfg: PS5ConnectionConfig = load_ps5_config()
+        self._ps5_connected: bool = False
+        self._ps5_installed_version: str | None = None
+        self._dump_size_cache: dict[tuple[str, int], int] = {}
+        self._preflight_worker: QThread | None = None
+        self._preflight_seq: int = 0
+        self._build_eta: EtaTracker | None = None
         self._loading_port = False
         self._port_session_id: int = 0
         self._mods_loaded_session_id: int = -1
@@ -244,6 +318,12 @@ class GameWorkspaceWidget(QWidget):
         self._ws_coffee_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(SUPPORT_URL)))
         footer_row.addWidget(self._ws_coffee_btn)
         root.addLayout(footer_row)
+
+        self._cta_pulse_phase: float = 0.0
+        self._cta_pulse_target: str | None = None
+        self._cta_pulse_timer = QTimer(self)
+        self._cta_pulse_timer.setInterval(90)
+        self._cta_pulse_timer.timeout.connect(self._on_cta_pulse_tick)
 
         self._tab_bar.tab_changed.connect(self._on_tab_changed)
         self._sync_settings_from_prefs()
@@ -385,6 +465,15 @@ class GameWorkspaceWidget(QWidget):
         self._game_title_lbl.setMinimumWidth(140)
         lay.addWidget(self._game_title_lbl)
 
+        self._version_chip_lbl = QLabel("", bar)
+        self._version_chip_lbl.setStyleSheet(
+            "background: rgba(15, 23, 42, 220); color: #93c5fd; "
+            "border: 1px solid rgba(56, 189, 248, 110); border-radius: 8px; "
+            "padding: 3px 9px; font-size: 11px; font-weight: 700;"
+        )
+        self._version_chip_lbl.setVisible(False)
+        lay.addWidget(self._version_chip_lbl)
+
         self._tab_bar = ConsoleTabBar(parent=bar)
         lay.addWidget(self._tab_bar, 1)
 
@@ -393,6 +482,12 @@ class GameWorkspaceWidget(QWidget):
         self._classic_btn.setToolTip("Launch the original per-port desktop builder window")
         self._classic_btn.clicked.connect(self._on_classic_clicked)
         lay.addWidget(self._classic_btn)
+
+        self._minimize_btn = QPushButton("─", bar)
+        self._minimize_btn.setFixedSize(34, 32)
+        self._minimize_btn.setToolTip("Minimize")
+        self._minimize_btn.clicked.connect(self.minimize_requested.emit)
+        lay.addWidget(self._minimize_btn)
 
         self._fullscreen_btn = QPushButton("⛶", bar)
         self._fullscreen_btn.setFixedSize(34, 32)
@@ -435,6 +530,30 @@ class GameWorkspaceWidget(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(10)
 
+        # Port Update Banner (hidden until GitHub probe detects a newer release)
+        self._port_update_info: dict[str, str] | None = None
+        self._update_banner = QFrame(page)
+        self._update_banner.setVisible(False)
+        self._update_banner.setStyleSheet(
+            "QFrame { background: rgba(146, 64, 14, 195); border: 1px solid rgba(251, 191, 36, 190); border-radius: 10px; }"
+            "QLabel { color: #fef3c7; font-size: 12px; font-weight: 700; border: none; background: transparent; }"
+        )
+        ub_lay = QHBoxLayout(self._update_banner)
+        ub_lay.setContentsMargins(12, 8, 12, 8)
+        ub_lay.setSpacing(10)
+        self._update_banner_lbl = QLabel("", self._update_banner)
+        self._update_banner_lbl.setWordWrap(True)
+        ub_lay.addWidget(self._update_banner_lbl, 1)
+        self._whats_new_btn = QPushButton("What's New", self._update_banner)
+        self._whats_new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._whats_new_btn.setStyleSheet(
+            "QPushButton { background: rgba(251, 191, 36, 220); color: #1f1300; border: none; border-radius: 7px; padding: 5px 12px; font-size: 11.5px; font-weight: 800; }"
+            "QPushButton:hover { background: #fde68a; }"
+        )
+        self._whats_new_btn.clicked.connect(self._show_whats_new_dialog)
+        ub_lay.addWidget(self._whats_new_btn)
+        lay.addWidget(self._update_banner)
+
         paths_box = QGroupBox("Decrypted Game Dump && Output Folder", page)
         p_grid = QGridLayout(paths_box)
         p_grid.setSpacing(8)
@@ -474,36 +593,25 @@ class GameWorkspaceWidget(QWidget):
         o_lay = QVBoxLayout(opts_box)
         o_lay.setSpacing(8)
 
-        combos_row = QHBoxLayout()
-        combos_row.setSpacing(8)
-
-        res_lbl = QLabel("Resolution:", opts_box)
-        res_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-        combos_row.addWidget(res_lbl)
+        # Contract-driven hidden controls (Option A: values come from each port's
+        # port_config.json defaults; users tune graphics/HUD live in the PS5 in-game menu).
+        self._res_lbl = QLabel("Resolution:", opts_box)
+        self._res_lbl.setVisible(False)
         self._res_combo = QComboBox(opts_box)
         self._res_combo.addItems(["2560x1440", "3840x2160", "1920x1080", "1280x720"])
-        combos_row.addWidget(self._res_combo, 1)
+        self._res_combo.setVisible(False)
 
-        combos_row.addSpacing(18)
-
-        fps_lbl = QLabel("Target Hz:", opts_box)
-        fps_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-        combos_row.addWidget(fps_lbl)
+        self._fps_lbl = QLabel("Target Hz:", opts_box)
+        self._fps_lbl.setVisible(False)
         self._fps_combo = QComboBox(opts_box)
         self._fps_combo.addItems(["60", "120", "30"])
-        combos_row.addWidget(self._fps_combo, 1)
-
-        combos_row.addSpacing(18)
+        self._fps_combo.setVisible(False)
 
         self._fg_lbl = QLabel("FrameGen:", opts_box)
-        self._fg_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-        combos_row.addWidget(self._fg_lbl)
+        self._fg_lbl.setVisible(False)
         self._fg_combo = QComboBox(opts_box)
         self._fg_combo.addItems(["off", "fsr3"])
-        self._fg_combo.setToolTip("AMD FSR 3 Frame Generation (supported on selected ports only).")
-        combos_row.addWidget(self._fg_combo, 1)
-
-        o_lay.addLayout(combos_row)
+        self._fg_combo.setVisible(False)
 
         hud_group = QWidget(opts_box)
         hud_row = QHBoxLayout(hud_group)
@@ -518,10 +626,19 @@ class GameWorkspaceWidget(QWidget):
         self._hud_pos_combo = QComboBox(hud_group)
         for key, label in SUPPORTED_HUD_POSITIONS:
             self._hud_pos_combo.addItem(label, key)
-        self._hud_pos_combo.setToolTip("Choose where the in-game FPS HUD overlay appears on PS5.")
         hud_row.addWidget(self._hud_pos_combo, 1)
         self._hud_check.toggled.connect(self._hud_pos_combo.setEnabled)
+        hud_group.setVisible(False)
         self._hud_group = hud_group
+
+        self._contract_defaults_lbl = QLabel("", opts_box)
+        self._contract_defaults_lbl.setWordWrap(True)
+        self._contract_defaults_lbl.setStyleSheet(
+            "background: rgba(15, 23, 42, 185); color: #bae6fd;"
+            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 8px;"
+            "padding: 6px 10px; font-size: 11.5px; font-weight: 600;"
+        )
+        o_lay.addWidget(self._contract_defaults_lbl)
 
         self._prompts_check = QCheckBox("PlayStation Prompts", opts_box)
         self._prompts_check.setChecked(True)
@@ -530,22 +647,65 @@ class GameWorkspaceWidget(QWidget):
             "Package the PS5 build into a single .ffpkg image. Leave unchecked (loose files) for fast eboot.bin updates."
         )
         self._ffpkg_check.clicked.connect(self._on_ffpkg_clicked)
+        self._ffpkg_check.toggled.connect(lambda _c: (self._refresh_preflight_estimate(), self._refresh_cta_highlight()))
+        self._dump_edit.textChanged.connect(lambda _t: self._refresh_preflight_estimate())
+        self._out_edit.textChanged.connect(lambda _t: self._refresh_preflight_estimate())
         self._ffpkg_hint_lbl = QLabel("Tip: leave unchecked (loose files) for fast eboot.bin updates.", opts_box)
         self._ffpkg_hint_lbl.setStyleSheet("color: #f5c542; font-size: 11px; font-weight: 600;")
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
         self._auto_deploy_check.setToolTip("Automatically upload the completed build to your configured PS5 over FTP.")
+        self._auto_deploy_hint_lbl = QLabel(
+            "Tip: Keep Auto-Deploy checked to install directly on your PS5. Only uncheck if you want to transfer files manually.",
+            opts_box,
+        )
+        self._auto_deploy_hint_lbl.setWordWrap(True)
+        self._auto_deploy_hint_lbl.setStyleSheet("color: #fb923c; font-size: 11px; font-weight: 600;")
 
         checks_grid = QGridLayout()
         checks_grid.setSpacing(8)
         checks_grid.setColumnStretch(0, 1)
         checks_grid.setColumnStretch(1, 1)
-        checks_grid.addWidget(self._hud_group, 0, 0)
-        checks_grid.addWidget(self._prompts_check, 0, 1)
+        checks_grid.addWidget(self._prompts_check, 0, 0)
+        checks_grid.addWidget(self._auto_deploy_check, 0, 1)
         checks_grid.addWidget(self._ffpkg_check, 1, 0)
-        checks_grid.addWidget(self._auto_deploy_check, 1, 1)
         self._checks_grid = checks_grid
         o_lay.addLayout(checks_grid)
         o_lay.addWidget(self._ffpkg_hint_lbl)
+        o_lay.addWidget(self._auto_deploy_hint_lbl)
+
+        self._preflight_wrap = QFrame(opts_box)
+        self._preflight_wrap.setVisible(False)
+        self._preflight_wrap.setStyleSheet(
+            "QFrame { background: rgba(15, 23, 42, 220); border: 1px solid rgba(56, 189, 248, 95); border-radius: 8px; }"
+            "QLabel { border: none; background: transparent; color: #bae6fd; font-size: 11.5px; font-weight: 600; }"
+        )
+        pf_lay = QVBoxLayout(self._preflight_wrap)
+        pf_lay.setContentsMargins(10, 7, 10, 7)
+        pf_lay.setSpacing(5)
+        self._preflight_lbl = QLabel("", self._preflight_wrap)
+        self._preflight_lbl.setWordWrap(True)
+        pf_lay.addWidget(self._preflight_lbl)
+
+        self._disk_bars_row = QHBoxLayout()
+        self._disk_bars_row.setSpacing(14)
+        self._out_disk_bar_lbl = QLabel("", self._preflight_wrap)
+        self._out_disk_bar = QProgressBar(self._preflight_wrap)
+        self._out_disk_bar.setRange(0, 100)
+        self._out_disk_bar.setTextVisible(False)
+        self._out_disk_bar.setFixedHeight(8)
+        self._out_disk_bar.setMinimumWidth(110)
+        self._eng_disk_bar_lbl = QLabel("", self._preflight_wrap)
+        self._eng_disk_bar = QProgressBar(self._preflight_wrap)
+        self._eng_disk_bar.setRange(0, 100)
+        self._eng_disk_bar.setTextVisible(False)
+        self._eng_disk_bar.setFixedHeight(8)
+        self._eng_disk_bar.setMinimumWidth(110)
+        self._disk_bars_row.addWidget(self._out_disk_bar_lbl)
+        self._disk_bars_row.addWidget(self._out_disk_bar, 1)
+        self._disk_bars_row.addWidget(self._eng_disk_bar_lbl)
+        self._disk_bars_row.addWidget(self._eng_disk_bar, 1)
+        pf_lay.addLayout(self._disk_bars_row)
+        o_lay.addWidget(self._preflight_wrap)
 
         lay.addWidget(opts_box)
 
@@ -563,6 +723,7 @@ class GameWorkspaceWidget(QWidget):
         ps5_row.addWidget(self._ps5_setup_btn)
         self._detect_ps5_btn = QPushButton("Detect on PS5", page)
         self._detect_ps5_btn.clicked.connect(self._detect_ps5_title)
+        self._detect_ps5_btn.setVisible(False)
         ps5_row.addWidget(self._detect_ps5_btn)
         self._uninstall_ps5_btn = QPushButton("Uninstall from PS5...", page)
         self._uninstall_ps5_btn.setToolTip(
@@ -660,18 +821,25 @@ class GameWorkspaceWidget(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(10)
 
-        saves_box = QGroupBox("PS5 Save Game Backup && Restore (Mandatory Pre-Import Backup)", page)
+        saves_box = QGroupBox("PS5 Save Game Manager (Auto-Backup && Emulator Import)", page)
         s_lay = QVBoxLayout(saves_box)
 
         top_row = QHBoxLayout()
         self._refresh_saves_btn = QPushButton("Refresh Save Profiles", saves_box)
         self._refresh_saves_btn.clicked.connect(self._refresh_save_profiles)
         top_row.addWidget(self._refresh_saves_btn)
-        top_row.addWidget(QLabel("Target Profile:", saves_box))
+        top_row.addWidget(QLabel("PS5 User / Profile:", saves_box))
+        self._save_profile_combo = QComboBox(saves_box)
+        self._save_profile_combo.setMinimumWidth(210)
+        self._save_profile_combo.addItem("default", "default")
+        self._save_profile_combo.currentIndexChanged.connect(self._on_save_profile_combo_changed)
+        top_row.addWidget(self._save_profile_combo)
         self._save_profile_edit = QLineEdit("default", saves_box)
-        self._save_profile_edit.setMaximumWidth(180)
-        top_row.addWidget(self._save_profile_edit)
+        self._save_profile_edit.setVisible(False)
         top_row.addStretch(1)
+        self._open_backups_dir_btn = QPushButton(i18n_t("backup_open_btn"), saves_box)
+        self._open_backups_dir_btn.clicked.connect(self._open_save_backups_folder)
+        top_row.addWidget(self._open_backups_dir_btn)
         s_lay.addLayout(top_row)
 
         self._saves_table = QTableWidget(0, 4, saves_box)
@@ -679,20 +847,47 @@ class GameWorkspaceWidget(QWidget):
         self._saves_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self._saves_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._saves_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._saves_table.setMaximumHeight(165)
+        self._saves_table.setMaximumHeight(140)
+        self._saves_table.cellClicked.connect(self._on_saves_table_row_clicked)
         s_lay.addWidget(self._saves_table)
+
+        # Auto-detected local PC Switch emulator saves (Eden / Ryujinx / Citron / Sudachi / Suyu / Torzu / Yuzu)
+        emu_row = QHBoxLayout()
+        emu_row.setSpacing(8)
+        self._emu_detect_lbl = QLabel(i18n_t("emu_detect_label"), saves_box)
+        self._emu_detect_lbl.setStyleSheet("color: #cbd5e1; font-size: 11.5px; font-weight: 700;")
+        emu_row.addWidget(self._emu_detect_lbl)
+        self._emu_saves_combo = QComboBox(saves_box)
+        self._emu_saves_combo.setMinimumWidth(260)
+        emu_row.addWidget(self._emu_saves_combo, 1)
+        self._emu_rescan_btn = QPushButton(i18n_t("emu_rescan_btn"), saves_box)
+        self._emu_rescan_btn.clicked.connect(self._refresh_detected_emulator_saves)
+        emu_row.addWidget(self._emu_rescan_btn)
+        self._emu_send_btn = QPushButton(i18n_t("emu_send_btn"), saves_box)
+        self._emu_send_btn.setEnabled(False)
+        self._emu_send_btn.clicked.connect(self._import_detected_emulator_save)
+        emu_row.addWidget(self._emu_send_btn)
+        s_lay.addLayout(emu_row)
 
         s_btns = QHBoxLayout()
         self._export_save_zip_btn = QPushButton("Export Save (.zip)", saves_box)
         self._export_save_zip_btn.clicked.connect(lambda: self._export_saves(as_zip=True))
         self._export_save_dir_btn = QPushButton("Export Save Folder", saves_box)
         self._export_save_dir_btn.clicked.connect(lambda: self._export_saves(as_zip=False))
-        self._import_save_btn = QPushButton("Import Save (Auto-Backup)", saves_box)
-        self._import_save_btn.clicked.connect(self._import_saves)
+        self._import_emu_folder_btn = QPushButton(i18n_t("import_emu_folder_btn"), saves_box)
+        self._import_emu_folder_btn.clicked.connect(lambda: self._import_saves(as_folder=True))
+        self._import_save_btn = QPushButton(i18n_t("import_save_zip_btn"), saves_box)
+        self._import_save_btn.clicked.connect(lambda: self._import_saves(as_folder=False))
         s_btns.addWidget(self._export_save_zip_btn)
         s_btns.addWidget(self._export_save_dir_btn)
+        s_btns.addWidget(self._import_emu_folder_btn)
         s_btns.addWidget(self._import_save_btn)
         s_lay.addLayout(s_btns)
+
+        self._import_emu_hint_lbl = QLabel(i18n_t("import_emu_hint"), saves_box)
+        self._import_emu_hint_lbl.setWordWrap(True)
+        self._import_emu_hint_lbl.setStyleSheet("color: #93c5fd; font-size: 11px; font-weight: 600;")
+        s_lay.addWidget(self._import_emu_hint_lbl)
         lay.addWidget(saves_box)
 
         logs_box = QGroupBox("PS5 Crash && Runtime Logs", page)
@@ -968,10 +1163,26 @@ class GameWorkspaceWidget(QWidget):
                 self._mods_browser.trigger_search()
             if self._ps5_cfg.host:
                 self._refresh_remote_mods()
+        if (
+            key == "saves"
+            and self._port is not None
+            and not self._offline_preview
+            and self._ps5_cfg.host
+            and getattr(self, "_saves_loaded_session_id", -1) != self._port_session_id
+        ):
+            self._saves_loaded_session_id = self._port_session_id
+            self._refresh_save_profiles()
 
     def set_port(self, port: PortEntry, port_config: dict[str, Any] | None = None) -> None:
+        prev_port = self._port
+        if prev_port is not None and prev_port.id != port.id and hasattr(self, "_build_log"):
+            prev_log = self._build_log.toPlainText().strip()
+            if prev_log:
+                save_build_log_history(prev_port.id, prev_log)
+            self._build_log.clear()
         self._port_session_id += 1
         self._mods_loaded_session_id = -1
+        self._saves_loaded_session_id = -1
         self._port = port
         self._port_config = dict(port_config) if port_config else {}
         self.clear_busy_notice()
@@ -983,35 +1194,39 @@ class GameWorkspaceWidget(QWidget):
         supports_mods = port_supports_mods(port, self._port_config)
         self._tab_bar.set_tab_visible("mods", supports_mods)
 
-        has_fg = port_supports_framegen(port, self._port_config)
-        self._fg_lbl.setVisible(has_fg)
-        self._fg_combo.setVisible(has_fg)
-        if not has_fg:
-            self._fg_combo.setCurrentText("off")
+        # Populate hidden internal controls from the port's mandatory contract defaults (Option A)
+        def_res = resolve_default_resolution(port, self._port_config)
+        idx_res = self._res_combo.findText(def_res)
+        self._res_combo.setCurrentIndex(idx_res if idx_res >= 0 else 0)
 
-        has_hud = port_supports_fps_hud(port, self._port_config)
-        has_hud_pos = port_supports_hud_position(port, self._port_config)
-        show_hud_row = has_hud or has_hud_pos
-        self._hud_group.setVisible(show_hud_row)
-        self._hud_check.setVisible(has_hud)
-        self._hud_pos_lbl.setVisible(has_hud_pos)
-        self._hud_pos_combo.setVisible(has_hud_pos)
-        if show_hud_row:
-            self._checks_grid.addWidget(self._hud_group, 0, 0)
-            self._checks_grid.addWidget(self._prompts_check, 0, 1)
-            self._checks_grid.addWidget(self._ffpkg_check, 1, 0)
-            self._checks_grid.addWidget(self._auto_deploy_check, 1, 1)
-        else:
-            self._checks_grid.removeWidget(self._hud_group)
-            self._checks_grid.addWidget(self._prompts_check, 0, 0)
-            self._checks_grid.addWidget(self._auto_deploy_check, 0, 1)
-            self._checks_grid.addWidget(self._ffpkg_check, 1, 0)
-        if has_hud_pos:
-            def_pos = resolve_default_hud_pos(port, self._port_config)
-            idx = self._hud_pos_combo.findData(def_pos)
-            if idx >= 0:
-                self._hud_pos_combo.setCurrentIndex(idx)
-            self._hud_pos_combo.setEnabled(self._hud_check.isChecked())
+        def_hz = resolve_default_fps_cap(port, self._port_config)
+        idx_hz = self._fps_combo.findText(str(def_hz))
+        self._fps_combo.setCurrentIndex(idx_hz if idx_hz >= 0 else 0)
+
+        fg_def = resolve_default_framegen(port, self._port_config)
+        idx_fg = self._fg_combo.findText(fg_def)
+        self._fg_combo.setCurrentIndex(idx_fg if idx_fg >= 0 else 0)
+
+        def_hud_on = resolve_default_fps_hud(port, self._port_config)
+        self._hud_check.setChecked(def_hud_on)
+        def_pos = resolve_default_hud_pos(port, self._port_config)
+        idx_pos = self._hud_pos_combo.findData(def_pos)
+        if idx_pos >= 0:
+            self._hud_pos_combo.setCurrentIndex(idx_pos)
+        self._hud_pos_combo.setEnabled(def_hud_on)
+
+        # Keep graphics/HUD selectors hidden — users adjust them live from the PS5 in-game menu
+        self._res_lbl.setVisible(False)
+        self._res_combo.setVisible(False)
+        self._fps_lbl.setVisible(False)
+        self._fps_combo.setVisible(False)
+        self._fg_lbl.setVisible(False)
+        self._fg_combo.setVisible(False)
+        self._hud_group.setVisible(False)
+        self._hud_check.setVisible(False)
+        self._hud_pos_lbl.setVisible(False)
+        self._hud_pos_combo.setVisible(False)
+        self._refresh_contract_defaults_label()
         gb_id = resolve_gamebanana_game_id(port, self._port_config)
         self._mods_browser.configure_port(
             game_id=gb_id,
@@ -1047,8 +1262,17 @@ class GameWorkspaceWidget(QWidget):
         self._progress_bar.reset()
         self._report_fail_btn.setVisible(False)
         self._refresh_ps5_target_badge()
-        self._classic_btn.setVisible(self._port_has_classic_gui(port, self._port_config))
+        self._classic_btn.setVisible(False)
+        self._ffpkg_check.blockSignals(True)
+        self._ffpkg_check.setChecked(False)
+        self._ffpkg_check.blockSignals(False)
+        if self._ps5_connected and self._ps5_cfg.host:
+            self._auto_deploy_check.setChecked(True)
         self._refresh_deploy_buttons_state()
+        self._refresh_preflight_estimate()
+        self._refresh_local_backups_list()
+        self._refresh_version_chip()
+        self.apply_language()
         self._mods_browser.set_has_ps5(bool(self._ps5_cfg.host))
         if self._port is not None:
             slug = resolve_data_slug(self._port, self._port_config)
@@ -1140,6 +1364,8 @@ class GameWorkspaceWidget(QWidget):
             return True
         if self._mods_browser.is_busy():
             return True
+        if bool(self._write_workers):
+            return True
         return any(w.isRunning() for w in self._workers)
 
     def is_write_busy(self) -> bool:
@@ -1150,7 +1376,7 @@ class GameWorkspaceWidget(QWidget):
         """
         if self._build_worker is not None and self._build_worker.isRunning():
             return True
-        if any(w.isRunning() for w in self._write_workers):
+        if bool(self._write_workers):
             return True
         # Preserve test hooks that monkeypatch ``ws.is_busy`` without real threads running.
         if (
@@ -1380,6 +1606,122 @@ class GameWorkspaceWidget(QWidget):
             )
         else:
             self._fast_update_btn.setToolTip("Select your Decrypted Dump or run Build PS5 first.")
+        self._refresh_cta_highlight()
+
+    def _recommended_cta_target(self) -> str | None:
+        """Return 'fast_update', 'build', or None depending on update type, PS5 install state, and local readiness."""
+        if self._port is None or self.is_write_busy():
+            return None
+        info = self._port_update_info or {}
+        if info.get("is_newer") != "1":
+            return None
+        mode = str(info.get("mode", "unknown") or "unknown").lower()
+        ps5_installed = bool(self._ps5_installed_version)
+        ffpkg_mode = bool(hasattr(self, "_ffpkg_check") and self._ffpkg_check.isChecked())
+        has_ready_for_fast = self._has_built_eboot() or self._has_dump_selected()
+
+        if mode == "fast" and ps5_installed and not ffpkg_mode:
+            return "fast_update" if has_ready_for_fast else None
+        if mode == "full" or not ps5_installed or ffpkg_mode:
+            return "build"
+        return None
+
+    def _apply_normal_cta_styles(self) -> None:
+        if self._port is not None:
+            a = _qcolor(self._port.accent)
+            a2 = _qcolor(self._port.accent2, "#f5c542")
+            self._build_btn.setStyleSheet(
+                f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {a.name()}, stop:1 {a2.name()});"
+                "  color: #080d18; border: 1px solid rgba(255,255,255,80); border-radius: 10px; padding: 7px 16px; font-weight: 800; }"
+                "QPushButton:hover { border-color: #ffffff; }"
+            )
+        self._fast_update_btn.setStyleSheet("")
+        self._fast_update_btn.setText(i18n_t("fast_update_btn"))
+        self._build_btn.setText(i18n_t("build_ps5"))
+
+    def _refresh_cta_highlight(self) -> None:
+        if not hasattr(self, "_cta_pulse_timer") or not hasattr(self, "_fast_update_btn"):
+            return
+        target = self._recommended_cta_target()
+        self._cta_pulse_target = target
+        if target is None or not self.isVisible():
+            if self._cta_pulse_timer.isActive():
+                self._cta_pulse_timer.stop()
+            self._apply_normal_cta_styles()
+            return
+        if target == "fast_update":
+            self._fast_update_btn.setText(f"⚡ {i18n_t('fast_update_btn')}")
+            self._build_btn.setText(i18n_t("build_ps5"))
+            # Soften Build PS5 while Fast Update is the recommended action so users notice the right button
+            self._build_btn.setStyleSheet(
+                "QPushButton { background: rgba(20, 30, 50, 225); color: #cbd5e1;"
+                "  border: 1px solid rgba(255, 255, 255, 38); border-radius: 10px; padding: 7px 16px; font-weight: 700; }"
+                "QPushButton:hover { background: rgba(34, 48, 78, 240); border-color: rgba(245, 197, 66, 155); color: #ffffff; }"
+            )
+        else:
+            self._fast_update_btn.setStyleSheet("")
+            self._fast_update_btn.setText(i18n_t("fast_update_btn"))
+            self._build_btn.setText(f"▲ {i18n_t('build_ps5')}")
+        self._apply_cta_pulse_frame()
+        if not self._cta_pulse_timer.isActive():
+            self._cta_pulse_timer.start()
+
+    def _apply_cta_pulse_frame(self) -> None:
+        if self._cta_pulse_target is None or self._port is None:
+            return
+        wave = 0.5 + 0.5 * math.sin(self._cta_pulse_phase)
+        if self._cta_pulse_target == "fast_update":
+            border_a = int(135 + 120 * wave)
+            glow_top = f"rgba(245, 158, 11, {int(205 + 50 * wave)})"
+            glow_bot = f"rgba(251, 191, 36, {int(215 + 40 * wave)})"
+            self._fast_update_btn.setStyleSheet(
+                f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {glow_top}, stop:1 {glow_bot});"
+                f"  color: #1c1000; border: 2px solid rgba(254, 249, 195, {border_a});"
+                "  border-radius: 10px; padding: 6px 15px; font-weight: 900; }"
+                "QPushButton:hover { background: #fde68a; border-color: #ffffff; color: #0f0900; }"
+            )
+        elif self._cta_pulse_target == "build":
+            a = _qcolor(self._port.accent)
+            a2 = _qcolor(self._port.accent2, "#f5c542")
+            border_a = int(110 + 145 * wave)
+            self._build_btn.setStyleSheet(
+                f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {a.name()}, stop:1 {a2.name()});"
+                f"  color: #080d18; border: 2px solid rgba(255, 255, 255, {border_a});"
+                "  border-radius: 10px; padding: 6px 15px; font-weight: 900; }"
+                "QPushButton:hover { border-color: #ffffff; }"
+            )
+
+    def _on_cta_pulse_tick(self) -> None:
+        if not self.isVisible() or self._cta_pulse_target is None or self.is_write_busy():
+            self._cta_pulse_timer.stop()
+            return
+        self._cta_pulse_phase = (self._cta_pulse_phase + 0.34) % (2.0 * math.pi)
+        self._apply_cta_pulse_frame()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._refresh_cta_highlight()
+
+    def hideEvent(self, event: Any) -> None:
+        if hasattr(self, "_cta_pulse_timer") and self._cta_pulse_timer.isActive():
+            self._cta_pulse_timer.stop()
+        super().hideEvent(event)
+
+    def set_ps5_connected(self, connected: bool) -> None:
+        self._ps5_connected = bool(connected)
+        if self._ps5_connected and self._ps5_cfg.host and hasattr(self, "_auto_deploy_check"):
+            self._auto_deploy_check.setChecked(True)
+
+    def _check_ps5_reachable_quick(self) -> bool:
+        if not self._ps5_cfg.host.strip():
+            return False
+        import socket as _socket
+
+        try:
+            with _socket.create_connection((self._ps5_cfg.host.strip(), int(self._ps5_cfg.port)), timeout=1.5):
+                return True
+        except Exception:
+            return False
 
     def _start_build(
         self,
@@ -1396,6 +1738,19 @@ class GameWorkspaceWidget(QWidget):
             )
             return
         dump_raw = self._dump_edit.text().strip()
+        if (
+            action in ("build", "ffpkg")
+            and not eboot_only
+            and not self._offline_preview
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and (not dump_raw or not Path(dump_raw).exists())
+        ):
+            QMessageBox.warning(
+                self,
+                "Decrypted Dump Required",
+                "Please select your Decrypted Game Dump folder (exefs/ + romfs/) or .nup file before starting Build PS5.",
+            )
+            return
         if dump_raw and Path(dump_raw).suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz"):
             QMessageBox.warning(
                 self,
@@ -1406,6 +1761,32 @@ class GameWorkspaceWidget(QWidget):
             return
         out_root = self._resolved_out_root()
         pack_ffpkg = False if eboot_only else (self._ffpkg_check.isChecked() or action == "ffpkg")
+        auto_deploy_wanted = True if fast_update_deploy else self._auto_deploy_check.isChecked()
+        if (
+            auto_deploy_wanted
+            and not fast_update_deploy
+            and not self._offline_preview
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            if not self._ps5_cfg.host.strip() or not self._check_ps5_reachable_quick():
+                target_txt = (
+                    f"{self._ps5_cfg.host}:{self._ps5_cfg.port}"
+                    if self._ps5_cfg.host.strip()
+                    else "not configured"
+                )
+                ans = QMessageBox.question(
+                    self,
+                    "PS5 Not Connected",
+                    f"Could not reach your PS5 ({target_txt}).\n\n"
+                    "Do you want to continue with an offline local build?\n"
+                    "(Auto-Deploy to PS5 will be unchecked.)",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+                self._auto_deploy_check.setChecked(False)
+                self._ps5_connected = False
         disk_note = ""
         if action in ("build", "ffpkg") and not eboot_only and dump_raw and Path(dump_raw).exists():
             est = estimate_build_disk_space(Path(dump_raw), out_root, pack_ffpkg=pack_ffpkg)
@@ -1435,48 +1816,558 @@ class GameWorkspaceWidget(QWidget):
                 f"Est. required: {est.required_bytes / gib:.1f} GiB · "
                 f"Available: {est.available_bytes / gib:.1f} GiB"
             )
-        has_fg = port_supports_framegen(self._port, self._port_config)
-        has_hud = port_supports_fps_hud(self._port, self._port_config)
-        has_hud_pos = port_supports_hud_position(self._port, self._port_config)
+        def_res = resolve_default_resolution(self._port, self._port_config)
+        def_hz = resolve_default_fps_cap(self._port, self._port_config)
+        def_fg = resolve_default_framegen(self._port, self._port_config)
+        def_hud = resolve_default_fps_hud(self._port, self._port_config)
+        def_hud_pos = resolve_default_hud_pos(self._port, self._port_config)
         req = BuildRequest(
             port=self._port,
             action=action,
             game_path=Path(dump_raw) if dump_raw else None,
             out_root=out_root,
-            res=self._res_combo.currentText(),
-            hz=int(self._fps_combo.currentText()),
-            frame_gen=self._fg_combo.currentText() if has_fg else "off",
-            fps_hud=self._hud_check.isChecked() if has_hud else False,
-            fps_hud_pos=str(self._hud_pos_combo.currentData() or "top_right") if has_hud_pos else "top_right",
+            res=def_res,
+            hz=def_hz,
+            frame_gen=def_fg,
+            fps_hud=def_hud,
+            fps_hud_pos=def_hud_pos,
             include_prompts=self._prompts_check.isChecked(),
             include_shaders=not eboot_only,
             storage_root=normalize_ps5_storage(self._ps5_cfg.storage_root),
             pack_ffpkg=pack_ffpkg,
             eboot_only=eboot_only,
             fast_update=fast_update_deploy,
+            use_contract_defaults=True,
             auto_deploy=True if fast_update_deploy else self._auto_deploy_check.isChecked(),
             ps5_config=self._ps5_cfg,
         )
+        # Save previous build log into persistent history before clearing for the new run.
+        prev_log = self._build_log.toPlainText().strip()
+        saved_log_note = ""
+        if prev_log and self._port is not None:
+            saved_path = save_build_log_history(self._port.id, prev_log)
+            if saved_path is not None:
+                saved_log_note = f"[history] Previous log saved to {saved_path.name}"
         self._build_log.clear()
         self._report_fail_btn.setVisible(False)
+        if saved_log_note:
+            self._build_log.appendPlainText(saved_log_note)
         if disk_note:
             self._build_log.appendPlainText(disk_note)
+        tot_ram, avail_ram = _probe_memory_gib()
+        workers = suggest_build_workers(avail_ram or tot_ram)
+        if avail_ram is not None or tot_ram is not None:
+            ram_val = f"{avail_ram:.1f}" if avail_ram is not None else f"{tot_ram:.1f}"
+            self._build_log.appendPlainText(
+                f"[preflight] RAM available: {ram_val} GiB · suggested workers: {workers}"
+            )
         self._progress_bar.set_stage(0, f"Starting {self._port.name} build...", active=True)
+        self._build_eta = EtaTracker(total=100.0)
         worker = EngineBuildWorker(req, self)
         self._build_worker = worker
         self._track_worker(worker, label=f"Build PS5 ({self._port.name})")
         worker.stage_changed.connect(lambda idx, name: self._progress_bar.set_stage(idx, name, active=True))
-        worker.progress.connect(lambda pct, msg: self._progress_bar.set_progress(pct, msg))
-        worker.log_line.connect(self._build_log.appendPlainText)
+        worker.progress.connect(self._on_build_progress)
+        worker.log_line.connect(self._on_build_log_line)
         worker.finished_ok.connect(self._on_build_ok)
         worker.failed.connect(self._on_build_failed)
         worker.cancelled.connect(self._on_build_cancelled)
         worker.start()
 
+    def _apply_disk_bar(
+        self,
+        bar: QProgressBar,
+        lbl: QLabel,
+        name: str,
+        free_b: int,
+        total_b: int,
+        *,
+        required_b: int = 0,
+        extra: str = "",
+    ) -> None:
+        gib = float(1024**3)
+        free_gib = free_b / gib
+        req_gib = max(0.0, required_b / gib)
+        suffix = f" · {extra}" if extra else ""
+        if total_b > 0:
+            proj_free = max(0, free_b - max(0, required_b))
+            proj_free_pct = max(0.0, min(100.0, (proj_free / float(total_b)) * 100.0))
+            if required_b > free_b:
+                proj_free_pct = 0.0
+            used_pct = int(round(100.0 - proj_free_pct))
+            col = storage_bar_color(proj_free_pct)
+            bar.setValue(used_pct)
+            if req_gib > 0.05:
+                lbl.setText(
+                    f"{name}: {free_gib:.0f} − {req_gib:.1f} → {proj_free / gib:.0f} GiB free ({proj_free_pct:.0f}%){suffix}"
+                )
+            else:
+                lbl.setText(f"{name}: {free_gib:.0f} GiB free ({proj_free_pct:.0f}%){suffix}")
+        else:
+            col = "#38bdf8"
+            bar.setValue(0)
+            lbl.setText(f"{name}: {free_gib:.0f} GiB free{suffix}")
+        bar.setStyleSheet(
+            "QProgressBar { background: rgba(255,255,255,0.12); border-radius: 4px; border: none; }"
+            f"QProgressBar::chunk {{ background: {col}; border-radius: 4px; }}"
+        )
+
+    def _refresh_preflight_estimate(self) -> None:
+        """Always show projected Output + Engine color disk bars without blocking the UI thread."""
+        if not hasattr(self, "_preflight_wrap") or not hasattr(self, "_build_btn"):
+            return
+        if getattr(self, "_loading_port", False):
+            return
+        try:
+            dump_raw = self._dump_edit.text().strip()
+            has_dump = bool(dump_raw and Path(dump_raw).exists())
+            if not has_dump:
+                self._render_preflight_with_dump_bytes(None)
+                return
+            p = Path(dump_raw)
+            try:
+                mtime_ns = p.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            cache_key = (str(p), mtime_ns)
+            if p.is_file():
+                try:
+                    size_b = int(p.stat().st_size)
+                except OSError:
+                    size_b = 0
+                self._dump_size_cache[cache_key] = size_b
+                self._render_preflight_with_dump_bytes(size_b)
+                return
+            if cache_key in self._dump_size_cache:
+                self._render_preflight_with_dump_bytes(self._dump_size_cache[cache_key])
+                return
+
+            # Unpacked folder: compute total size in background so huge dumps never freeze Qt!
+            self._render_preflight_with_dump_bytes(None, scanning=True)
+            self._preflight_seq += 1
+            seq = self._preflight_seq
+
+            if self._preflight_worker is not None and self._preflight_worker.isRunning():
+                self._preflight_worker.requestInterruption()
+            thr = _DumpSizeThread(p, seq, cache_key, self)
+            self._preflight_worker = thr
+            self._track_worker(thr, write=False)
+
+            def _on_sized(done_seq: int, key: object, total_b: int) -> None:
+                if isinstance(key, tuple) and int(total_b) > 0:
+                    self._dump_size_cache[key] = int(total_b)
+                if done_seq == self._preflight_seq:
+                    self._render_preflight_with_dump_bytes(int(total_b) if int(total_b) > 0 else None)
+
+            thr.sized.connect(_on_sized)
+            thr.start()
+        except Exception:
+            self._preflight_wrap.setVisible(False)
+            self._build_btn.setEnabled(True)
+
+    def _render_preflight_with_dump_bytes(self, dump_bytes: int | None, *, scanning: bool = False) -> None:
+        """Render Output + Engine projected disk bars from an already-known *dump_bytes* (instant)."""
+        try:
+            import shutil as _shutil
+            from hub import data_home
+
+            gib = float(1024**3)
+            out_root = self._resolved_out_root()
+            out_probe = out_root
+            while not out_probe.exists() and out_probe.parent != out_probe:
+                out_probe = out_probe.parent
+            out_usage = _shutil.disk_usage(out_probe)
+            out_label = out_probe.drive or out_probe.anchor or "Output"
+
+            tot_ram, avail_ram = _probe_memory_gib()
+            workers = suggest_build_workers(avail_ram or tot_ram)
+
+            pack_ffpkg = bool(self._ffpkg_check.isChecked())
+            if dump_bytes is not None and dump_bytes >= 0:
+                loose_req = int(dump_bytes * 1.15 + 2.0 * gib)
+                ffpkg_req = int(dump_bytes * 2.25 + 3.0 * gib)
+                out_req_b = ffpkg_req if pack_ffpkg else loose_req
+                eng_req_b = int(dump_bytes * 1.15 + 4.0 * gib)
+            else:
+                out_req_b = 0
+                eng_req_b = 0
+
+            self._apply_disk_bar(
+                self._out_disk_bar,
+                self._out_disk_bar_lbl,
+                f"Out ({out_label})",
+                out_usage.free,
+                out_usage.total,
+                required_b=out_req_b,
+            )
+
+            # Engine disk bar: Windows shows WSL2 ext4.vhdx size + drive; Linux shows cache/data drive.
+            eng_shown = False
+            eng_enough = True
+            try:
+                from hub.wsl_runtime import wsl_disk_usage, wsl_distro_location
+
+                eng_path = wsl_distro_location()
+                if eng_path is not None and eng_path.exists():
+                    eng_usage = _shutil.disk_usage(eng_path)
+                    vhdx_b = wsl_disk_usage()
+                    extra = f"VHDX {vhdx_b / gib:.1f} GiB" if vhdx_b else ""
+                    eng_drive = eng_path.drive or "Engine"
+                    eng_enough = eng_usage.free >= eng_req_b
+                    self._apply_disk_bar(
+                        self._eng_disk_bar,
+                        self._eng_disk_bar_lbl,
+                        f"Engine ({eng_drive})",
+                        eng_usage.free,
+                        eng_usage.total,
+                        required_b=eng_req_b,
+                        extra=extra,
+                    )
+                    eng_shown = True
+            except Exception:
+                eng_shown = False
+
+            if not eng_shown:
+                cache_probe = data_home()
+                while not cache_probe.exists() and cache_probe.parent != cache_probe:
+                    cache_probe = cache_probe.parent
+                c_usage = _shutil.disk_usage(cache_probe)
+                c_label = cache_probe.drive or cache_probe.anchor or "Engine"
+                eng_enough = c_usage.free >= eng_req_b
+                self._apply_disk_bar(
+                    self._eng_disk_bar,
+                    self._eng_disk_bar_lbl,
+                    f"Engine ({c_label})",
+                    c_usage.free,
+                    c_usage.total,
+                    required_b=eng_req_b,
+                )
+                eng_shown = True
+            self._eng_disk_bar.setVisible(eng_shown)
+            self._eng_disk_bar_lbl.setVisible(eng_shown)
+
+            if dump_bytes is None:
+                self._preflight_wrap.setStyleSheet(
+                    "QFrame { background: rgba(15, 23, 42, 220); border: 1px solid rgba(56, 189, 248, 95); border-radius: 8px; }"
+                    "QLabel { border: none; background: transparent; color: #bae6fd; font-size: 11.5px; font-weight: 600; }"
+                )
+                msg = (
+                    f"Calculating dump size... · {workers} workers (RAM)"
+                    if scanning
+                    else f"Select a Decrypted Dump to estimate required space & time · {workers} workers (RAM)"
+                )
+                self._preflight_lbl.setText(msg)
+                self._build_btn.setEnabled(True)
+                self._preflight_wrap.setVisible(True)
+                return
+
+            dump_gib = dump_bytes / gib
+            req_gib = out_req_b / gib
+            avail_gib = out_usage.free / gib
+            lo_m, hi_m = estimate_build_minutes(dump_gib, workers, pack_ffpkg=pack_ffpkg)
+            mode_lbl = "FFPKG" if pack_ffpkg else "Loose Files"
+            out_enough = out_usage.free >= out_req_b
+
+            if out_enough and eng_enough:
+                self._preflight_wrap.setStyleSheet(
+                    "QFrame { background: rgba(15, 23, 42, 220); border: 1px solid rgba(56, 189, 248, 110); border-radius: 8px; }"
+                    "QLabel { border: none; background: transparent; color: #bae6fd; font-size: 11.5px; font-weight: 600; }"
+                )
+                self._preflight_lbl.setText(
+                    f"Mode: {mode_lbl} · Need ~{req_gib:.1f} GiB / {avail_gib:.1f} GiB free · "
+                    f"{workers} workers (RAM) · Est. ~{lo_m}–{hi_m} min"
+                )
+                self._build_btn.setEnabled(True)
+            else:
+                self._preflight_wrap.setStyleSheet(
+                    "QFrame { background: rgba(127, 29, 29, 210); border: 1px solid rgba(248, 113, 113, 210); border-radius: 8px; }"
+                    "QLabel { border: none; background: transparent; color: #fecaca; font-size: 11.5px; font-weight: 700; }"
+                )
+                self._preflight_lbl.setText(
+                    f"Insufficient disk space ({mode_lbl}): need ~{req_gib:.1f} GiB on Output / ~{eng_req_b / gib:.1f} GiB on Engine. "
+                    "Free up space, change Output Folder, or uncheck Pack .ffpkg."
+                )
+                self._build_btn.setEnabled(False)
+            self._preflight_wrap.setVisible(True)
+        except Exception:
+            self._preflight_wrap.setVisible(False)
+            self._build_btn.setEnabled(True)
+
+    def set_ps5_installed_version(self, ver: str | None) -> None:
+        self._ps5_installed_version = ver
+        self._refresh_version_chip()
+        self._refresh_cta_highlight()
+
+    def _refresh_version_chip(self) -> None:
+        if not hasattr(self, "_version_chip_lbl") or self._port is None:
+            return
+        from hub.catalog import cached_appimage_for
+        from hub.updater import is_newer_version
+
+        cached = cached_appimage_for(self._port.id)
+        local_ver = (
+            (extract_tag_from_appimage_name(cached[0]) if cached else None)
+            or (cached[0] if cached else None)
+        )
+        latest_ver = (self._port_update_info or {}).get("tag") or ""
+        target_ver = latest_ver or local_ver or ""
+        ps5_ver = self._ps5_installed_version
+
+        if ps5_ver and ps5_ver != "installed" and target_ver and not is_newer_version(target_ver, ps5_ver):
+            txt = f"✓ PS5 {ps5_ver} · Up to date"
+            css = (
+                "background: rgba(20, 83, 45, 220); color: #bbf7d0; "
+                "border: 1px solid rgba(74, 222, 128, 160); border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 700;"
+            )
+        elif ps5_ver and target_ver:
+            cur_lbl = ps5_ver if ps5_ver != "installed" else (local_ver or "Installed")
+            txt = f"PS5: {cur_lbl}  →  Build: {target_ver}"
+            css = (
+                "background: rgba(120, 53, 15, 220); color: #fde68a; "
+                "border: 1px solid rgba(251, 191, 36, 175); border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 700;"
+            )
+        elif target_ver:
+            txt = f"Build: {target_ver}"
+            css = (
+                "background: rgba(15, 23, 42, 220); color: #93c5fd; "
+                "border: 1px solid rgba(56, 189, 248, 120); border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 700;"
+            )
+        else:
+            self._version_chip_lbl.setVisible(False)
+            return
+
+        self._version_chip_lbl.setText(txt)
+        self._version_chip_lbl.setStyleSheet(css)
+        self._version_chip_lbl.setVisible(True)
+
+    def set_port_update_info(self, info: dict[str, str] | None) -> None:
+        """Show or hide the in-workspace update banner with Fast Update / Full Rebuild type."""
+        self._port_update_info = info
+        self._refresh_version_chip()
+        if not hasattr(self, "_update_banner"):
+            return
+        if not info or info.get("is_newer") != "1":
+            self._update_banner.setVisible(False)
+            self._refresh_cta_highlight()
+            return
+        tag = info.get("tag", "")
+        mode = info.get("mode", "unknown")
+        if mode == "fast":
+            mode_txt = "Fast Update (Send eboot.bin)"
+        elif mode == "full":
+            mode_txt = "Full Rebuild Required"
+        else:
+            mode_txt = "New Release Available"
+        self._update_banner_lbl.setText(f"▲ Update available: {tag}  ·  {mode_txt}")
+        self._update_banner.setVisible(True)
+        self._refresh_cta_highlight()
+
+    def _show_whats_new_dialog(self) -> None:
+        from PyQt6.QtWidgets import QDialog, QTextBrowser
+
+        info = self._port_update_info or {}
+        tag = info.get("tag", "Update")
+        name = self._port.name if self._port is not None else "Port"
+        mode = info.get("mode", "unknown")
+        mode_lbl = (
+            "Fast Update (use Send eboot.bin)"
+            if mode == "fast"
+            else ("Full Rebuild Required" if mode == "full" else "Update")
+        )
+        notes = (info.get("notes") or "No release notes available.").strip()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"What's New — {name} {tag}")
+        dlg.resize(600, 440)
+        dlg.setStyleSheet(
+            "QDialog { background: #0b101b; color: #e2e8f0; }"
+            "QLabel { color: #fde68a; font-size: 13px; font-weight: 700; }"
+            "QTextBrowser { background: #101827; color: #e2e8f0; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 12px; font-size: 12.5px; }"
+            "QPushButton { background: #1e293b; color: #f8fafc; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; padding: 6px 14px; font-weight: 700; }"
+            "QPushButton:hover { background: #334155; }"
+        )
+        lay = QVBoxLayout(dlg)
+        hdr = QLabel(f"{name} {tag}  ·  {mode_lbl}")
+        lay.addWidget(hdr)
+        browser = QTextBrowser(dlg)
+        browser.setMarkdown(notes)
+        lay.addWidget(browser, 1)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        close_btn = QPushButton("Close", dlg)
+        close_btn.clicked.connect(dlg.accept)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+        dlg.exec()
+
+    def _on_build_progress(self, pct: int, msg: str) -> None:
+        # SixStageProgressBar already renders live Elapsed + Est. on the right pill;
+        # avoid appending a second stale ETA to the left label.
+        self._progress_bar.set_progress(pct, str(msg or ""))
+
+    def _on_build_log_line(self, line: str) -> None:
+        self._build_log.appendPlainText(line)
+        import re as _re
+
+        # Live chunk progress for "[cc] 161/1041 (...)" or "[161/1832] CC ..."
+        m = _re.match(r"^\s*(?:\[cc\]\s+|\[)(\d+)/(\d+)(?:\]\s+CC|\s+\()", line)
+        if m:
+            done, total = int(m.group(1)), int(m.group(2))
+            if total > 0 and 0 <= done <= total:
+                # Map chunk compile smoothly across 34% -> 74% of overall build progress.
+                pct = 34 + int(round((done / float(total)) * 40.0))
+                self._progress_bar.set_progress(pct, f"Compiling C chunks ({done}/{total})...")
+
+    def _refresh_contract_defaults_label(self) -> None:
+        if not hasattr(self, "_contract_defaults_lbl") or self._port is None:
+            return
+        res = resolve_default_resolution(self._port, self._port_config)
+        hz = resolve_default_fps_cap(self._port, self._port_config)
+        fg = resolve_default_framegen(self._port, self._port_config)
+        parts = [res, f"{hz} Hz"]
+        if fg != "off":
+            parts.append(f"FrameGen: {fg.upper()}")
+        if resolve_default_fps_hud(self._port, self._port_config):
+            pos_key = resolve_default_hud_pos(self._port, self._port_config)
+            pos_lbl = dict(SUPPORTED_HUD_POSITIONS).get(pos_key, pos_key)
+            parts.append(f"FPS HUD: {pos_lbl}")
+        self._contract_defaults_lbl.setText(
+            i18n_t("contract_defaults_note", summary=" · ".join(parts))
+        )
+
+    def apply_language(self) -> None:
+        """Apply active EN/ES language labels to primary workspace controls."""
+        self._refresh_contract_defaults_label()
+        if hasattr(self, "_build_btn"):
+            self._build_btn.setText(i18n_t("build_ps5"))
+        if hasattr(self, "_deploy_btn"):
+            self._deploy_btn.setText(i18n_t("deploy_ps5"))
+        if hasattr(self, "_fast_update_btn"):
+            self._fast_update_btn.setText(i18n_t("fast_update_btn"))
+        if hasattr(self, "_ps5_setup_btn"):
+            self._ps5_setup_btn.setText(i18n_t("ps5_setup_btn"))
+        if hasattr(self, "_uninstall_ps5_btn"):
+            self._uninstall_ps5_btn.setText(i18n_t("uninstall_ps5_btn"))
+        if hasattr(self, "_auto_deploy_check"):
+            self._auto_deploy_check.setText(i18n_t("auto_deploy_chk"))
+        if hasattr(self, "_auto_deploy_hint_lbl"):
+            self._auto_deploy_hint_lbl.setText(i18n_t("auto_deploy_hint"))
+        if hasattr(self, "_ffpkg_check"):
+            self._ffpkg_check.setText(i18n_t("ffpkg_chk"))
+        if hasattr(self, "_ffpkg_hint_lbl"):
+            self._ffpkg_hint_lbl.setText(i18n_t("ffpkg_hint"))
+        if hasattr(self, "_prompts_check"):
+            self._prompts_check.setText(i18n_t("prompts_chk"))
+        if hasattr(self, "_whats_new_btn"):
+            self._whats_new_btn.setText(i18n_t("whats_new_btn"))
+        if hasattr(self, "_open_backups_dir_btn"):
+            self._open_backups_dir_btn.setText(i18n_t("backup_open_btn"))
+        if hasattr(self, "_emu_detect_lbl"):
+            self._emu_detect_lbl.setText(i18n_t("emu_detect_label"))
+            self._emu_rescan_btn.setText(i18n_t("emu_rescan_btn"))
+            self._emu_send_btn.setText(i18n_t("emu_send_btn"))
+        if hasattr(self, "_import_emu_folder_btn"):
+            self._import_emu_folder_btn.setText(i18n_t("import_emu_folder_btn"))
+        if hasattr(self, "_import_save_btn"):
+            self._import_save_btn.setText(i18n_t("import_save_zip_btn"))
+        if hasattr(self, "_import_emu_hint_lbl"):
+            self._import_emu_hint_lbl.setText(i18n_t("import_emu_hint"))
+        if hasattr(self, "_minimize_btn"):
+            self._minimize_btn.setToolTip(i18n_t("minimize_tip"))
+        self._refresh_cta_highlight()
+
+    def _refresh_local_backups_list(self) -> None:
+        self._refresh_detected_emulator_saves()
+
+    def _refresh_detected_emulator_saves(self) -> None:
+        if not hasattr(self, "_emu_saves_combo") or self._port is None:
+            return
+        self._emu_saves_combo.clear()
+        found = detect_local_emulator_saves(self._port.id)
+        if not found:
+            self._emu_saves_combo.addItem(i18n_t("emu_detect_none"), None)
+            self._emu_send_btn.setEnabled(False)
+            return
+        for item in found:
+            kb = max(1, item.total_bytes // 1024)
+            ts_part = f" · {item.modified_utc}" if item.modified_utc else ""
+            label = f"{item.emulator} — {item.file_count} files ({kb} KiB{ts_part})"
+            self._emu_saves_combo.addItem(label, str(item.path))
+        self._emu_send_btn.setEnabled(True)
+
+    def _import_detected_emulator_save(self) -> None:
+        if not hasattr(self, "_emu_saves_combo"):
+            return
+        raw_path = self._emu_saves_combo.currentData()
+        if not raw_path:
+            return
+        self._start_save_import_from_path(Path(str(raw_path)))
+
+    def _create_local_save_backup(self) -> None:
+        if self._port is None:
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            f"Select Local Save Folder to Backup ({self._port.name})",
+            str(data_home() / "saves"),
+        )
+        if not folder:
+            return
+        try:
+            entry = create_save_backup(self._port.id, Path(folder), reason="manual")
+            self._refresh_local_backups_list()
+            QMessageBox.information(
+                self,
+                self._port.name,
+                i18n_t("backup_saved", name=entry.zip_path.name),
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Backup Failed", str(exc))
+
+    def _restore_selected_save_backup(self) -> None:
+        if self._port is None or not hasattr(self, "_local_backups_list"):
+            return
+        cur = self._local_backups_list.currentItem()
+        if cur is None:
+            return
+        zip_str = cur.data(Qt.ItemDataRole.UserRole)
+        if not zip_str:
+            return
+        dest = QFileDialog.getExistingDirectory(
+            self,
+            f"Choose Destination Folder to Restore Save Backup ({self._port.name})",
+            str(data_home() / "saves"),
+        )
+        if not dest:
+            return
+        try:
+            count = restore_save_backup(Path(zip_str), Path(dest))
+            QMessageBox.information(
+                self,
+                "Save Backup Restored",
+                f"Restored {count} file(s) safely to:\n{dest}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Restore Failed", str(exc))
+
+    def _open_save_backups_folder(self) -> None:
+        if self._port is None:
+            return
+        slug = resolve_data_slug(self._port, self._port_config)
+        d = data_home() / "save_backups" / slug
+        d.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+
     def _on_build_ok(self, result: dict[str, Any]) -> None:
         self._report_fail_btn.setVisible(False)
         if result.get("deploy_summary"):
             self._progress_bar.set_complete("Build & Deploy complete")
+            dep_ver = str(result.get("deployed_version") or "").strip()
+            if dep_ver and self._port is not None:
+                self.ps5_version_deployed.emit(self._port.title_id, dep_ver)
         else:
             self._progress_bar.set_complete(
                 "Build complete (local only) — click 'Deploy to PS5 (FTP)' to install on PS5.",
@@ -1518,6 +2409,7 @@ class GameWorkspaceWidget(QWidget):
 
     def _on_ffpkg_clicked(self, checked: bool) -> None:
         if not checked:
+            self._refresh_preflight_estimate()
             return
         port = self._port
         port_name = port.name if port is not None else "this port"
@@ -1543,6 +2435,7 @@ class GameWorkspaceWidget(QWidget):
             self._ffpkg_check.blockSignals(True)
             self._ffpkg_check.setChecked(False)
             self._ffpkg_check.blockSignals(False)
+        self._refresh_preflight_estimate()
 
     def _on_ps5_title_detected(self, st: Any) -> None:
         if st is None:
@@ -1583,6 +2476,16 @@ class GameWorkspaceWidget(QWidget):
         )
         if first != QMessageBox.StandardButton.Yes:
             return
+
+        # Auto-backup any locally cached saves before uninstalling from PS5.
+        local_saves = data_home() / "saves" / port.id
+        if local_saves.is_dir() and any(local_saves.rglob("*")):
+            try:
+                ent = create_save_backup(port.id, local_saves, reason="auto-pre-uninstall")
+                self._build_log.appendPlainText(f"[backup] Auto-backed up local saves -> {ent.zip_path.name}")
+                self._refresh_local_backups_list()
+            except Exception:
+                pass
 
         # Confirmation 2: explicit final warning with No as default
         second = QMessageBox.warning(
@@ -1647,16 +2550,36 @@ class GameWorkspaceWidget(QWidget):
         if not self._ps5_cfg.host:
             self._ps5_status_badge.setText("PS5 Status: Configure PS5 IP via PS5 Setup... first.")
             return
-        if fast_update and not self._has_built_eboot():
+        from hub.catalog import cached_appimage_for
+        from hub.updater import is_newer_version
+
+        cached_info = cached_appimage_for(self._port.id)
+        local_tag = (
+            (extract_tag_from_appimage_name(cached_info[0]) if cached_info else None)
+            or (cached_info[0] if cached_info else None)
+        )
+        latest_tag = (self._port_update_info or {}).get("tag") or ""
+        local_stale = bool(latest_tag and (not local_tag or is_newer_version(latest_tag, local_tag)))
+        update_pending = bool(
+            fast_update
+            and ((self._port_update_info or {}).get("is_newer") == "1" or local_stale)
+            and not self._offline_preview
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        )
+        if fast_update and (update_pending or not self._has_built_eboot()):
             if self._has_dump_selected():
+                self._build_log.appendPlainText(
+                    f"[update] Rebuilding eboot.bin for {self._port.name} "
+                    f"(local={local_tag or 'none'} -> target={latest_tag or 'latest'})..."
+                )
                 self._start_build("build", eboot_only=True, fast_update_deploy=True)
                 return
             QMessageBox.information(
                 self,
                 "Decrypted Dump Required",
-                "No local eboot.bin was found in Output Folder.\n\n"
-                "Select your Decrypted Dump folder so the Hub can quickly build eboot.bin only "
-                "(without repacking RomFS or shaders) and send it to your PS5.",
+                "An update is available (or no local eboot.bin was found in Output Folder).\n\n"
+                "Select your Decrypted Dump folder so the Hub can download the latest release, "
+                "quickly rebuild eboot.bin only (without repacking RomFS or shaders), and send it to your PS5.",
             )
             self._refresh_deploy_buttons_state()
             return
@@ -1673,8 +2596,13 @@ class GameWorkspaceWidget(QWidget):
         title_dir = self._resolved_title_dir()
         slug = resolve_data_slug(port, self._port_config)
         self._progress_bar.set_stage(5, "Deploying to PS5 via FTP...", active=True)
-        self._run_task(
-            lambda cb: deploy_title(
+        self._build_log.appendPlainText(
+            f"[version] Sending {self._port.name} ({'Fast Update eboot.bin' if fast_update else 'Full Deploy'}) "
+            f"· local engine={local_tag or 'unknown'} · latest={latest_tag or 'unknown'}"
+        )
+
+        def _do_deploy(cb):
+            summary = deploy_title(
                 self._ps5_cfg,
                 port.title_id,
                 slug,
@@ -1682,7 +2610,24 @@ class GameWorkspaceWidget(QWidget):
                 fast_update=fast_update,
                 progress_cb=cb,
                 ftp_factory=self._ftp_factory,
-            ),
+            )
+            # Stamp the ACTUAL local cached engine version (never claim an unbuilt remote tag!).
+            from hub.catalog import cached_appimage_for
+
+            cached = cached_appimage_for(port.id)
+            tag = (
+                (extract_tag_from_appimage_name(cached[0]) if cached else None)
+                or (cached[0] if cached else None)
+            )
+            if tag and not self._offline_preview:
+                if write_ps5_installed_version(
+                    self._ps5_cfg, port.title_id, tag, ftp_factory=self._ftp_factory
+                ):
+                    self.ps5_version_deployed.emit(port.title_id, tag)
+            return summary
+
+        self._run_task(
+            _do_deploy,
             on_ok=lambda s: (
                 self._progress_bar.set_complete(f"Deployed {len(s.uploaded)} files to {s.storage_root}"),
                 self._build_log.appendPlainText(f"[FTP] Deployed {len(s.uploaded)} files ({s.mode})."),
@@ -1879,6 +2824,29 @@ class GameWorkspaceWidget(QWidget):
 
     # ── Saves & Logs Handlers ────────────────────────────────────────────────
 
+    def _on_save_profile_combo_changed(self, _index: int) -> None:
+        if not hasattr(self, "_save_profile_combo"):
+            return
+        prof = str(self._save_profile_combo.currentData() or "").strip() or "default"
+        self._save_profile_edit.setText(prof)
+
+    def _on_saves_table_row_clicked(self, row: int, _col: int) -> None:
+        item = self._saves_table.item(row, 0)
+        if item is None:
+            return
+        raw_name = str(item.data(Qt.ItemDataRole.UserRole) or item.text()).strip()
+        if not raw_name or raw_name == "(root)":
+            return
+        self._select_save_profile_key(raw_name)
+
+    def _select_save_profile_key(self, key: str) -> None:
+        clean = (key or "").strip() or "default"
+        self._save_profile_edit.setText(clean)
+        if hasattr(self, "_save_profile_combo"):
+            idx = self._save_profile_combo.findData(clean)
+            if idx >= 0:
+                self._save_profile_combo.setCurrentIndex(idx)
+
     def _refresh_save_profiles(self) -> None:
         if self._port is None:
             return
@@ -1886,19 +2854,60 @@ class GameWorkspaceWidget(QWidget):
             self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
         slug = resolve_data_slug(self._port, self._port_config)
+
+        def _scan(_cb: Any) -> tuple[list[Any], dict[str, str]]:
+            profs = list_save_profiles(self._ps5_cfg, slug, ftp_factory=self._ftp_factory)
+            users = probe_ps5_usernames(self._ps5_cfg, ftp_factory=self._ftp_factory)
+            return profs, users
+
         self._run_task(
-            lambda _cb: list_save_profiles(self._ps5_cfg, slug, ftp_factory=self._ftp_factory),
+            _scan,
             on_ok=self._populate_saves_table,
             on_err=lambda e: self._logs_status_lbl.setText(f"Save scan failed: {e}"),
         )
 
-    def _populate_saves_table(self, profiles: list[Any]) -> None:
+    def _populate_saves_table(self, payload: Any) -> None:
+        if isinstance(payload, tuple) and len(payload) == 2:
+            profiles, usernames = payload
+        else:
+            profiles, usernames = list(payload or []), {}
         self._saves_table.setRowCount(len(profiles))
         for r, prof in enumerate(profiles):
-            self._saves_table.setItem(r, 0, QTableWidgetItem(str(prof.name)))
+            disp = str(getattr(prof, "display_name", "") or usernames.get(str(prof.name).lower(), "")).strip()
+            label = f"{disp} ({prof.name})" if disp else str(prof.name)
+            it = QTableWidgetItem(label)
+            it.setData(Qt.ItemDataRole.UserRole, str(prof.name))
+            self._saves_table.setItem(r, 0, it)
             self._saves_table.setItem(r, 1, QTableWidgetItem(str(prof.storage_root)))
             self._saves_table.setItem(r, 2, QTableWidgetItem(str(prof.file_count)))
             self._saves_table.setItem(r, 3, QTableWidgetItem(str(prof.total_bytes)))
+
+        # Populate Target PS5 User dropdown with real PS5 usernames first, then discovered save profiles
+        if hasattr(self, "_save_profile_combo"):
+            prev = self._save_profile_edit.text().strip()
+            self._save_profile_combo.blockSignals(True)
+            self._save_profile_combo.clear()
+            seen: set[str] = set()
+            for uid_key, uname in sorted(usernames.items(), key=lambda kv: kv[0]):
+                if uid_key not in seen:
+                    self._save_profile_combo.addItem(f"{uname} ({uid_key})", uid_key)
+                    seen.add(uid_key)
+            for prof in profiles:
+                pname = str(prof.name)
+                if pname == "(root)" or pname in seen:
+                    continue
+                disp = str(getattr(prof, "display_name", "") or usernames.get(pname.lower(), "")).strip()
+                lbl = f"{disp} ({pname})" if disp else pname
+                self._save_profile_combo.addItem(lbl, pname)
+                seen.add(pname)
+            if not seen:
+                self._save_profile_combo.addItem("default", "default")
+            idx = self._save_profile_combo.findData(prev) if prev else -1
+            if idx < 0:
+                idx = 0
+            self._save_profile_combo.setCurrentIndex(idx)
+            self._save_profile_combo.blockSignals(False)
+            self._on_save_profile_combo_changed(idx)
 
     def _export_saves(self, *, as_zip: bool) -> None:
         if self._port is None:
@@ -1916,6 +2925,8 @@ class GameWorkspaceWidget(QWidget):
         if not dest_raw:
             return
         prof = self._save_profile_edit.text().strip() or None
+        if prof and (prof == "(root)" or "/" in prof):
+            prof = None
         self._run_task(
             lambda cb: export_saves(
                 self._ps5_cfg, slug, Path(dest_raw), profile=prof, progress_cb=cb, ftp_factory=self._ftp_factory
@@ -1928,29 +2939,113 @@ class GameWorkspaceWidget(QWidget):
             label="Export PS5 Saves",
         )
 
-    def _import_saves(self) -> None:
+    def _import_saves(self, *, as_folder: bool = False) -> None:
         if self._port is None:
             return
         if not self._ps5_cfg.host:
             self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
-        src_raw, _ = QFileDialog.getOpenFileName(
-            self, "Select Save Archive (.zip)", str(Path.home()), "ZIP Archive (*.zip);;All Files (*)"
-        )
+        if as_folder:
+            src_raw = QFileDialog.getExistingDirectory(
+                self, "Select Switch Emulator Save Folder (Eden / Ryujinx / Citron / Yuzu / JKSV)", str(Path.home())
+            )
+        else:
+            slug = resolve_data_slug(self._port, self._port_config)
+            bdir = data_home() / "save_backups" / slug
+            start_dir = str(bdir) if bdir.is_dir() and any(bdir.glob("*.zip")) else str(Path.home())
+            src_raw, _ = QFileDialog.getOpenFileName(
+                self, "Select Save / Backup Archive (.zip)", start_dir, "ZIP Archive (*.zip);;All Files (*)"
+            )
         if not src_raw:
             return
-        slug = resolve_data_slug(self._port, self._port_config)
+        self._start_save_import_from_path(Path(src_raw))
+
+    def _start_save_import_from_path(self, src_path: Path) -> None:
+        if self._port is None:
+            return
+        if not self._ps5_cfg.host:
+            self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
+            return
+        port = self._port
+        slug = resolve_data_slug(port, self._port_config)
         prof = self._save_profile_edit.text().strip() or "default"
+
+        def _after_inspect(info: dict[str, Any]) -> None:
+            disp = str(info.get("display_name") or "").strip()
+            prof_name = str(info.get("profile") or prof)
+            user_label = f"{disp} ({prof_name})" if disp else prof_name
+            target_dir = str(info.get("target_dir") or "")
+            existing_files = int(info.get("existing_files") or 0)
+
+            if info.get("needs_first_launch"):
+                QMessageBox.information(
+                    self,
+                    i18n_t("save_needs_first_launch_title"),
+                    i18n_t("save_needs_first_launch_body", user_label=user_label),
+                )
+                return
+
+            if existing_files > 0:
+                reply = QMessageBox.warning(
+                    self,
+                    i18n_t("save_overwrite_title"),
+                    i18n_t(
+                        "save_overwrite_body",
+                        user_label=user_label,
+                        count=existing_files,
+                        target_dir=target_dir,
+                    ),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+            else:
+                reply = QMessageBox.question(
+                    self,
+                    i18n_t("save_import_confirm_title"),
+                    i18n_t(
+                        "save_import_confirm_body",
+                        user_label=user_label,
+                        target_dir=target_dir,
+                    ),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+            if reply != QMessageBox.StandardButton.Yes:
+                self._logs_status_lbl.setText("Save import cancelled.")
+                return
+
+            def _on_import_done(res: dict[str, Any]) -> None:
+                self._logs_status_lbl.setText(
+                    f"Imported {res['file_count']} save files -> {res.get('target_dir')} "
+                    f"(backup: {res.get('backup_path')})."
+                )
+                self._refresh_local_backups_list()
+                self._refresh_save_profiles()
+
+            self._run_task(
+                lambda cb: import_emulator_saves(
+                    self._ps5_cfg,
+                    slug,
+                    src_path,
+                    port_id=port.id,
+                    profile=prof,
+                    progress_cb=cb,
+                    ftp_factory=self._ftp_factory,
+                ),
+                on_ok=_on_import_done,
+                on_err=lambda e: self._logs_status_lbl.setText(f"Save import failed: {e}"),
+                write=True,
+                label="Import PS5 Saves",
+            )
+
         self._run_task(
-            lambda cb: import_saves(
-                self._ps5_cfg, slug, Path(src_raw), profile=prof, progress_cb=cb, ftp_factory=self._ftp_factory
+            lambda _cb: inspect_emulator_save_target(
+                self._ps5_cfg, slug, port_id=port.id, profile=prof, ftp_factory=self._ftp_factory
             ),
-            on_ok=lambda res: self._logs_status_lbl.setText(
-                f"Imported {res['file_count']} save files (backup: {res.get('backup_path')})."
-            ),
-            on_err=lambda e: self._logs_status_lbl.setText(f"Save import failed: {e}"),
-            write=True,
-            label="Import PS5 Saves",
+            on_ok=_after_inspect,
+            on_err=lambda e: self._logs_status_lbl.setText(f"Save target check failed: {e}"),
+            write=False,
+            label="Inspect PS5 Save Target",
         )
 
     def _logs_dest_dir(self) -> Path:

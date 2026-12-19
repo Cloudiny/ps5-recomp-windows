@@ -49,7 +49,11 @@ class PortEntry:
     supports_framegen: bool | None = None
     supports_fps_hud: bool | None = None
     supports_hud_position: bool | None = None
+    default_res: str = ""
+    default_fps_cap: int = 0
     default_hud_pos: str = ""
+    default_framegen: str = ""
+    default_fps_hud: bool | None = None
     has_gui: bool | None = None
     local_appimage: str = ""
     local_project_root: str = ""
@@ -76,7 +80,38 @@ class PortEntry:
         supports_framegen = _opt_bool("supports_framegen", "framegen")
         supports_fps_hud = _opt_bool("supports_fps_hud", "fps_hud")
         supports_hud_position = _opt_bool("supports_hud_position", "hud_position")
+        default_res = str(
+            raw.get("default_res")
+            or raw.get("default_resolution")
+            or caps.get("default_res")
+            or caps.get("default_resolution")
+            or ""
+        ).strip()
+        raw_fps_cap = (
+            raw.get("default_fps_cap")
+            if raw.get("default_fps_cap") is not None
+            else (
+                raw.get("default_hz")
+                if raw.get("default_hz") is not None
+                else caps.get("default_fps_cap", caps.get("default_hz"))
+            )
+        )
+        try:
+            default_fps_cap = int(raw_fps_cap) if raw_fps_cap not in (None, "", False) else 0
+        except (TypeError, ValueError):
+            default_fps_cap = 0
         default_hud_pos = str(raw.get("default_hud_pos") or caps.get("default_hud_pos") or "").strip()
+        default_framegen = str(
+            raw.get("default_framegen")
+            or raw.get("default_frame_gen")
+            or caps.get("default_framegen")
+            or caps.get("default_frame_gen")
+            or ""
+        ).strip().lower()
+        raw_def_hud = raw.get("default_fps_hud")
+        if raw_def_hud is None:
+            raw_def_hud = caps.get("default_fps_hud")
+        default_fps_hud: bool | None = None if raw_def_hud is None else bool(raw_def_hud)
         raw_gui = raw.get("has_gui")
         if raw_gui is None and raw.get("headless") is True:
             has_gui: bool | None = False
@@ -106,7 +141,11 @@ class PortEntry:
             supports_framegen=supports_framegen,
             supports_fps_hud=supports_fps_hud,
             supports_hud_position=supports_hud_position,
+            default_res=default_res,
+            default_fps_cap=default_fps_cap,
             default_hud_pos=default_hud_pos,
+            default_framegen=default_framegen,
+            default_fps_hud=default_fps_hud,
             has_gui=has_gui,
             local_appimage=str(raw.get("local_appimage") or "").strip(),
             local_project_root=str(raw.get("local_project_root") or "").strip(),
@@ -121,14 +160,109 @@ SUPPORTED_HUD_POSITIONS: tuple[tuple[str, str], ...] = (
     ("bottom_right", "Bottom-Right"),
 )
 
-BUILTIN_FRAMEGEN_PORTS: frozenset[str] = frozenset({"totk", "dkb", "orbitals"})
-BUILTIN_HUD_POSITION_PORTS: frozenset[str] = frozenset({"bayo2", "bayo3", "fefw", "xc3n2"})
+BUILTIN_FRAMEGEN_PORTS: frozenset[str] = frozenset({"totk", "dkb", "orbitals", "hwai"})
+BUILTIN_HUD_POSITION_PORTS: frozenset[str] = frozenset({"bayo2", "bayo3", "fefw", "xc3n2", "eow", "hwai", "dkb", "totk"})
 BUILTIN_DEFAULT_HUD_POS: dict[str, str] = {
     "bayo2": "top_right",
     "bayo3": "top_right",
     "fefw": "top_right",
+    "totk": "top_right",
     "xc3n2": "bottom_left",
+    "eow": "bottom_left",
+    "hwai": "top_left",
+    "orbitals": "top_left",
+    "dkb": "top_center",
 }
+BUILTIN_DEFAULT_RES: dict[str, str] = {
+    "hwai": "1920x1080",
+}
+BUILTIN_DEFAULT_FPS_CAP: dict[str, int] = {
+    "orbitals": 30,
+    "dkb": 30,
+}
+_DEFAULT_FRAMEGEN_ON_PORTS: frozenset[str] = frozenset({"orbitals", "hwai", "dkb", "totk"})
+
+_RES_ALIASES: dict[str, str] = {
+    "3840x2160": "3840x2160",
+    "2160": "3840x2160",
+    "2160p": "3840x2160",
+    "4k": "3840x2160",
+    "2560x1440": "2560x1440",
+    "1440": "2560x1440",
+    "1440p": "2560x1440",
+    "1920x1080": "1920x1080",
+    "1080": "1920x1080",
+    "1080p": "1920x1080",
+    "1280x720": "1280x720",
+    "720": "1280x720",
+    "720p": "1280x720",
+}
+
+
+def resolve_default_resolution(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> str:
+    """Return canonical default PS5 output resolution ('2560x1440', '1920x1080', etc.) for *port*."""
+    caps = (port_config or {}).get("capabilities") if isinstance((port_config or {}).get("capabilities"), dict) else {}
+    for cand in (
+        (port_config or {}).get("default_res"),
+        (port_config or {}).get("default_resolution"),
+        caps.get("default_res"),
+        caps.get("default_resolution"),
+        getattr(port, "default_res", ""),
+        BUILTIN_DEFAULT_RES.get(port.id.strip().lower(), ""),
+    ):
+        norm = _RES_ALIASES.get(str(cand or "").strip().lower())
+        if norm:
+            return norm
+    return "2560x1440"
+
+
+def resolve_default_fps_cap(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> int:
+    """Return canonical default FPS/Hz target (30, 60, or 120) for *port*."""
+    caps = (port_config or {}).get("capabilities") if isinstance((port_config or {}).get("capabilities"), dict) else {}
+    for cand in (
+        (port_config or {}).get("default_fps_cap"),
+        (port_config or {}).get("default_hz"),
+        caps.get("default_fps_cap"),
+        caps.get("default_hz"),
+        getattr(port, "default_fps_cap", 0) or None,
+        BUILTIN_DEFAULT_FPS_CAP.get(port.id.strip().lower()),
+    ):
+        if cand in (None, "", False):
+            continue
+        try:
+            v = int(cand)
+        except (TypeError, ValueError):
+            continue
+        if v <= 30:
+            return 30
+        if v >= 120:
+            return 120
+        return 60
+    return 60
+
+
+def resolve_default_fps_hud(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> bool:
+    """Return default FPS HUD enabled state for *port*."""
+    if not port_supports_fps_hud(port, port_config):
+        return False
+    caps = (port_config or {}).get("capabilities") if isinstance((port_config or {}).get("capabilities"), dict) else {}
+    for cand in (
+        (port_config or {}).get("default_fps_hud"),
+        caps.get("default_fps_hud"),
+        getattr(port, "default_fps_hud", None),
+    ):
+        if cand is not None:
+            return bool(cand)
+    return True
 
 
 def port_supports_framegen(
@@ -178,6 +312,32 @@ def port_supports_fps_hud(
     if getattr(port, "supports_fps_hud", None) is not None:
         return bool(port.supports_fps_hud)
     return port_supports_hud_position(port, port_config)
+
+
+def resolve_default_framegen(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> str:
+    """Return default FrameGen value ('fsr3' or 'off') for *port*."""
+    if not port_supports_framegen(port, port_config):
+        return "off"
+    valid = {"off", "fsr3"}
+    caps = (port_config or {}).get("capabilities") if isinstance((port_config or {}).get("capabilities"), dict) else {}
+    for cand in (
+        (port_config or {}).get("default_framegen"),
+        (port_config or {}).get("default_frame_gen"),
+        caps.get("default_framegen"),
+        caps.get("default_frame_gen"),
+        getattr(port, "default_framegen", None),
+    ):
+        val = str(cand or "").strip().lower()
+        if val in valid:
+            return val
+        if val in ("on", "true", "1", "2x"):
+            return "fsr3"
+    if (port.id or "").lower() in _DEFAULT_FRAMEGEN_ON_PORTS:
+        return "fsr3"
+    return "off"
 
 
 def resolve_default_hud_pos(
@@ -380,7 +540,7 @@ def set_port_paths(
 
 def get_start_fullscreen() -> bool:
     """Return whether the Hub should launch in fullscreen mode by default."""
-    return bool(load_prefs().get("start_fullscreen", False))
+    return bool(load_prefs().get("start_fullscreen", True))
 
 
 def set_start_fullscreen(enabled: bool) -> None:

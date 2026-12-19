@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
+import shutil
 import tempfile
 import urllib.parse
 import zipfile
@@ -49,6 +51,87 @@ def sanitize_text(text: str) -> str:
     out = _UNIX_HOME_RE.sub(r"\1<USER>", out)
     out = _WIN_HOME_RE.sub(r"\1<USER>", out)
     return out
+
+
+def _probe_memory_gib() -> tuple[float | None, float | None]:
+    """Return (total_gib, available_gib) using stdlib only (no psutil required)."""
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            vals: dict[str, int] = {}
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    vals[parts[0][:-1]] = int(parts[1])
+            tot = vals.get("MemTotal")
+            avail = vals.get("MemAvailable")
+            return (
+                round(tot / (1024 * 1024), 1) if tot else None,
+                round(avail / (1024 * 1024), 1) if avail else None,
+            )
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                gib = float(1024 ** 3)
+                return round(stat.ullTotalPhys / gib, 1), round(stat.ullAvailPhys / gib, 1)
+        except Exception:
+            pass
+    return None, None
+
+
+def collect_host_diagnostics(
+    *,
+    port_version: str | None = None,
+    target_dir: Path | None = None,
+) -> dict[str, str]:
+    """Collect a sanitized hardware & environment summary (no usernames, paths, or LAN IPs)."""
+    total_gib, avail_gib = _probe_memory_gib()
+    if total_gib is not None and avail_gib is not None:
+        ram_str = f"{total_gib:.1f} GiB total ({avail_gib:.1f} GiB available)"
+    elif total_gib is not None:
+        ram_str = f"{total_gib:.1f} GiB total"
+    else:
+        ram_str = "unknown"
+
+    disk_probe = Path(target_dir) if target_dir is not None else data_home()
+    while not disk_probe.exists() and disk_probe.parent != disk_probe:
+        disk_probe = disk_probe.parent
+    try:
+        free_gib = shutil.disk_usage(disk_probe).free / float(1024 ** 3)
+        disk_str = f"{free_gib:.1f} GiB free"
+    except Exception:
+        disk_str = "unknown"
+
+    diag = {
+        "hub_version": f"PS5RecompHub v{__version__}",
+        "host_os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "python": platform.python_version(),
+        "cpu_cores": str(os.cpu_count() or "unknown"),
+        "ram": ram_str,
+        "disk_free": disk_str,
+    }
+    if port_version and str(port_version).strip():
+        diag["port_engine_version"] = sanitize_text(str(port_version).strip())
+    return diag
 
 
 def _extract_log_excerpt(logs: list[RemoteLogFile]) -> str:
@@ -120,6 +203,7 @@ def create_bug_report_bundle(
     issue_title: str = "",
     description: str = "",
     build_log: str = "",
+    port_version: str | None = None,
     screenshots: list[Path] | None = None,
     out_dir: Path | None = None,
     progress_cb: Callable[[str], None] | None = None,
@@ -158,12 +242,18 @@ def create_bug_report_bundle(
         clean_desc = sanitize_text(description.strip()) or "_No description provided._"
         clean_build_log = sanitize_text(build_log.strip()) if build_log and build_log.strip() else ""
         excerpt = _extract_log_excerpt(pulled_logs)
+        diag = collect_host_diagnostics(port_version=port_version, target_dir=dest_root)
 
         body_parts = [
             f"## {port.name} (`{port.title_id}`)",
             "",
-            f"- **Hub Version:** `PS5RecompHub v{__version__}`",
-            f"- **Host OS:** `{platform.system()} {platform.release()}`",
+            f"- **Hub Version:** `{diag['hub_version']}`",
+        ]
+        if diag.get("port_engine_version"):
+            body_parts.append(f"- **Port Engine Version:** `{diag['port_engine_version']}`")
+        body_parts.extend([
+            f"- **Host OS:** `{diag['host_os']}`",
+            f"- **CPU / RAM / Disk:** `{diag['cpu_cores']} cores` · `{diag['ram']}` · `{diag['disk_free']}`",
             f"- **PS5 Storage Target:** `{ps5_cfg.storage_root}`",
             f"- **Diagnostic Archive:** `{zip_path.name}` *(drag & drop this `.zip` into the GitHub Issue box)*",
             f"- **Log Collection:** {ps5_note}"
@@ -171,7 +261,7 @@ def create_bug_report_bundle(
             "",
             "### Description / Steps to Reproduce",
             clean_desc,
-        ]
+        ])
         if clean_build_log:
             tail_lines = clean_build_log.splitlines()[-35:]
             tail_txt = "\n".join(tail_lines)[-2200:]
@@ -196,6 +286,7 @@ def create_bug_report_bundle(
         try:
             with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("report.md", issue_body.encode("utf-8"))
+                zf.writestr("diagnostics.json", json.dumps(diag, indent=2).encode("utf-8"))
                 used_log_names: set[str] = set()
                 if clean_build_log:
                     zf.writestr("logs/hub_build.log", (clean_build_log + "\n").encode("utf-8"))

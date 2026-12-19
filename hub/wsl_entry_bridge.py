@@ -551,7 +551,7 @@ def run_hub_entry(action: str, payload: dict[str, Any], *, native_linux: bool = 
         if action == "ffpkg":
             action = "build"
             options["pack_ffpkg"] = True
-        for meta_key in ("family", "action", "out_ffpkg", "ffpkg_out", "storage_root", "eboot_only"):
+        for meta_key in ("family", "action", "ffpkg_out"):
             options.pop(meta_key, None)
         try:
             from builder import cli as port_cli  # type: ignore[import-not-found]
@@ -562,10 +562,15 @@ def run_hub_entry(action: str, payload: dict[str, Any], *, native_linux: bool = 
                 else getattr(port_cli, "run_full_build", None)
             )
             if callable(target_fn):
-                accepted = set(inspect.signature(target_fn).parameters.keys())
-                # Keep title_dir because orbitals wsl_entry reads options["title_dir"] before dispatching
-                accepted.add("title_dir")
-                options = {k: v for k, v in options.items() if k in accepted and v is not None}
+                params = inspect.signature(target_fn).parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_varkw:
+                    options = {k: v for k, v in options.items() if v is not None}
+                else:
+                    accepted = set(params.keys())
+                    # Keep title_dir because orbitals wsl_entry reads options["title_dir"] before dispatching
+                    accepted.add("title_dir")
+                    options = {k: v for k, v in options.items() if k in accepted and v is not None}
         except Exception:
             pass
 

@@ -54,6 +54,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -63,6 +64,8 @@ from PyQt6.QtWidgets import (
 )
 
 from hub import APP_NAME, APP_TITLE, DISTRO, GITHUB_PROFILE_URL, HUB_URL, SUPPORT_URL, __version__, data_home, hub_root
+from hub.diagnostics import run_environment_doctor
+from hub.i18n import get_language, set_language, t
 from hub.catalog import (
     PortEntry,
     cached_appimage_for,
@@ -86,15 +89,22 @@ from hub.ps5_ftp import (
     PS5ConnectionConfig,
     load_ps5_config,
     probe_ps5_connection,
+    probe_ps5_free_space,
+    probe_ps5_installed_versions,
     save_ps5_config,
+    storage_bar_color,
 )
 from hub.updater import (
     HubUpdateInfo,
     apply_linux_appimage_update,
     apply_windows_core_update,
     check_for_hub_update,
+    classify_release_update_mode,
     download_verified_asset,
+    extract_tag_from_appimage_name,
+    is_newer_version,
     relaunch_hub,
+    strip_support_from_notes,
 )
 from hub.wsl_runtime import (
     RuntimeStatus,
@@ -236,19 +246,155 @@ class UpdateCheckThread(QThread):
             self.found.emit(None)
 
 
+def _fetch_latest_release_via_atom(repo: str, timeout: float = 5.0) -> tuple[str, str, str] | None:
+    """Zero-rate-limit fallback using GitHub's public ``releases.atom`` feed."""
+    import html as _html
+    import re as _re
+    import urllib.request as _ureq
+    import xml.etree.ElementTree as _ET
+    from hub import urlopen_tls
+
+    url = f"https://github.com/{repo}/releases.atom"
+    req = _ureq.Request(url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
+    with urlopen_tls(req, timeout=timeout) as resp:
+        xml_text = resp.read().decode("utf-8", errors="ignore")
+    root = _ET.fromstring(xml_text)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    entry = root.find("a:entry", ns)
+    if entry is None:
+        return None
+    link_el = entry.find("a:link", ns)
+    html_url = link_el.attrib.get("href", "") if link_el is not None else ""
+    latest_tag = html_url.rstrip("/").split("/")[-1].strip()
+    if not latest_tag:
+        return None
+    raw_html = entry.findtext("a:content", "", ns) or ""
+    # Convert HTML release body to clean plain/markdown lines for classifier & What's New dialog
+    txt = _re.sub(r"(?i)<br\s*/?>", "\n", raw_html)
+    txt = _re.sub(r"(?i)</(?:p|div|li|h[1-6]|ul|ol|blockquote)>", "\n", txt)
+    txt = _re.sub(r"(?i)<li[^>]*>", "- ", txt)
+    txt = _re.sub(r"(?i)<h[1-6][^>]*>", "### ", txt)
+    txt = _re.sub(r"<[^>]+>", "", txt)
+    txt = _html.unescape(txt)
+    return latest_tag, txt, html_url
+
+
+class PortUpdatesProbeThread(QThread):
+    """Silently check GitHub Releases (with Atom zero-rate-limit fallback & 15m cache)."""
+
+    probed = pyqtSignal(dict)
+
+    def __init__(self, ports: list[PortEntry], parent: Any = None, *, force: bool = False) -> None:
+        super().__init__(parent)
+        self._ports = list(ports)
+        self._force = force
+
+    def run(self) -> None:
+        import json as _json
+        import time as _time
+        import urllib.request as _ureq
+        from hub import urlopen_tls
+
+        prefs = load_prefs()
+        cached_map = prefs.get("port_updates_cache") if isinstance(prefs.get("port_updates_cache"), dict) else {}
+        cached_ts = float(prefs.get("port_updates_cache_ts") or 0.0)
+        now = _time.time()
+        # Use cached GitHub release metadata for 15 minutes unless forced (avoids 60 req/hr API limit).
+        if not self._force and cached_map and (now - cached_ts) < 900.0:
+            refreshed: dict[str, dict[str, str]] = {}
+            for port in self._ports:
+                item = cached_map.get(port.id)
+                if not isinstance(item, dict) or not item.get("tag"):
+                    continue
+                latest_tag = str(item["tag"])
+                cached = cached_appimage_for(port.id)
+                cached_tag = cached[0] if cached else None
+                cached_ver = extract_tag_from_appimage_name(cached_tag or "") or cached_tag
+                is_new = bool(cached_ver and is_newer_version(latest_tag, cached_ver))
+                refreshed[port.id] = {**item, "cached_tag": cached_tag or "", "is_newer": "1" if is_new else "0"}
+            if refreshed:
+                self.probed.emit(refreshed)
+                return
+
+        results: dict[str, dict[str, str]] = {}
+        api_rate_limited = False
+        for port in self._ports:
+            repo = (port.repo or "").strip()
+            if not repo or port.release_soon:
+                continue
+            latest_tag = ""
+            notes = ""
+            html_url = ""
+            if not api_rate_limited:
+                try:
+                    url = f"https://api.github.com/repos/{repo}/releases/latest"
+                    req = _ureq.Request(url, headers={"User-Agent": f"{APP_NAME}/{__version__}", "Accept": "application/json"})
+                    with urlopen_tls(req, timeout=5.0) as resp:
+                        data = _json.loads(resp.read().decode("utf-8"))
+                    latest_tag = str(data.get("tag_name") or "").strip()
+                    notes = str(data.get("body") or "")
+                    html_url = str(data.get("html_url") or "")
+                except Exception as exc:
+                    if "403" in str(exc) or "429" in str(exc):
+                        api_rate_limited = True
+            if not latest_tag:
+                try:
+                    atom_res = _fetch_latest_release_via_atom(repo, timeout=5.0)
+                    if atom_res is not None:
+                        latest_tag, notes, html_url = atom_res
+                except Exception:
+                    continue
+            if not latest_tag:
+                continue
+            cached = cached_appimage_for(port.id)
+            cached_tag = cached[0] if cached else None
+            cached_ver = extract_tag_from_appimage_name(cached_tag or "") or cached_tag
+            is_new = bool(cached_ver and is_newer_version(latest_tag, cached_ver))
+            results[port.id] = {
+                "tag": latest_tag,
+                "cached_tag": cached_tag or "",
+                "mode": classify_release_update_mode(notes),
+                "notes": strip_support_from_notes(notes),
+                "url": html_url,
+                "is_newer": "1" if is_new else "0",
+            }
+        if results:
+            try:
+                save_prefs(port_updates_cache=results, port_updates_cache_ts=now)
+            except Exception:
+                pass
+        self.probed.emit(results)
+
+
 class PS5ProbeThread(QThread):
     probed = pyqtSignal(object, list, str)
+    space_probed = pyqtSignal(object, object, object)
+    versions_probed = pyqtSignal(object, dict)
 
-    def __init__(self, cfg: PS5ConnectionConfig, parent: Any = None) -> None:
+    def __init__(self, cfg: PS5ConnectionConfig, parent: Any = None, *, title_ids: list[str] | None = None) -> None:
         super().__init__(parent)
         self._cfg = cfg
+        self._title_ids = list(title_ids or [])
 
     def run(self) -> None:
         try:
             roots = list(probe_ps5_connection(self._cfg))
             self.probed.emit(self._cfg, roots, "")
+            try:
+                free_b, total_b = probe_ps5_free_space(self._cfg)
+                self.space_probed.emit(self._cfg, free_b, total_b)
+            except Exception:
+                self.space_probed.emit(self._cfg, None, None)
+            if self._title_ids:
+                try:
+                    vers = probe_ps5_installed_versions(self._cfg, self._title_ids)
+                    self.versions_probed.emit(self._cfg, vers)
+                except Exception:
+                    self.versions_probed.emit(self._cfg, {})
         except Exception as exc:
             self.probed.emit(self._cfg, [], str(exc))
+            self.space_probed.emit(self._cfg, None, None)
+            self.versions_probed.emit(self._cfg, {})
 
 
 class HubUpdateWorker(QThread):
@@ -415,12 +561,14 @@ class TiltCardWidget(QWidget):
         *,
         lang: str = "en",
         compact: bool = False,
+        grid_mode: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.port = port
         self.lang = "en"
         self.compact = compact
+        self.grid_mode = grid_mode
         self._focused = True
         self._base_yaw = 0.0
         self._hover_yaw = 0.0
@@ -436,9 +584,14 @@ class TiltCardWidget(QWidget):
         self._mouse_nx = 0.0
         self._mouse_ny = 0.0
         self._hovered = False
+        self._sliding = False
         self._busy_pct: int | None = None
         self._busy_text = ""
         self._cached_tag: str | None = None
+        self._update_tag: str | None = None
+        self._latest_tag: str | None = None
+        self._ps5_version: str | None = None
+        self._update_mode: str = "unknown"
         self._star_count: int | None = None
         self._cover_pixmap: QPixmap | None = None
         self._video_thumb_pixmap: QPixmap | None = None
@@ -446,6 +599,7 @@ class TiltCardWidget(QWidget):
         self._art_cache_key: tuple[Any, ...] | None = None
         self._fg_cache: QPixmap | None = None
         self._fg_cache_key: tuple[Any, ...] | None = None
+        self._glare_sprite: QPixmap | None = None
         self._cover_btn_rect = QRectF()
         self._video_tile_local_rect = QRectF()
         self._video_tile_rect = QRectF()
@@ -468,7 +622,7 @@ class TiltCardWidget(QWidget):
             self.setFixedSize(420, 620)
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(16)
+        self._anim_timer.setInterval(24)
         self._anim_timer.timeout.connect(self._on_anim_tick)
 
         self.refresh_cached_state()
@@ -476,6 +630,8 @@ class TiltCardWidget(QWidget):
 
     def glow_pad(self) -> float:
         h = float(self.height())
+        if self.grid_mode:
+            return max(24.0, min(32.0, h * 0.06))
         if self.compact:
             return max(46.0, min(68.0, h * 0.115))
         return max(66.0, h * 0.135)
@@ -512,6 +668,27 @@ class TiltCardWidget(QWidget):
         new_tag = cached[0] if cached else None
         if new_tag != self._cached_tag:
             self._cached_tag = new_tag
+            self._fg_cache = None
+            self.update()
+
+    def set_update_info(
+        self,
+        tag: str | None,
+        mode: str = "unknown",
+        *,
+        latest_tag: str | None = None,
+        ps5_version: str | None = None,
+    ) -> None:
+        if (
+            tag != self._update_tag
+            or mode != self._update_mode
+            or latest_tag != self._latest_tag
+            or ps5_version != self._ps5_version
+        ):
+            self._update_tag = tag
+            self._update_mode = mode
+            self._latest_tag = latest_tag
+            self._ps5_version = ps5_version
             self._fg_cache = None
             self.update()
 
@@ -601,11 +778,11 @@ class TiltCardWidget(QWidget):
     def tick_animation(self) -> bool:
         target_yaw = self._base_yaw + (self._hover_yaw if (self._focused or self.compact) else 0.0)
         target_pitch = self._hover_pitch if (self._focused or self.compact) else 0.0
-        lerp = 0.34 if self._hovered else 0.12
+        lerp = 0.48 if self._hovered else 0.18
         self._cur_yaw += (target_yaw - self._cur_yaw) * lerp
         self._cur_pitch += (target_pitch - self._cur_pitch) * lerp
-        self._cur_scale += (self._tgt_scale - self._cur_scale) * 0.22
-        self._glare_alpha += (self._tgt_glare_alpha - self._glare_alpha) * (0.28 if self._hovered else 0.12)
+        self._cur_scale += (self._tgt_scale - self._cur_scale) * 0.30
+        self._glare_alpha += (self._tgt_glare_alpha - self._glare_alpha) * (0.38 if self._hovered else 0.16)
 
         if self._sheen_active:
             self._sheen_pos += 0.065
@@ -693,7 +870,15 @@ class TiltCardWidget(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             card_pos = self._to_card_base_pos(pos)
             fg_pos = card_pos - self._last_par
-            self._press_pos = pos if self._card_rect().contains(card_pos) else None
+            if not self._card_rect().contains(card_pos):
+                self._press_pos = None
+                stage = self.parentWidget()
+                if isinstance(stage, CarouselStage) and stage._click_card_at(self.mapToParent(pos)):
+                    event.accept()
+                    return
+                super().mousePressEvent(event)
+                return
+            self._press_pos = pos
             self._drag_swiped = False
             if (self._focused or self.compact) and self._cta_btn_rect.contains(fg_pos):
                 self._press_pos = None
@@ -749,6 +934,8 @@ class TiltCardWidget(QWidget):
             self._video_thumb_pixmap is not None,
             self.port.id,
         )
+        if self._sliding and self._art_cache is not None:
+            return self._art_cache
         if self._art_cache is not None and self._art_cache_key == key:
             return self._art_cache
 
@@ -756,7 +943,7 @@ class TiltCardWidget(QWidget):
         ph = max(1, int(round(h * dpr)))
         pm = QPixmap(pw, ph)
         pm.setDevicePixelRatio(dpr)
-        pm.fill(QColor("#070b14"))
+        pm.fill(Qt.GlobalColor.transparent)
 
         pt = QPainter(pm)
         pt.setRenderHints(
@@ -765,6 +952,11 @@ class TiltCardWidget(QWidget):
             | QPainter.RenderHint.TextAntialiasing
         )
         full = QRectF(0.0, 0.0, float(w), float(h))
+        radius = 16.0 if not self.compact else 13.0
+        art_clip = QPainterPath()
+        art_clip.addRoundedRect(full, radius, radius)
+        pt.setClipPath(art_clip)
+        pt.fillRect(full, QColor("#070b14"))
 
         if self._cover_pixmap is not None:
             scaled = self._cover_pixmap.scaled(
@@ -868,11 +1060,16 @@ class TiltCardWidget(QWidget):
             self._focused,
             self._cta_hovered,
             self._cached_tag,
+            self._update_tag,
+            self._latest_tag,
+            self._ps5_version,
             self._star_count,
             self._cover_pixmap is not None,
             self._video_thumb_pixmap is not None,
             self.compact,
         )
+        if self._sliding and self._fg_cache is not None:
+            return self._fg_cache
         if self._fg_cache is not None and self._fg_cache_key == key:
             return self._fg_cache
 
@@ -935,12 +1132,65 @@ class TiltCardWidget(QWidget):
                 p.setPen(QColor("#fde68a"))
                 p.drawText(srect, Qt.AlignmentFlag.AlignCenter, star_txt)
 
-        # Status badge below Title ID
-        if self._cached_tag:
-            badge_txt = f"✓ {self._cached_tag}"
-            bg = QColor(20, 110, 80, 218)
-            bd = QColor(74, 222, 128, 175)
+        # Status badges below Title ID (two pills when update available: installed + new)
+        installed_ver = self._ps5_version
+        cached_ver = extract_tag_from_appimage_name(self._cached_tag or "") or self._cached_tag
+        cur_ver = (
+            installed_ver
+            if (installed_ver and installed_ver != "installed")
+            else cached_ver
+        )
+        second_badge: tuple[str, QColor, QColor, QColor] | None = None
+        if self._latest_tag and cur_ver and is_newer_version(self._latest_tag, cur_ver):
+            badge_txt = f"{cur_ver}"
+            bg = QColor(154, 52, 18, 232)
+            bd = QColor(251, 146, 60, 225)
+            fg = QColor("#ffedd5")
+            second_badge = (
+                f"▲ New {self._latest_tag}",
+                QColor(120, 72, 12, 238),
+                QColor(251, 191, 36, 235),
+                QColor("#fef08a"),
+            )
+        elif self._latest_tag and installed_ver == "installed":
+            badge_txt = "PS5 Installed"
+            bg = QColor(154, 52, 18, 232)
+            bd = QColor(251, 146, 60, 225)
+            fg = QColor("#ffedd5")
+            second_badge = (
+                f"▲ New {self._latest_tag}",
+                QColor(120, 72, 12, 238),
+                QColor(251, 191, 36, 235),
+                QColor("#fef08a"),
+            )
+        elif self._latest_tag and cur_ver:
+            badge_txt = f"✓ {cur_ver} · Up to date"
+            bg = QColor(20, 110, 80, 225)
+            bd = QColor(74, 222, 128, 195)
             fg = QColor("#d9fff0")
+        elif self._update_tag:
+            badge_txt = f"▲ New {self._update_tag}"
+            bg = QColor(154, 52, 18, 232)
+            bd = QColor(251, 146, 60, 225)
+            fg = QColor("#ffedd5")
+        elif installed_ver:
+            if installed_ver != "installed":
+                badge_txt = f"● PS5 {installed_ver}"
+            else:
+                badge_txt = "● Installed on PS5"
+            bg = QColor(30, 41, 59, 225)
+            bd = QColor(148, 163, 184, 175)
+            fg = QColor("#e2e8f0")
+        elif self._cached_tag:
+            badge_txt = f"● {cached_ver or self._cached_tag}"
+            bg = QColor(30, 41, 59, 218)
+            bd = QColor(148, 163, 184, 165)
+            fg = QColor("#e2e8f0")
+        elif self._latest_tag:
+            badge_txt = f"● {self._latest_tag}"
+            bg = QColor(15, 52, 96, 218)
+            bd = QColor(56, 189, 248, 185)
+            fg = QColor("#e0f2fe")
         elif self.port.release_soon:
             badge_txt = tr["release_soon"].upper()
             bg = QColor(120, 86, 20, 212)
@@ -955,13 +1205,26 @@ class TiltCardWidget(QWidget):
         bfont = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
         p.setFont(bfont)
         bfm = QFontMetrics(bfont)
-        bw = min(float(w - 28), bfm.horizontalAdvance(badge_txt) + 16.0)
+        bw = min(float(w - 28), bfm.horizontalAdvance(badge_txt) + 14.0)
         brect = QRectF(12.0, pill_rect.bottom() + 6.0, bw, 19.0)
         p.setPen(QPen(bd, 1.0))
         p.setBrush(bg)
         p.drawRoundedRect(brect, 9.5, 9.5)
         p.setPen(fg)
         p.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+        if second_badge is not None:
+            s_txt, s_bg, s_bd, s_fg = second_badge
+            sbw = bfm.horizontalAdvance(s_txt) + 14.0
+            sx2 = brect.right() + 5.0
+            if sx2 + sbw <= float(w - 12):
+                srect2 = QRectF(sx2, brect.top(), sbw, 19.0)
+            else:
+                srect2 = QRectF(12.0, brect.bottom() + 4.0, min(float(w - 28), sbw), 19.0)
+            p.setPen(QPen(s_bd, 1.0))
+            p.setBrush(s_bg)
+            p.drawRoundedRect(srect2, 9.5, 9.5)
+            p.setPen(s_fg)
+            p.drawText(srect2, Qt.AlignmentFlag.AlignCenter, s_txt)
 
         # ── Bottom Compact Floating Frosted Glass Footer Bar (~58-72px) ───────
         footer_h = max(56.0, min(72.0, float(h) * 0.16))
@@ -1189,6 +1452,22 @@ class TiltCardWidget(QWidget):
         self._fg_cache_key = key
         return pm
 
+    def _ensure_glare_sprite(self) -> QPixmap:
+        if self._glare_sprite is not None:
+            return self._glare_sprite
+        sz = 96
+        pm = QPixmap(sz, sz)
+        pm.fill(Qt.GlobalColor.transparent)
+        gp = QPainter(pm)
+        g = QRadialGradient(QPointF(sz * 0.5, sz * 0.5), sz * 0.5)
+        g.setColorAt(0.0, QColor(255, 252, 240, 82))
+        g.setColorAt(0.45, QColor(255, 245, 210, 28))
+        g.setColorAt(1.0, QColor(255, 255, 255, 0))
+        gp.fillRect(0, 0, sz, sz, g)
+        gp.end()
+        self._glare_sprite = pm
+        return pm
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHints(
@@ -1201,7 +1480,9 @@ class TiltCardWidget(QWidget):
         radius = 16.0 if not self.compact else 13.0
         accent = _color(self.port.accent, "#1a75ff")
         accent2 = _color(self.port.accent2, "#f5c542")
-        dpr = max(1.0, float(self.devicePixelRatioF()))
+        # Cap raster cache DPR on large 1440p/4K cards so 3D projective warp stays buttery on CPU.
+        raw_dpr = max(1.0, float(self.devicePixelRatioF()))
+        dpr = 1.0 if card.height() >= 440.0 else min(1.5, raw_dpr)
 
         # 3D perspective transform around card center (±12° yaw/pitch + 1.02x hover pop)
         tf = QTransform()
@@ -1216,10 +1497,10 @@ class TiltCardWidget(QWidget):
         self._last_tf = QTransform(tf)
         p.setTransform(tf)
 
-        # Layer 0: Soft 5-step feathered 3D-tilting ambient outer glow (max spread 26px)
+        # Layer 0: Lightweight 2-pass feathered 3D-tilting ambient outer glow (fast CPU raster)
         if self._focused or self._hovered:
             glow_boost = 1.25 if (self._focused and self._hovered) else (1.0 if self._focused else 0.65)
-            for spread, base_a in ((26.0, 8), (19.0, 14), (13.0, 22), (7.5, 34), (3.5, 52)):
+            for spread, base_a in ((18.0, 22), (7.0, 50)):
                 c_glow = _blend(accent, accent2, 0.35)
                 c_glow.setAlpha(int(min(255, base_a * glow_boost)))
                 p.setPen(Qt.PenStyle.NoPen)
@@ -1230,46 +1511,38 @@ class TiltCardWidget(QWidget):
                     radius + spread * 0.4,
                 )
 
-        clip = QPainterPath()
-        clip.addRoundedRect(card, radius, radius)
-        p.save()
-        p.setClipPath(clip)
-
-        # Layer 1: Blit cached art backdrop with reverse parallax (-yaw*0.38, +pitch*0.38)
+        # Layer 1: Blit pre-rounded cached art backdrop (avoids slow projective QPainterPath clip!)
         art_pm = self._ensure_art_cache(card, dpr, accent, accent2)
-        bg_dx = -self._cur_yaw * 0.38
-        bg_dy = self._cur_pitch * 0.38
-        art_dest = card.adjusted(-10.0 + bg_dx, -10.0 + bg_dy, 10.0 + bg_dx, 10.0 + bg_dy)
-        p.drawPixmap(art_dest, art_pm, QRectF(art_pm.rect()))
+        p.drawPixmap(card, art_pm, QRectF(art_pm.rect()))
 
-        # Layer 2: Interactive radial specular glare (Overlay) + focus sheen beam
+        # Layer 2: Fast pre-rendered radial glare sprite (100x faster than projective QRadialGradient)
         if self._glare_alpha > 0.01:
-            gx = cx + self._mouse_nx * (card.width() * 0.48)
-            gy = cy + self._mouse_ny * (card.height() * 0.48)
-            glare = QRadialGradient(QPointF(gx, gy), max(card.width(), card.height()) * 0.62)
-            glare.setColorAt(0.0, QColor(255, 252, 240, int(115 * self._glare_alpha)))
-            glare.setColorAt(
-                0.40,
-                QColor(accent2.red(), accent2.green(), accent2.blue(), int(46 * self._glare_alpha)),
-            )
-            glare.setColorAt(1.0, QColor(255, 255, 255, 0))
+            g_sprite = self._ensure_glare_sprite()
+            gx = cx + self._mouse_nx * (card.width() * 0.32)
+            gy = cy + self._mouse_ny * (card.height() * 0.32)
+            gr = min(card.width(), card.height()) * 0.48
             p.save()
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Overlay)
-            p.fillRect(card, glare)
+            p.setOpacity(min(1.0, self._glare_alpha))
+            p.drawPixmap(QRectF(gx - gr, gy - gr, gr * 2.0, gr * 2.0), g_sprite, QRectF(g_sprite.rect()))
             p.restore()
 
         if self._sheen_active:
+            clip = QPainterPath()
+            clip.addRoundedRect(card, radius, radius)
+            p.save()
+            p.setClipPath(clip)
             sx = card.left() + self._sheen_pos * card.width()
             beam = QLinearGradient(sx - 90.0, card.top(), sx + 90.0, card.bottom())
             beam.setColorAt(0.0, QColor(255, 255, 255, 0))
             beam.setColorAt(0.5, QColor(255, 252, 240, 76))
             beam.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(card, beam)
+            p.restore()
 
-        # Layer 3: Blit cached foreground HUD with forward parallax (+yaw*1.0, -pitch*1.0)
+        # Layer 3: Blit cached foreground HUD with subtle forward parallax
         fg_pm = self._ensure_fg_cache(card, dpr, accent, accent2)
-        par_x = self._cur_yaw * 1.0
-        par_y = -self._cur_pitch * 1.0
+        par_x = self._cur_yaw * 0.65
+        par_y = -self._cur_pitch * 0.65
         self._last_par = QPointF(par_x, par_y)
         fg_dest = card.translated(par_x, par_y)
         p.drawPixmap(fg_dest, fg_pm, QRectF(fg_pm.rect()))
@@ -1306,11 +1579,11 @@ class TiltCardWidget(QWidget):
                 QFontMetrics(bfont).elidedText(label, Qt.TextElideMode.ElideRight, int(cta_r.width() - 12)),
             )
 
-        # Subtle side-card dimming when unfocused
+        # Subtle side-card dimming when unfocused (pre-rounded, no projective clip)
         if not self._focused and not self.compact:
-            p.fillRect(card, QColor(6, 10, 18, 86))
-
-        p.restore()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(6, 10, 18, 86))
+            p.drawRoundedRect(card, radius, radius)
 
         # Crisp luminous metallic border around card
         border_grad = QLinearGradient(card.topLeft(), card.bottomRight())
@@ -1385,10 +1658,44 @@ class CarouselStage(QWidget):
         self._slide_anim.setDuration(300)
         self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._slide_anim.valueChanged.connect(self._on_slide_value)
+        self._slide_anim.finished.connect(self._on_slide_finished)
 
     def _on_slide_value(self, val: Any) -> None:
         self._scroll_pos = float(val)
         self._layout_cards()
+
+    def _on_slide_finished(self) -> None:
+        for card in self._cards:
+            if card._sliding:
+                card._sliding = False
+                if card.isVisible():
+                    card.update()
+
+    def _click_card_at(self, stage_pos: QPointF) -> bool:
+        """Hit-test visible cards front-to-back using actual visible card_rect (ignoring glow_pad)."""
+        if not self._cards:
+            return False
+        n = len(self._cards)
+        cur = self._scroll_pos % n
+        candidates: list[tuple[float, int, TiltCardWidget]] = []
+        for idx, card in enumerate(self._cards):
+            if not card.isVisible():
+                continue
+            rel = idx - cur
+            if n > 2:
+                if rel > n * 0.5:
+                    rel -= n
+                elif rel < -n * 0.5:
+                    rel += n
+            candidates.append((abs(rel), idx, card))
+        for _dist, idx, card in sorted(candidates, key=lambda item: item[0]):
+            local_pos = card.mapFromParent(stage_pos)
+            card_pos = card._to_card_base_pos(local_pos)
+            if card._card_rect().contains(card_pos):
+                if idx != self._index:
+                    self.set_index(idx, animate=True)
+                return True
+        return False
 
     def set_lang(self, lang: str) -> None:
         self.lang = "en"
@@ -1450,11 +1757,15 @@ class CarouselStage(QWidget):
         self._index = target_mod
         if animate:
             self._slide_anim.stop()
+            for card in self._cards:
+                card._sliding = True
             self._slide_anim.setStartValue(self._scroll_pos)
             self._slide_anim.setEndValue(self._scroll_pos + delta)
             self._slide_anim.start()
         else:
             self._slide_anim.stop()
+            for card in self._cards:
+                card._sliding = False
             self._scroll_pos = float(self._index)
             self._layout_cards()
         self.index_changed.emit(self._index)
@@ -1531,17 +1842,29 @@ class CarouselStage(QWidget):
         cur = self._scroll_pos % n
 
         # True 2:3 box-art proportions with generous glow_pad so ±12° tilt + 26px glow never clips
+        show_five = (w >= 1400 and n >= 5)
+        max_dist = 2.35 if show_five else 1.45
+        s1 = 0.87
+        s2 = 0.70
+        gap = max(18.0, min(30.0, float(w) * 0.016))
+
         est_pad = max(66.0, float(h) * 0.135)
         inner_h = max(210.0, float(h) - 2.0 * est_pad - 4.0)
         inner_w = inner_h * (2.0 / 3.0)
-        max_inner_w = max(150.0, (float(w) - 130.0) / 3.15)
+        if show_five:
+            # Uniform visual gap between 0 <-> ±1 and ±1 <-> ±2 inside arrow margins across all resolutions.
+            max_half = max(320.0, (float(w) * 0.5) - 78.0)
+            max_inner_w = max(135.0, (max_half - 2.0 * gap) / (0.5 + s1 + s2))
+        else:
+            max_inner_w = max(150.0, (float(w) - 130.0) / 3.15)
         if inner_w > max_inner_w:
             inner_w = max_inner_w
             inner_h = inner_w * 1.5
         pad = max(66.0, inner_h * (0.135 / (1.0 - 2.0 * 0.135)))
         center_w = inner_w + 2.0 * pad
         center_h = inner_h + 2.0 * pad
-        step_x = inner_w * 1.14
+        x1 = (inner_w * 0.5) + gap + (inner_w * s1 * 0.5)
+        x2 = x1 + (inner_w * s1 * 0.5) + gap + (inner_w * s2 * 0.5)
 
         positioned: list[tuple[float, float, int, TiltCardWidget]] = []
         for idx, card in enumerate(self._cards):
@@ -1554,17 +1877,35 @@ class CarouselStage(QWidget):
             positioned.append((abs(rel), rel, idx, card))
 
         for dist, rel, idx, card in sorted(positioned, key=lambda item: -item[0]):
-            if dist > 1.45:
-                card.hide()
+            if dist > max_dist:
+                if card.isVisible():
+                    card.hide()
+                # Release off-screen pixmap caches to keep RAM low.
+                if card._art_cache is not None or card._fg_cache is not None:
+                    card._art_cache = None
+                    card._fg_cache = None
                 continue
-            scale_f = max(0.84, 1.0 - 0.13 * min(dist, 1.4))
+            sign = 1.0 if rel >= 0.0 else -1.0
+            if dist <= 1.0:
+                scale_f = 1.0 - (1.0 - s1) * dist
+                dx = sign * (x1 * dist)
+            else:
+                t2 = min(1.35, dist - 1.0)
+                scale_f = max(s2, s1 - (s1 - s2) * min(1.0, t2))
+                dx = sign * (x1 + (x2 - x1) * t2)
             cw = int(round(center_w * scale_f))
             ch = int(round(center_h * scale_f))
-            dx = rel * step_x
-            dy = int(round(min(dist, 1.0) * 14.0))
+            dy = int(round(min(dist, 2.0) * 12.0))
             focused = (idx == self._index and dist < 0.35)
+            # Subtle Cover-Flow inward angle on flanking cards (stronger on outer ±2 edge cards).
+            if focused:
+                yaw = 0.0
+            elif dist <= 1.1:
+                yaw = -rel * 9.0
+            else:
+                yaw = -sign * 16.0
 
-            card.set_carousel_pose(focused=focused, base_yaw=0.0, size=QSize(cw, ch))
+            card.set_carousel_pose(focused=focused, base_yaw=yaw, size=QSize(cw, ch))
             card.move(int(cx + dx - cw * 0.5), int(cy + dy - ch * 0.5))
             card.show()
             card.raise_()
@@ -1724,6 +2065,8 @@ class PS5RecompHubWindow(QMainWindow):
         self._active_worker: QThread | None = None
         self._bg_accent = QColor("#1a75ff")
         self._bg_accent2 = QColor("#f5c542")
+        self._bg_cache_pm: QPixmap | None = None
+        self._bg_cache_key: tuple[int, int, int, int] | None = None
         self._target_accent = QColor("#1a75ff")
         self._target_accent2 = QColor("#f5c542")
         self._runtime_status: RuntimeStatus | None = None
@@ -1735,14 +2078,23 @@ class PS5RecompHubWindow(QMainWindow):
         self._stars_loader: StarsLoaderThread | None = None
         self._thumbs_loader: ThumbsLoaderThread | None = None
         self._ps5_probe_thread: PS5ProbeThread | None = None
+        self._port_updates_probe: PortUpdatesProbeThread | None = None
+        _cached_upds = self._prefs.get("port_updates_cache")
+        self._port_updates: dict[str, dict[str, str]] = (
+            dict(_cached_upds) if isinstance(_cached_upds, dict) else {}
+        )
+        self._ps5_installed_versions: dict[str, str] = {}
         self._bg_threads: list[QThread] = []
         self._stars_by_repo: dict[str, int] = cached_repo_stars()
         self._thumbs_by_port: dict[str, Path] = {}
         self._offline_preview = offline_preview
         self._child_procs: list[subprocess.Popen] = []
         self._ps5_cfg: PS5ConnectionConfig = load_ps5_config()
+        self._ps5_connected: bool = False
+        self._drag_window_pos: QPointF | None = None
 
         self.setWindowTitle(f"{APP_TITLE} — v{__version__}")
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.resize(1320, 820)
         self.setMinimumSize(980, 680)
         self._load_window_icon()
@@ -1838,6 +2190,23 @@ class PS5RecompHubWindow(QMainWindow):
         self._ps5_btn.clicked.connect(self._on_ps5_btn_clicked)
         top.addWidget(self._ps5_btn)
 
+        # Compact PS5 free-space bar (blue >30%, orange 10-30%, red <10%) shown when PS5 reports space.
+        self._ps5_space_wrap = QWidget()
+        self._ps5_space_wrap.setVisible(False)
+        sp_lay = QHBoxLayout(self._ps5_space_wrap)
+        sp_lay.setContentsMargins(4, 0, 4, 0)
+        sp_lay.setSpacing(6)
+        self._ps5_space_bar = QProgressBar()
+        self._ps5_space_bar.setRange(0, 100)
+        self._ps5_space_bar.setValue(0)
+        self._ps5_space_bar.setTextVisible(False)
+        self._ps5_space_bar.setFixedSize(72, 8)
+        self._ps5_space_lbl = QLabel("")
+        self._ps5_space_lbl.setStyleSheet("color: #cbd5e1; font-size: 10.5px; font-weight: 700;")
+        sp_lay.addWidget(self._ps5_space_bar)
+        sp_lay.addWidget(self._ps5_space_lbl)
+        top.addWidget(self._ps5_space_wrap)
+
         icon_pill_css = (
             "QPushButton {"
             "  background: rgba(15, 22, 38, 210); color: #dce7fa;"
@@ -1861,11 +2230,19 @@ class PS5RecompHubWindow(QMainWindow):
         self._menu_btn.setVisible(engine_location_supported())
         top.addWidget(self._menu_btn)
 
+        self._minimize_btn = QPushButton("─")
+        self._minimize_btn.setFixedSize(34, 32)
+        self._minimize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._minimize_btn.setStyleSheet(icon_pill_css)
+        self._minimize_btn.setToolTip(t("minimize_tip"))
+        self._minimize_btn.clicked.connect(self.showMinimized)
+        top.addWidget(self._minimize_btn)
+
         self._fullscreen_btn = QPushButton("⛶")
         self._fullscreen_btn.setFixedSize(34, 32)
         self._fullscreen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._fullscreen_btn.setStyleSheet(icon_pill_css)
-        self._fullscreen_btn.setToolTip("Toggle Fullscreen (F11)")
+        self._fullscreen_btn.setToolTip(t("fullscreen_tip"))
         self._fullscreen_btn.clicked.connect(self._toggle_fullscreen)
         top.addWidget(self._fullscreen_btn)
 
@@ -1873,7 +2250,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._close_btn.setFixedSize(34, 32)
         self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_btn.setStyleSheet(icon_pill_css)
-        self._close_btn.setToolTip("Close PS5RecompHub")
+        self._close_btn.setToolTip(t("close_tip"))
         self._close_btn.clicked.connect(self.close)
         top.addWidget(self._close_btn)
 
@@ -1929,8 +2306,10 @@ class PS5RecompHubWindow(QMainWindow):
         )
         self._grid_container = QWidget()
         self._grid_layout = QGridLayout(self._grid_container)
-        self._grid_layout.setSpacing(18)
-        self._grid_layout.setContentsMargins(12, 12, 12, 12)
+        self._grid_layout.setHorizontalSpacing(18)
+        self._grid_layout.setVerticalSpacing(20)
+        self._grid_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self._grid_layout.setContentsMargins(16, 14, 16, 20)
         self._grid_scroll.setWidget(self._grid_container)
         self._stack.addWidget(self._grid_scroll)
 
@@ -2121,6 +2500,26 @@ class PS5RecompHubWindow(QMainWindow):
         self._coffee_btn.clicked.connect(lambda: webbrowser.open(SUPPORT_URL))
         bottom.addWidget(self._coffee_btn)
 
+        self._doctor_btn = QPushButton(t("doctor_btn"))
+        self._doctor_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._doctor_btn.setToolTip(t("doctor_intro"))
+        self._doctor_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(56,189,248,0.16); color: #e0f2fe; border-color: rgba(56,189,248,0.45); }"
+        )
+        self._doctor_btn.clicked.connect(self._open_doctor_dialog)
+        bottom.addWidget(self._doctor_btn)
+
+        self._lang_btn = QPushButton(get_language().upper())
+        self._lang_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._lang_btn.setToolTip(t("lang_toggle_tooltip"))
+        self._lang_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); color: #94a3b8; border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; padding: 2px 7px; font-size: 10.5px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(245,197,66,0.16); color: #fde68a; border-color: rgba(245,197,66,0.45); }"
+        )
+        self._lang_btn.clicked.connect(self._toggle_language)
+        bottom.addWidget(self._lang_btn)
+
         root.addLayout(bottom)
 
         self._workspace = GameWorkspaceWidget(offline_preview=offline_preview, parent=self._root_stack)
@@ -2129,8 +2528,10 @@ class PS5RecompHubWindow(QMainWindow):
         self._workspace.classic_builder_requested.connect(lambda p: self._launch_port_classic(p))
         self._workspace.cover_updated.connect(self._on_port_cover_changed)
         self._workspace.fullscreen_toggle_requested.connect(self._toggle_fullscreen)
+        self._workspace.minimize_requested.connect(self.showMinimized)
         self._workspace.close_requested.connect(self.close)
         self._workspace.ps5_config_changed.connect(self._on_ps5_config_updated)
+        self._workspace.ps5_version_deployed.connect(self._on_ps5_version_deployed)
         self._workspace.hints_changed.connect(self._on_workspace_hints_changed)
 
         # Smooth ambient glow interpolation timer (runs only while transitioning, 0% CPU idle!)
@@ -2167,6 +2568,18 @@ class PS5RecompHubWindow(QMainWindow):
             self._track_bg_thread(self._stars_loader)
             self._stars_loader.loaded.connect(self._on_stars_loaded)
             self._stars_loader.start()
+
+            self._port_updates_probe = PortUpdatesProbeThread(self._all_ports, self)
+            self._track_bg_thread(self._port_updates_probe)
+            self._port_updates_probe.probed.connect(self._on_port_updates_loaded)
+            self._port_updates_probe.start()
+
+            if (
+                not self._ps5_cfg.host
+                and not self._prefs.get("ps5_prompted")
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+            ):
+                QTimer.singleShot(450, self._prompt_ps5_first_run)
         else:
             self._on_runtime_probed(
                 RuntimeStatus(
@@ -2245,18 +2658,30 @@ class PS5RecompHubWindow(QMainWindow):
         )
 
     def _apply_translations(self) -> None:
-        tr = STRINGS
-        self._eyebrow.setText(tr["eyebrow"])
-        self._headline.setText(tr["headline"])
-        self._search.setPlaceholderText(tr["search_placeholder"])
-        self._status_label.setText(tr["footer_ready"])
-        self._view_btn.setText(tr["view_grid"] if self._view_mode == "carousel" else tr["view_carousel"])
+        self._eyebrow.setText(t("eyebrow"))
+        self._headline.setText(t("headline"))
+        self._search.setPlaceholderText(t("search_placeholder"))
+        self._status_label.setText(t("footer_ready"))
+        self._view_btn.setText(t("view_grid") if self._view_mode == "carousel" else t("view_carousel"))
+        if hasattr(self, "_minimize_btn"):
+            self._minimize_btn.setToolTip(t("minimize_tip"))
+        self._fullscreen_btn.setToolTip(t("fullscreen_tip"))
+        self._close_btn.setToolTip(t("close_tip"))
         self._carousel.set_lang("en")
         for card in self._grid_cards:
             card.set_lang("en")
         self._update_active_summary()
         if self._runtime_status is not None:
             self._render_wsl_badge(self._runtime_status)
+        if hasattr(self, "_workspace") and hasattr(self._workspace, "apply_language"):
+            self._workspace.apply_language()
+
+    def _prompt_ps5_first_run(self) -> None:
+        if self._ps5_cfg.host or self._offline_preview:
+            return
+        save_prefs(ps5_prompted=True)
+        self._prefs["ps5_prompted"] = True
+        self._on_ps5_btn_clicked()
 
     def _apply_view_mode(self) -> None:
         is_grid = self._view_mode == "grid"
@@ -2264,6 +2689,12 @@ class PS5RecompHubWindow(QMainWindow):
         self._info_strip.setVisible(not is_grid)
         for dot in self._dots:
             dot.setVisible(not is_grid)
+        if is_grid and self._filtered_ports:
+            self._rebuild_grid()
+        elif not is_grid:
+            for c in self._grid_cards:
+                c._art_cache = None
+                c._fg_cache = None
         self._apply_translations()
 
     def _toggle_view_mode(self) -> None:
@@ -2285,6 +2716,52 @@ class PS5RecompHubWindow(QMainWindow):
         thumb = self._thumbs_by_port.get(card.port.id)
         if thumb is not None:
             card.set_video_thumb(thumb)
+        upd = self._port_updates.get(card.port.id)
+        ps5_ver = self._ps5_installed_versions.get(card.port.title_id)
+        if upd and upd.get("is_newer") == "1":
+            card.set_update_info(
+                upd.get("tag"),
+                upd.get("mode", "unknown"),
+                latest_tag=upd.get("tag"),
+                ps5_version=ps5_ver,
+            )
+        elif upd and upd.get("tag"):
+            card.set_update_info(
+                None,
+                upd.get("mode", "unknown"),
+                latest_tag=upd.get("tag"),
+                ps5_version=ps5_ver,
+            )
+        else:
+            card.set_update_info(None, "unknown", latest_tag=None, ps5_version=ps5_ver)
+
+    def _effective_update_info(self, port: PortEntry | None) -> dict[str, str] | None:
+        if port is None:
+            return None
+        upd = self._port_updates.get(port.id)
+        if not upd or not upd.get("tag"):
+            return None
+        merged = dict(upd)
+        latest = merged["tag"]
+        ps5_ver = self._ps5_installed_versions.get(port.title_id)
+        if ps5_ver == "installed" or (ps5_ver and is_newer_version(latest, ps5_ver)):
+            merged["is_newer"] = "1"
+        elif ps5_ver and not is_newer_version(latest, ps5_ver):
+            merged["is_newer"] = "0"
+        return merged
+
+    def _on_port_updates_loaded(self, updates: dict) -> None:
+        if not updates:
+            return
+        self._port_updates.update(updates)
+        self._sync_all_cards_metadata()
+        # Update active workspace banner immediately if a port is open.
+        try:
+            cur_port = self._workspace._port
+            if cur_port is not None:
+                self._workspace.set_port_update_info(self._effective_update_info(cur_port))
+        except Exception:
+            pass
 
     def _sync_all_cards_metadata(self) -> None:
         for card in self._carousel._cards:
@@ -2343,12 +2820,23 @@ class PS5RecompHubWindow(QMainWindow):
         for card in self._grid_cards:
             card.deleteLater()
         self._grid_cards.clear()
-        avail_w = max(900, self.width() - 80)
-        cols = max(3, min(5, avail_w // 310))
-        card_w = max(276, min(360, (avail_w - (cols + 1) * 18) // cols))
-        card_h = int(round(card_w / 0.68))
+        vp_w = self._grid_scroll.viewport().width() if self._grid_scroll.viewport() is not None else 0
+        avail_w = max(vp_w, self.width() - 32, 960)
+        if avail_w >= 1400:
+            cols = 5
+        elif avail_w >= 1080:
+            cols = 4
+        else:
+            cols = 3
+        spacing = 10
+        card_w = max(255, min(480, (avail_w - (cols - 1) * spacing - 36) // cols))
+        card_h = int(round(card_w * 1.32))
+        self._grid_layout.setHorizontalSpacing(spacing)
+        self._grid_layout.setVerticalSpacing(14)
         for idx, port in enumerate(self._filtered_ports):
-            card = TiltCardWidget(port, lang=self.lang, compact=True, parent=self._grid_container)
+            card = TiltCardWidget(
+                port, lang=self.lang, compact=False, grid_mode=True, parent=self._grid_container
+            )
             card.setFixedSize(card_w, card_h)
             card.launch_requested.connect(self.open_port_workspace)
             card.clicked.connect(lambda p: self.open_port_workspace(p))
@@ -2513,27 +3001,35 @@ class PS5RecompHubWindow(QMainWindow):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         rect = self.rect()
+        rw, rh = max(1, rect.width()), max(1, rect.height())
+        # Cache ambient radial gradient at half-res so 3D card hover repaints stay instant & low-CPU.
+        bg_key = (rw // 2, rh // 2, self._bg_accent.rgb(), self._bg_accent2.rgb())
+        if self._bg_cache_pm is None or self._bg_cache_key != bg_key:
+            bw, bh = max(64, rw // 2), max(64, rh // 2)
+            pm = QPixmap(bw, bh)
+            pm.fill(QColor("#060912"))
+            bp = QPainter(pm)
+            cx = bw * 0.5
+            cy = bh * 0.44
+            rad = max(bw, bh) * 0.58
+            g1 = QRadialGradient(QPointF(cx, cy), rad)
+            c1 = QColor(self._bg_accent)
+            c1.setAlpha(64)
+            c2 = QColor(self._bg_accent2)
+            c2.setAlpha(24)
+            g1.setColorAt(0.0, c1)
+            g1.setColorAt(0.42, c2)
+            g1.setColorAt(1.0, QColor(6, 9, 18, 0))
+            bp.fillRect(0, 0, bw, bh, g1)
+            bp.end()
+            self._bg_cache_pm = pm
+            self._bg_cache_key = bg_key
 
-        # Deep obsidian canvas
-        p.fillRect(rect, QColor("#060912"))
-
-        # Primary ambient radial bloom behind center carousel card
-        cx = rect.width() * 0.5
-        cy = rect.height() * 0.44
-        rad = max(rect.width(), rect.height()) * 0.58
-        g1 = QRadialGradient(QPointF(cx, cy), rad)
-        c1 = QColor(self._bg_accent)
-        c1.setAlpha(64)
-        c2 = QColor(self._bg_accent2)
-        c2.setAlpha(24)
-        g1.setColorAt(0.0, c1)
-        g1.setColorAt(0.42, c2)
-        g1.setColorAt(1.0, QColor(6, 9, 18, 0))
-        p.fillRect(rect, g1)
+        p.drawPixmap(rect, self._bg_cache_pm)
 
         # Subtle top header hairline separator
         p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
-        p.drawLine(0, 72, rect.width(), 72)
+        p.drawLine(0, 72, rw, 72)
         p.end()
 
     def _on_runtime_probed(self, status: RuntimeStatus) -> None:
@@ -2593,6 +3089,114 @@ class PS5RecompHubWindow(QMainWindow):
             return True
         return self._active_worker is not None and self._active_worker.isRunning()
 
+    def _toggle_language(self) -> None:
+        nxt = "es" if get_language() == "en" else "en"
+        set_language(nxt)
+        self._lang_btn.setText(nxt.upper())
+        self._lang_btn.setToolTip(t("lang_toggle_tooltip"))
+        self._doctor_btn.setText(t("doctor_btn"))
+        self._doctor_btn.setToolTip(t("doctor_intro"))
+        self._apply_translations()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self.isFullScreen()
+            and event.position().y() <= 72.0
+        ):
+            wh = self.windowHandle()
+            if wh is not None and wh.startSystemMove():
+                event.accept()
+                return
+            self._drag_window_pos = event.globalPosition() - QPointF(self.frameGeometry().topLeft())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_window_pos is not None and not self.isFullScreen():
+            delta = event.globalPosition() - self._drag_window_pos
+            self.move(int(delta.x()), int(delta.y()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_window_pos = None
+        super().mouseReleaseEvent(event)
+
+    def _open_doctor_dialog(self) -> None:
+        from PyQt6.QtWidgets import QDialog, QTextBrowser
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(t("doctor_title"))
+        dlg.resize(560, 400)
+        dlg.setStyleSheet(
+            "QDialog { background: #0b101b; color: #e2e8f0; }"
+            "QLabel { color: #cbd5e1; }"
+            "QTextBrowser { background: #101827; color: #e2e8f0; border: 1px solid rgba(255,255,255,0.10); border-radius: 8px; padding: 10px; font-size: 12.5px; }"
+            "QPushButton { background: #1e293b; color: #f1f5f9; border: 1px solid rgba(255,255,255,0.16); border-radius: 7px; padding: 6px 14px; font-weight: 700; }"
+            "QPushButton:hover { background: #334155; }"
+        )
+        lay = QVBoxLayout(dlg)
+        intro = QLabel(t("doctor_intro"))
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        view = QTextBrowser()
+        lay.addWidget(view, 1)
+
+        latest_md: list[str] = [""]
+
+        def _populate() -> None:
+            ps5_host = ""
+            ps5_port = 2121
+            try:
+                cfg = self._workspace.ps5_config()
+                ps5_host = cfg.host
+                ps5_port = cfg.port
+            except Exception:
+                pass
+            report = run_environment_doctor(
+                ps5_host=ps5_host,
+                ps5_port=ps5_port,
+                check_ps5_ftp=bool(ps5_host),
+            )
+            latest_md[0] = report.to_markdown()
+            color_map = {"ok": "#34d399", "warn": "#fbbf24", "fail": "#f87171"}
+            rows = []
+            for it in report.items:
+                col = color_map.get(it.status, "#cbd5e1")
+                hint = f"<br><span style='color:#94a3b8;'>→ {it.fix_hint}</span>" if it.fix_hint else ""
+                rows.append(
+                    f"<p style='margin:6px 0;'><b style='color:{col};'>[{it.status.upper()}]</b> "
+                    f"<b>{it.label}:</b> {it.detail}{hint}</p>"
+                )
+            view.setHtml("".join(rows))
+
+        btns = QHBoxLayout()
+        refresh_btn = QPushButton(t("doctor_refresh"))
+        copy_btn = QPushButton(t("doctor_copy"))
+        close_btn = QPushButton(t("close"))
+        refresh_btn.clicked.connect(_populate)
+
+        def _copy() -> None:
+            app = QApplication.instance()
+            if app is not None and latest_md[0]:
+                app.clipboard().setText(latest_md[0])
+                copy_btn.setText(t("doctor_copied"))
+
+        copy_btn.clicked.connect(_copy)
+        close_btn.clicked.connect(dlg.accept)
+        btns.addWidget(refresh_btn)
+        btns.addWidget(copy_btn)
+        btns.addStretch(1)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+        _populate()
+        dlg.exec()
+
     def _open_engine_location(self) -> None:
         """Show the Windows-only "Build Engine Location..." dialog (move the WSL disk)."""
         if not engine_location_supported():
@@ -2630,7 +3234,10 @@ class PS5RecompHubWindow(QMainWindow):
             self._workspace.show_busy_notice(msg)
             return
         self._workspace.set_ps5_config(load_ps5_config())
+        self._workspace.set_ps5_connected(self._ps5_connected)
         self._workspace.set_port(port)
+        self._workspace.set_ps5_installed_version(self._ps5_installed_versions.get(port.title_id))
+        self._workspace.set_port_update_info(self._effective_update_info(port))
         self._root_stack.setCurrentIndex(1)
         self._workspace.setFocus()
 
@@ -2709,15 +3316,76 @@ class PS5RecompHubWindow(QMainWindow):
             return
         if self._ps5_probe_thread is not None and self._ps5_probe_thread.isRunning():
             return
-        thr = PS5ProbeThread(cfg, self)
+        title_ids = [p.title_id for p in self._all_ports if p.title_id]
+        thr = PS5ProbeThread(cfg, self, title_ids=title_ids)
         self._ps5_probe_thread = thr
         self._track_bg_thread(thr)
         thr.probed.connect(self._on_ps5_probed)
+        thr.space_probed.connect(self._on_ps5_space_probed)
+        thr.versions_probed.connect(self._on_ps5_versions_probed)
         thr.start()
+
+    def _on_ps5_versions_probed(self, cfg: PS5ConnectionConfig, versions: dict) -> None:
+        if cfg.host != self._ps5_cfg.host or cfg.port != self._ps5_cfg.port:
+            return
+        self._ps5_installed_versions = dict(versions or {})
+        self._sync_all_cards_metadata()
+        try:
+            cur_port = self._workspace._port
+            if cur_port is not None:
+                self._workspace.set_ps5_installed_version(self._ps5_installed_versions.get(cur_port.title_id))
+                self._workspace.set_port_update_info(self._effective_update_info(cur_port))
+        except Exception:
+            pass
+
+    def _on_ps5_version_deployed(self, title_id: str, tag: str) -> None:
+        if not title_id or not tag:
+            return
+        self._ps5_installed_versions[title_id] = tag
+        self._sync_all_cards_metadata()
+        try:
+            cur_port = self._workspace._port
+            if cur_port is not None and cur_port.title_id == title_id:
+                self._workspace.set_ps5_installed_version(tag)
+                self._workspace.set_port_update_info(self._effective_update_info(cur_port))
+        except Exception:
+            pass
+
+    def _on_ps5_space_probed(self, cfg: PS5ConnectionConfig, free_b: object, total_b: object) -> None:
+        if cfg.host != self._ps5_cfg.host or cfg.port != self._ps5_cfg.port:
+            return
+        if not isinstance(free_b, int) or free_b < 0:
+            self._ps5_space_wrap.setVisible(False)
+            self._ps5_btn.setToolTip(
+                f"PS5 FTP connected ({cfg.host}:{cfg.port}). "
+                "Free disk space is not reported by ftpsrv (502 on AVBL/SITE FREE)."
+            )
+            return
+        free_gib = free_b / float(1024 ** 3)
+        if isinstance(total_b, int) and total_b > 0:
+            free_pct = max(0.0, min(100.0, (free_b / float(total_b)) * 100.0))
+            used_pct = int(round(100.0 - free_pct))
+            col = storage_bar_color(free_pct)
+            self._ps5_space_bar.setValue(used_pct)
+            self._ps5_space_lbl.setText(f"PS5 {free_gib:.0f} GB free ({free_pct:.0f}%)")
+        else:
+            col = "#38bdf8"
+            self._ps5_space_bar.setValue(0)
+            self._ps5_space_lbl.setText(f"PS5 {free_gib:.0f} GB free")
+        self._ps5_space_bar.setStyleSheet(
+            "QProgressBar { background: rgba(255,255,255,0.12); border-radius: 4px; border: none; }"
+            f"QProgressBar::chunk {{ background: {col}; border-radius: 4px; }}"
+        )
+        self._ps5_space_wrap.setVisible(True)
 
     def _on_ps5_probed(self, cfg: PS5ConnectionConfig, roots: list[str], error: str) -> None:
         if cfg.host == self._ps5_cfg.host and cfg.port == self._ps5_cfg.port:
+            self._ps5_connected = not bool(error)
             self._render_ps5_badge(cfg, connected=(not error), roots=roots, error=error)
+            try:
+                self._workspace.set_ps5_connected(self._ps5_connected)
+            except Exception:
+                pass
 
     def _on_ps5_config_updated(self, cfg: PS5ConnectionConfig) -> None:
         self._ps5_cfg = cfg
@@ -2986,6 +3654,7 @@ def launch_hub(argv: list[str] | None = None, *, offline_preview: bool = False) 
         use_fullscreen = False if offline_preview else get_start_fullscreen()
     if use_fullscreen:
         win.showFullScreen()
+        QTimer.singleShot(0, win.showFullScreen)
     else:
         win.show()
     return int(app.exec())

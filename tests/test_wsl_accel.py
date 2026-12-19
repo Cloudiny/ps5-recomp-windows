@@ -1155,3 +1155,10 @@ def test_prepare_dump_cache_respects_cancel_during_scan(tmp_path, monkeypatch):
             emit=lambda _p, _m: None,
             cancel_check=lambda: True,
         )
+
+
+def test_sync_excludes_include_orbitals_work_and_session():
+    from hub import wsl_accel
+
+    assert "_work" in wsl_accel.SYNC_EXCLUDES
+    assert ".orbitals-build-session.json" in wsl_accel.SYNC_EXCLUDES

@@ -46,30 +46,38 @@ squashfs-root/
   "ini_name": "example.ini",
   "has_gui": false,
   "headless": true,
+  "default_res": "2560x1440",
+  "default_fps_cap": 60,
+  "default_framegen": "off",
+  "default_fps_hud": true,
+  "default_hud_pos": "top_right",
   "supports_framegen": false,
   "supports_fps_hud": true,
   "supports_hud_position": true,
-  "default_hud_pos": "top_right",
   "supports_mods": false,
   "gamebanana_game_id": 0
 }
 ```
 
-### Capability Resolution
+### Mandatory Defaults & Capability Resolution (Contract-Driven Build UI)
 
-Capability flags are resolved in priority order: `port_config.json` > catalog metadata (`ports.json` / `local_ports.json`) > built-in defaults.
+`PS5RecompHub` keeps the Build & Deploy tab clean by **hiding** Resolution, Target Hz, FrameGen, and FPS HUD / Position selectors and driving every build automatically from each port's contract defaults (`port_config.json` > catalog metadata `ports.json` / `local_ports.json` > built-in defaults). Players can adjust resolution, frame generation, and HUD overlay settings at any time from each port's **in-game PS5 menu** (and `.ini` file).
 
-| Field | Type | Behavior in `PS5RecompHub` |
-|---|---|---|
-| `has_gui` / `headless` | `bool` | When `has_gui` is `false` or `headless` is `true`, the legacy `Classic Builder` button is hidden. |
-| `supports_framegen` | `bool` | Shows or hides the `FrameGen` (`off` / `fsr3`) selector in Build Options. When hidden, `"frame_gen": "off"` is passed. |
-| `supports_fps_hud` | `bool` | Shows or hides the `FPS HUD` toggle in Build Options. |
-| `supports_hud_position` | `bool` | Shows or hides the `FPS HUD Position` dropdown (`top_right`, `top_center`, `top_left`, `bottom_left`, `bottom_right`, or `"off"` when unchecked). |
-| `default_hud_pos` | `str` | Default `snake_case` corner used when `FPS HUD` is enabled (e.g. `"top_right"`). |
-| `supports_mods` | `bool` | Shows or hides the `Mods` tab in the port workspace. |
-| `gamebanana_game_id` | `int` | Enables the built-in GameBanana browser when `> 0`. |
+| Field | Type | Required | Behavior in `PS5RecompHub` |
+|---|---|---|---|
+| `has_gui` / `headless` | `bool` | Yes | Set `"has_gui": false`, `"headless": true` for headless engine AppImages. |
+| `default_res` | `str` | **Yes** | Recommended initial PS5 output resolution (`"2560x1440"`, `"1920x1080"`, `"3840x2160"`, or `"1280x720"`). Alias: `default_resolution`. |
+| `default_fps_cap` | `int` | **Yes** | Recommended initial FPS/Hz target (`60`, `30`, or `120`; e.g., `30` for UE5 titles running 30→60 FG2X). Alias: `default_hz`. |
+| `default_framegen` | `str` | **Yes** | Recommended initial Frame Generation mode (`"off"` or `"fsr3"`). Always `"off"` when `supports_framegen` is `false`. Alias: `default_frame_gen`. |
+| `default_fps_hud` | `bool` | **Yes** | Whether the in-game FPS HUD starts enabled (`true`) or disabled (`false`). |
+| `default_hud_pos` | `str` | **Yes** | Default `snake_case` corner (`"top_right"`, `"top_center"`, `"top_left"`, `"bottom_left"`, `"bottom_right"`). |
+| `supports_framegen` | `bool` | Yes | Declares whether the port accepts `"frame_gen": "fsr3"`. When `false`, the Hub always passes `"frame_gen": "off"`. |
+| `supports_fps_hud` | `bool` | Yes | Declares whether the port accepts `fps_hud` in its options payload. |
+| `supports_hud_position` | `bool` | Yes | Declares whether the port accepts `fps_hud_pos` in its options payload. |
+| `supports_mods` | `bool` | Yes | Shows or hides the `Mods` tab in the port workspace. |
+| `gamebanana_game_id` | `int` | Yes | Enables the built-in GameBanana browser when `> 0`. |
 
-Capability flags may alternatively be nested under `"capabilities": { "framegen": ..., "fps_hud": ..., "hud_position": ..., "default_hud_pos": ..., "mods": ... }`.
+Capability and default fields may alternatively be nested under `"capabilities": { "framegen": ..., "fps_hud": ..., "hud_position": ..., "default_res": ..., "default_fps_cap": ..., "default_framegen": ..., "default_fps_hud": ..., "default_hud_pos": ..., "mods": ... }`.
 
 ---
 
@@ -115,10 +123,14 @@ The Hub synchronizes its official catalog from `https://cloudiny.github.io/data/
 | `data_slug` | Optional | `"example-ps5"` | PS5 data directory name (defaults to `<id>-ps5`) |
 | `gamebanana_game_id` | Optional | `7617` | Enables GameBanana Mods browser when `> 0` |
 | `supports_mods` | Optional | `true` | Enables or disables the Mods tab |
-| `supports_framegen` | Optional | `true` | Enables or disables `FrameGen` in Build Options |
-| `supports_fps_hud` | Optional | `true` | Enables or disables the `FPS HUD` toggle |
-| `supports_hud_position` | Optional | `true` | Enables or disables the `FPS HUD Position` selector |
+| `default_res` | Optional | `"2560x1440"` | Recommended default PS5 output resolution (`2560x1440`, `1920x1080`, `3840x2160`, `1280x720`) |
+| `default_fps_cap` | Optional | `60` | Recommended default FPS/Hz cap (`60`, `30`, `120`) |
+| `default_framegen` | Optional | `"off"` | Recommended default FrameGen mode (`"off"` or `"fsr3"`) |
+| `default_fps_hud` | Optional | `true` | Recommended default FPS HUD state (`true` or `false`) |
 | `default_hud_pos` | Optional | `"top_right"` | Default `snake_case` HUD corner |
+| `supports_framegen` | Optional | `true` | Whether the port supports `frame_gen="fsr3"` |
+| `supports_fps_hud` | Optional | `true` | Whether the port accepts `fps_hud` |
+| `supports_hud_position` | Optional | `true` | Whether the port accepts `fps_hud_pos` |
 | `has_gui` | Optional | `false` | Set `false` for headless engines |
 
 ---

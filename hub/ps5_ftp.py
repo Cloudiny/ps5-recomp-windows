@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ftplib
 import io
+import json
 import os
 import posixpath
 import re
@@ -149,6 +150,7 @@ class SaveProfileInfo:
     remote_path: str
     file_count: int = 0
     total_bytes: int = 0
+    display_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -320,6 +322,9 @@ def _validate_remote_path(
             if not any(
                 norm == f"/{r.strip('/')}/{data_slug}/saves"
                 or norm.startswith(f"/{r.strip('/')}/{data_slug}/saves/")
+                or norm == f"/{r.strip('/')}/{data_slug}/user/save"
+                or norm.startswith(f"/{r.strip('/')}/{data_slug}/user/save/")
+                or norm.startswith(f"/{r.strip('/')}/{data_slug}/user/save_")
                 for r in storage_roots
             ):
                 raise ValueError(f"Save write path outside saves/ directory: {norm!r}")
@@ -440,12 +445,13 @@ def _ftp_list_entries(ftp: Any, remote_dir: str) -> list[tuple[str, bool, int | 
         except (*ftplib.all_errors, OSError):
             pass
 
-    lines: list[str] = []
-    try:
-        ftp.retrlines("LIST", lines.append)
-        return _parse_list_lines(lines)
-    except (*ftplib.all_errors, OSError):
-        pass
+    if hasattr(ftp, "retrlines"):
+        lines: list[str] = []
+        try:
+            ftp.retrlines("LIST", lines.append)
+            return _parse_list_lines(lines)
+        except (*ftplib.all_errors, OSError):
+            pass
 
     if hasattr(ftp, "mlsd"):
         try:
@@ -510,6 +516,127 @@ def _candidate_roots(cfg: PS5ConnectionConfig) -> list[str]:
         norm = _normalize_storage_root(req)
         return [norm, *(r for r in SUPPORTED_STORAGE_ROOTS if r != norm)]
     return list(SUPPORTED_STORAGE_ROOTS)
+
+
+def storage_bar_color(free_pct: float) -> str:
+    """Return UI bar color: blue (>30% free), orange (10-30% free), red (<=10% free)."""
+    if free_pct <= 10.0:
+        return "#ef4444"
+    if free_pct <= 30.0:
+        return "#fb923c"
+    return "#38bdf8"
+
+
+def _parse_ftp_space_reply(reply: str) -> tuple[int | None, int | None]:
+    """Parse common FTP free-space replies (AVBL / SITE FREE / SITE STATVFS / df-like)."""
+    import re as _re
+
+    txt = (reply or "").strip()
+    if not txt:
+        return None, None
+    # RFC / ftpsrv AVBL: "213 123456789"
+    m_avbl = _re.match(r"^\d{3}\s+(\d+)$", txt)
+    if m_avbl:
+        return int(m_avbl.group(1)), None
+    # Key-value replies like "free=1234 total=5678"
+    m_free = _re.search(r"free\s*[:=]\s*(\d+)", txt, _re.I)
+    m_tot = _re.search(r"total\s*[:=]\s*(\d+)", txt, _re.I)
+    if m_free:
+        return int(m_free.group(1)), (int(m_tot.group(1)) if m_tot else None)
+    return None, None
+
+
+def probe_ps5_free_space(
+    cfg: PS5ConnectionConfig,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> tuple[int | None, int | None]:
+    """Best-effort read-only free/total bytes probe on the target PS5 storage root."""
+    root = _normalize_storage_root(cfg.storage_root)
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        for cmd in (f"AVBL {root}", f"SITE FREE {root}", f"SITE STATVFS {root}"):
+            try:
+                reply = str(ftp.sendcmd(cmd) or "")
+            except Exception:
+                continue
+            free_b, total_b = _parse_ftp_space_reply(reply)
+            if free_b is not None:
+                return free_b, total_b
+    return None, None
+
+
+def write_ps5_installed_version(
+    cfg: PS5ConnectionConfig,
+    title_id: str,
+    version_tag: str,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> bool:
+    """Record deployed port version in ``/<root>/homebrew/<TITLE_ID>/hub_version.json`` on PS5."""
+    tag = (version_tag or "").strip()
+    if not tag or not cfg.host.strip():
+        return False
+    import io as _io
+    from datetime import datetime, timezone
+
+    payload = json.dumps(
+        {
+            "title_id": title_id,
+            "version": tag,
+            "deployed_utc": datetime.now(timezone.utc).isoformat(),
+        },
+        indent=2,
+    ).encode("utf-8")
+    try:
+        with _open_ftp(cfg, ftp_factory) as ftp:
+            root = _resolve_target_storage_root(ftp, cfg)
+            title_dir = f"{root}/homebrew/{title_id}"
+            _ftp_mkdir_p(ftp, title_dir)
+            ftp.storbinary(f"STOR {title_dir}/hub_version.json", _io.BytesIO(payload))
+        return True
+    except Exception:
+        return False
+
+
+def probe_ps5_installed_versions(
+    cfg: PS5ConnectionConfig,
+    title_ids: list[str],
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> dict[str, str]:
+    """Return ``{title_id: version_or_installed}`` for ports present on the connected PS5.
+
+    Reads ``hub_version.json`` when present; falls back to ``"installed"`` when ``eboot.bin``
+    or ``<TITLE_ID>.ffpkg`` exists without a Hub version stamp yet.
+    """
+    if not cfg.host.strip() or not title_ids:
+        return {}
+    found: dict[str, str] = {}
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        roots = _probe_roots_with_ftp(ftp) or _candidate_roots(cfg)
+        for tid in title_ids:
+            if not tid:
+                continue
+            for root in roots:
+                ver_path = f"{root}/homebrew/{tid}/hub_version.json"
+                buf = bytearray()
+                try:
+                    ftp.retrbinary(f"RETR {ver_path}", buf.extend)
+                    meta = json.loads(buf.decode("utf-8", errors="ignore"))
+                    ver = str(meta.get("version") or "").strip()
+                    if ver:
+                        found[tid] = ver
+                        break
+                except Exception:
+                    pass
+                # Fallback: check if game is installed even without hub_version.json
+                if (
+                    _ftp_size(ftp, f"{root}/homebrew/{tid}/eboot.bin") is not None
+                    or _ftp_size(ftp, f"{root}/homebrew/{tid}.ffpkg") is not None
+                ):
+                    found[tid] = "installed"
+                    break
+    return found
 
 
 def probe_ps5_connection(
@@ -1008,48 +1135,111 @@ def _walk_ftp_files(ftp: Any, remote_dir: str, rel_prefix: str = "") -> list[tup
     return collected
 
 
+_PS5_UID_HEX_RE = re.compile(r"^[0-9a-fA-F]{8}$")
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_SWITCH_TID_RE = re.compile(r"^0100[0-9a-fA-F]{12}$")
+
+_NXRT_FIXED_ACCOUNT_IDS: dict[str, str] = {
+    "fefw": "0100000000000000706d635257464546",
+    "fefw-ps5": "0100000000000000706d635257464546",
+    "xc3n2": "0100000000000000635232534e334358",
+    "xc3n2-ps5": "0100000000000000635232534e334358",
+}
+
+
+def _probe_ps5_usernames_with_ftp(ftp: Any) -> dict[str, str]:
+    """Read-only lookup of PS5 user display names from ``/user/home/<uid>/username.dat``.
+
+    Maps ``user_<8-hex-lower>`` -> display name (e.g. ``{"user_16aa6797": "Saul"}``).
+    Never writes anything and never reads ``savedata*``.
+    """
+    names: dict[str, str] = {}
+    entries = _ftp_list_entries(ftp, "/user/home")
+    for uid, is_dir, _ in entries:
+        if not is_dir or not _PS5_UID_HEX_RE.match(uid):
+            continue
+        try:
+            raw = _ftp_download_bytes(ftp, f"/user/home/{uid}/username.dat", max_bytes=256)
+        except Exception:
+            continue
+        clean = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+        if clean:
+            names[f"user_{uid.lower()}"] = clean
+    return names
+
+
+def probe_ps5_usernames(
+    cfg: PS5ConnectionConfig,
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> dict[str, str]:
+    """Return read-only map of PS5 user profile folders (``user_<uid>``) to display names."""
+    try:
+        with _open_ftp(cfg, ftp_factory) as ftp:
+            return _probe_ps5_usernames_with_ftp(ftp)
+    except Exception:
+        return {}
+
+
 def list_save_profiles(
     cfg: PS5ConnectionConfig,
     data_slug: str,
     *,
     ftp_factory: Callable[[], ftplib.FTP] | None = None,
 ) -> list[SaveProfileInfo]:
-    """Enumerate save profiles under ``<storage>/<data_slug>/saves/`` with file counts and sizes."""
+    """Enumerate save profiles under ``<storage>/<data_slug>/saves/`` (and ``user/save*``) with PS5 usernames."""
     profiles: list[SaveProfileInfo] = []
     with _open_ftp(cfg, ftp_factory) as ftp:
+        usernames = _probe_ps5_usernames_with_ftp(ftp)
         for root in _candidate_roots(cfg):
             saves_root = f"{root}/{data_slug}/saves"
             entries = _ftp_list_entries(ftp, saves_root)
-            if not entries:
-                continue
-            loose_count = 0
-            loose_bytes = 0
-            for name, is_dir, sz in entries:
-                if is_dir:
-                    prof_remote = f"{saves_root}/{name}"
+            if entries:
+                loose_count = 0
+                loose_bytes = 0
+                for name, is_dir, sz in entries:
+                    if is_dir:
+                        prof_remote = f"{saves_root}/{name}"
+                        files = _walk_ftp_files(ftp, prof_remote)
+                        profiles.append(
+                            SaveProfileInfo(
+                                name=name,
+                                storage_root=root,
+                                remote_path=prof_remote,
+                                file_count=len(files),
+                                total_bytes=sum(item[2] for item in files),
+                                display_name=usernames.get(name.lower(), ""),
+                            )
+                        )
+                    else:
+                        loose_count += 1
+                        loose_bytes += sz if sz is not None else (_ftp_size(ftp, f"{saves_root}/{name}") or 0)
+                if loose_count > 0:
+                    profiles.append(
+                        SaveProfileInfo(
+                            name="(root)",
+                            storage_root=root,
+                            remote_path=saves_root,
+                            file_count=loose_count,
+                            total_bytes=loose_bytes,
+                        )
+                    )
+
+            # Also detect Bayonetta 3-style saves stored under <storage>/<data_slug>/user/save*
+            user_root = f"{root}/{data_slug}/user"
+            for name, is_dir, _ in _ftp_list_entries(ftp, user_root):
+                if is_dir and name.lower().startswith("save"):
+                    prof_remote = f"{user_root}/{name}"
                     files = _walk_ftp_files(ftp, prof_remote)
                     profiles.append(
                         SaveProfileInfo(
-                            name=name,
+                            name=f"user/{name}",
                             storage_root=root,
                             remote_path=prof_remote,
                             file_count=len(files),
                             total_bytes=sum(item[2] for item in files),
                         )
                     )
-                else:
-                    loose_count += 1
-                    loose_bytes += sz if sz is not None else (_ftp_size(ftp, f"{saves_root}/{name}") or 0)
-            if loose_count > 0:
-                profiles.append(
-                    SaveProfileInfo(
-                        name="(root)",
-                        storage_root=root,
-                        remote_path=saves_root,
-                        file_count=loose_count,
-                        total_bytes=loose_bytes,
-                    )
-                )
     return sorted(profiles, key=lambda p: (p.storage_root, p.name.lower()))
 
 
@@ -1287,6 +1477,259 @@ def import_saves(
         "uploaded": uploaded,
         "file_count": len(uploaded),
         "storage_root": storage_root,
+    }
+
+
+def resolve_emulator_save_layout(data_slug: str, port_id: str = "") -> str:
+    """Return the PS5 save layout family for a port so raw Switch emulator saves land in the right folder."""
+    key = (port_id or "").strip().lower()
+    slug = (data_slug or "").strip().lower()
+    if key in ("totk", "dkb", "hwai") or slug in ("totk-ps5", "dkb-ps5", "hwai-ps5"):
+        return "a64_uid_hex"
+    if key == "eow" or slug == "eow-ps5":
+        return "eow_save0"
+    if key == "fefw" or slug == "fefw-ps5":
+        return "nxrt_account_root"
+    if key == "xc3n2" or slug == "xc3n2-ps5":
+        return "nxrt_account_user"
+    if key == "orbitals" or slug == "orbitals-ps5":
+        return "ue5_user"
+    if key == "bayo2" or slug == "bayo2-ps5":
+        return "flat_saves_save"
+    if key == "bayo3" or slug == "bayo3-ps5":
+        return "flat_user_save"
+    return "profile_root"
+
+
+def _strip_single_wrapper(
+    payloads: list[tuple[str, bytes]],
+    predicate: Callable[[str], bool],
+) -> list[tuple[str, bytes]]:
+    """Strip a single common leading folder segment if every payload shares it and *predicate* matches."""
+    if not payloads:
+        return payloads
+    first_segs = {rel.split("/", 1)[0] for rel, _ in payloads}
+    if len(first_segs) != 1:
+        return payloads
+    top = next(iter(first_segs))
+    if not all("/" in rel for rel, _ in payloads):
+        return payloads
+    if not predicate(top):
+        return payloads
+    return [(rel.split("/", 1)[1], data) for rel, data in payloads]
+
+
+def normalize_emulator_save_payloads(
+    payloads: list[tuple[str, bytes]],
+    layout: str,
+) -> list[tuple[str, bytes]]:
+    """Strip redundant Switch emulator / backup wrapper directories so save files sit at the target root."""
+    cur = list(payloads)
+    # Strip standard Switch emulator prefixes (e.g. nand/user/save/000.../0100.../ or JKSV folder wrappers)
+    for _ in range(6):
+        prev = cur
+        cur = _strip_single_wrapper(
+            cur,
+            lambda seg: (
+                seg.lower() in ("nand", "bis", "save", "saves", "account", "user")
+                or seg.lower().startswith("user_")
+                or bool(_SWITCH_TID_RE.match(seg))
+                or bool(_HEX32_RE.match(seg))
+                or (len(seg) == 16 and all(c in "0123456789abcdefABCDEF" for c in seg))
+                or (layout == "eow_save0" and seg.lower() == "save_0")
+            ),
+        )
+        if cur is prev or cur == prev:
+            break
+    return cur
+
+
+def _resolve_remote_emulator_target_with_ftp(
+    ftp: Any,
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    *,
+    port_id: str = "",
+    profile: str = "default",
+) -> dict[str, Any]:
+    """Resolve the exact PS5 remote destination folder for importing Switch emulator saves."""
+    layout = resolve_emulator_save_layout(data_slug, port_id)
+    usernames = _probe_ps5_usernames_with_ftp(ftp)
+    raw_prof = (profile or "").strip()
+    if raw_prof.lower().startswith("user/"):
+        safe_prof = "default"
+    else:
+        safe_prof = _sanitize_single_segment(raw_prof or "default", label="save profile")
+
+    # Locate the storage root that actually holds this port's data/saves (fallback to configured root)
+    storage_root = ""
+    for cand in _candidate_roots(cfg):
+        if (
+            _ftp_list_entries(ftp, f"{cand}/{data_slug}/saves")
+            or _ftp_list_entries(ftp, f"{cand}/{data_slug}/user")
+            or _ftp_list_entries(ftp, f"{cand}/{data_slug}")
+        ):
+            storage_root = cand
+            break
+    if not storage_root:
+        storage_root = _resolve_target_storage_root(ftp, cfg)
+
+    display_name = usernames.get(safe_prof.lower(), "")
+    needs_first_launch = False
+    target_dir = f"{storage_root}/{data_slug}/saves/{safe_prof}"
+
+    if layout == "a64_uid_hex":
+        prof_dir = f"{storage_root}/{data_slug}/saves/{safe_prof}"
+        save_parent = f"{prof_dir}/save"
+        uid_hex = ""
+        # 1) Prefer exact active account.uid (16 bytes, little-endian uint64 pair -> reversed bytes hex)
+        try:
+            raw_uid = _ftp_download_bytes(ftp, f"{prof_dir}/account.uid", max_bytes=32)
+            if len(raw_uid) == 16:
+                uid_hex = raw_uid[::-1].hex()
+        except Exception:
+            uid_hex = ""
+        # 2) Otherwise probe existing 32-hex directory inside saves/<profile>/save/
+        if not uid_hex:
+            for name, is_dir, _ in _ftp_list_entries(ftp, save_parent):
+                if is_dir and _HEX32_RE.match(name):
+                    uid_hex = name
+                    break
+        if uid_hex:
+            target_dir = f"{save_parent}/{uid_hex}"
+        else:
+            needs_first_launch = True
+            target_dir = save_parent
+    elif layout == "eow_save0":
+        target_dir = f"{storage_root}/{data_slug}/saves/{safe_prof}/save_0"
+    elif layout == "nxrt_account_root":
+        acc_parent = f"{storage_root}/{data_slug}/saves/account"
+        acc_id = ""
+        for name, is_dir, _ in _ftp_list_entries(ftp, acc_parent):
+            if is_dir and _HEX32_RE.match(name):
+                acc_id = name
+                break
+        if not acc_id:
+            acc_id = _NXRT_FIXED_ACCOUNT_IDS.get(port_id.lower()) or _NXRT_FIXED_ACCOUNT_IDS.get(data_slug.lower(), "")
+        target_dir = f"{acc_parent}/{acc_id}" if acc_id else acc_parent
+    elif layout == "nxrt_account_user":
+        acc_parent = f"{storage_root}/{data_slug}/saves/{safe_prof}/account"
+        acc_id = ""
+        for name, is_dir, _ in _ftp_list_entries(ftp, acc_parent):
+            if is_dir and _HEX32_RE.match(name):
+                acc_id = name
+                break
+        if not acc_id:
+            acc_id = _NXRT_FIXED_ACCOUNT_IDS.get(port_id.lower()) or _NXRT_FIXED_ACCOUNT_IDS.get(data_slug.lower(), "")
+        target_dir = f"{acc_parent}/{acc_id}" if acc_id else acc_parent
+    elif layout == "ue5_user":
+        target_dir = f"{storage_root}/{data_slug}/saves/{safe_prof}/user"
+    elif layout == "flat_saves_save":
+        target_dir = f"{storage_root}/{data_slug}/saves/save"
+    elif layout == "flat_user_save":
+        target_dir = f"{storage_root}/{data_slug}/user/save"
+
+    existing = _walk_ftp_files(ftp, target_dir) if not needs_first_launch else []
+    return {
+        "storage_root": storage_root,
+        "target_dir": target_dir,
+        "existing_files": len(existing),
+        "existing_bytes": sum(item[2] for item in existing),
+        "profile": safe_prof,
+        "display_name": display_name,
+        "layout": layout,
+        "needs_first_launch": needs_first_launch,
+    }
+
+
+def inspect_emulator_save_target(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    *,
+    port_id: str = "",
+    profile: str = "default",
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> dict[str, Any]:
+    """Read-only probe of the exact PS5 save target directory and existing file count before import."""
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        return _resolve_remote_emulator_target_with_ftp(
+            ftp, cfg, data_slug, port_id=port_id, profile=profile
+        )
+
+
+def import_emulator_saves(
+    cfg: PS5ConnectionConfig,
+    data_slug: str,
+    src_path: Path,
+    *,
+    port_id: str = "",
+    profile: str = "default",
+    backup_dir: Path | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> dict[str, Any]:
+    """Import raw Switch emulator saves (Eden/Ryujinx/Citron/Yuzu/JKSV folder or .zip) into the exact PS5 port path."""
+    raw_payloads = _read_import_payloads(Path(src_path))
+    layout = resolve_emulator_save_layout(data_slug, port_id)
+    payloads = normalize_emulator_save_payloads(raw_payloads, layout)
+
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        target_info = _resolve_remote_emulator_target_with_ftp(
+            ftp, cfg, data_slug, port_id=port_id, profile=profile
+        )
+
+    if target_info["needs_first_launch"]:
+        raise RuntimeError(
+            "Launch the game at least once on your PS5 under this user profile so it initializes "
+            "its save slot (account.uid), then re-run Import Emulator Save."
+        )
+
+    resolved_backup_dir = (
+        Path(backup_dir)
+        if backup_dir is not None
+        else (data_home() / "save_backups" / data_slug)
+    )
+    resolved_backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    backup_zip = resolved_backup_dir / f"{data_slug}_pre_import_{ts}.zip"
+
+    backup_res = export_saves(
+        cfg,
+        data_slug,
+        backup_zip,
+        profile=None,
+        progress_cb=progress_cb,
+        ftp_factory=ftp_factory,
+    )
+    if backup_res["file_count"] > 0 and not backup_zip.is_file():
+        raise RuntimeError("Mandatory pre-import save backup failed; aborting import")
+
+    target_dir = str(target_info["target_dir"]).rstrip("/")
+    uploaded: list[str] = []
+    with _open_ftp(cfg, ftp_factory) as ftp:
+        for rel_posix, data in payloads:
+            remote_path = _validate_remote_path(
+                f"{target_dir}/{rel_posix}",
+                data_slug=data_slug,
+                write=True,
+                allow_save_write=True,
+            )
+            _ftp_mkdir_p(ftp, posixpath.dirname(remote_path))
+            if progress_cb is not None:
+                progress_cb(f"import {rel_posix} -> {target_dir}")
+            ftp.storbinary(f"STOR {remote_path}", io.BytesIO(data))
+            uploaded.append(remote_path)
+
+    return {
+        "backup_path": str(backup_zip) if backup_zip.is_file() else None,
+        "backup_file_count": backup_res["file_count"],
+        "uploaded": uploaded,
+        "file_count": len(uploaded),
+        "storage_root": target_info["storage_root"],
+        "target_dir": target_dir,
+        "profile": target_info["profile"],
+        "display_name": target_info["display_name"],
+        "overwritten_existing": target_info["existing_files"] > 0,
     }
 
 

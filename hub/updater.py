@@ -96,6 +96,60 @@ def is_newer_version(latest: str, current: str) -> bool:
     return _semver_sort_key(parsed_latest) > _semver_sort_key(parsed_current)
 
 
+def classify_release_update_mode(notes: str) -> str:
+    """Classify a port release note as 'fast' (eboot.bin only), 'full' (full rebuild), or 'unknown'.
+
+    Note: Releases often mention "Full Rebuild Required" for *new* installs or migrating from .ffpkg
+    right below "Fast Update Only" for existing loose installs — so check fast-update markers first.
+    """
+    low = (notes or "").lower()
+    if not low.strip():
+        return "unknown"
+    if any(tok in low for tok in ("fast update only", "eboot.bin only", "eboot_only", "send `eboot.bin`", "send eboot.bin")):
+        return "fast"
+    if any(tok in low for tok in ("full rebuild required", "requires full rebuild", "full rebuild needed")):
+        return "full"
+    return "unknown"
+
+
+def strip_support_from_notes(notes: str) -> str:
+    """Remove voluntary Buy Me a Coffee / tip-jar blocks for the in-app What's New popup."""
+    out: list[str] = []
+    skip_section = False
+    for raw in (notes or "").splitlines():
+        low = raw.strip().lower()
+        # Drop standalone support headings and their immediate lines until next heading.
+        if low.startswith("#") and any(k in low for k in ("buy me a coffee", "support the project", "donate", "apoya el proyecto")):
+            skip_section = True
+            continue
+        if skip_section and low.startswith("#"):
+            skip_section = False
+        if skip_section:
+            continue
+        if any(k in low for k in ("buymeacoffee.com", "buy me a coffee", "buy_me_a_coffee", "bmc_button")):
+            continue
+        out.append(raw)
+    # Collapse excessive blank lines
+    cleaned: list[str] = []
+    blank_run = 0
+    for ln in out:
+        if not ln.strip():
+            blank_run += 1
+            if blank_run <= 1:
+                cleaned.append("")
+        else:
+            blank_run = 0
+            cleaned.append(ln)
+    return "\n".join(cleaned).strip()
+
+
+def extract_tag_from_appimage_name(name: str) -> str | None:
+    """Extract a semver tag like 'v0.3.3' or 'v0.3.1-ps5' from an AppImage filename if present."""
+    stem = re.sub(r"-(?:linux|windows)-(?:x64|arm64)\.AppImage$", "", str(name or ""), flags=re.I)
+    m = re.search(r"(v\d+\.\d+\.\d+(?:-(?:rc|alpha|beta|ps5)[0-9A-Za-z.]*)?)", stem)
+    return m.group(1) if m else None
+
+
 def _validate_http_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()

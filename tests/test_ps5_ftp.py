@@ -1319,3 +1319,10 @@ def test_deploy_title_uploads_totk_sibling_data_dir_preserves_saves_and_rewrites
     # param.json must still be uploaded strictly LAST
     assert upload_order[-1] == "/mnt/ext1/homebrew/PPSA99199/sce_sys/param.json"
     assert summary.storage_root == "/mnt/ext1"
+
+
+def test_is_fast_update_file_accepts_ent_table_bin():
+    from hub.ps5_ftp import _is_fast_update_file
+
+    assert _is_fast_update_file("Orbitals_data/ent_table.bin") is True
+    assert _is_fast_update_file("ent_table.bin") is True
