@@ -89,14 +89,28 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
 4. Configure your PS5 IP/port/SSD via the top-right **`PS5`** badge, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
 
 ### Linux (x86_64)
-1. Download **`PS5RecompHub-v0.4.1-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
-2. Make it executable and launch:
+1. Install the host prerequisites for your distro (the lightweight `~1.3 MB` AppImage uses your system Python 3 + PyQt6 + Pillow, plus native build tools for compiling ports):
+   - **Arch / CachyOS / SteamOS:**
+     ```bash
+     sudo pacman -S --needed python python-pyqt6 python-pillow base-devel clang ninja glslang spirv-tools zstd dotnet-sdk
+     ```
+   - **Ubuntu / Debian / Mint:**
+     ```bash
+     sudo apt update && sudo apt install -y python3 python3-pyqt6 python3-pil build-essential clang ninja-build glslang-tools spirv-tools zstd
+     ```
+   - **Fedora:**
+     ```bash
+     sudo dnf install -y python3 python3-pyqt6 python3-pillow gcc-c++ clang ninja-build glslang spirv-tools zstd dotnet-sdk-8.0
+     ```
+   *(GUI minimum: `python` + `PyQt6` + `Pillow`. The compiler/shader tools are used when building ports locally.)*
+2. Download **`PS5RecompHub-v0.4.1-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
+3. Make it executable and launch:
    ```bash
    chmod +x PS5RecompHub-v0.4.1-linux-x64.AppImage
    ./PS5RecompHub-v0.4.1-linux-x64.AppImage
    ```
-3. On first build (or via the top-right **`Linux · Install ps5-kit`** badge), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit).
-4. Future Hub updates install in 1 click directly from the top-left version badge.
+4. On first build (or via the top-right **`Linux · Install ps5-kit`** badge), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit).
+5. Future Hub updates install in 1 click directly from the top-left version badge.
 
 ---
 

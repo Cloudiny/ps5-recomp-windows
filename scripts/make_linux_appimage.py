@@ -30,6 +30,22 @@ set -euo pipefail
 APPDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARE_ROOT="$APPDIR/usr/share/ps5-recomp-hub"
 
+if ! command -v python3 >/dev/null 2>&1; then
+  MSG="PS5RecompHub requires python3 and PyQt6 on your Linux host.
+Arch / CachyOS / SteamOS: sudo pacman -S --needed python python-pyqt6 python-pillow
+Ubuntu / Debian / Mint:   sudo apt install -y python3 python3-pyqt6 python3-pil
+Fedora:                   sudo dnf install -y python3 python3-pyqt6 python3-pillow"
+  printf '%s\\n' "$MSG" >&2
+  if [ ! -t 2 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    if command -v kdialog >/dev/null 2>&1; then
+      kdialog --error "$MSG" --title "PS5RecompHub — Missing Prerequisites" || true
+    elif command -v zenity >/dev/null 2>&1; then
+      zenity --error --title="PS5RecompHub — Missing Prerequisites" --text="$MSG" || true
+    fi
+  fi
+  exit 1
+fi
+
 export PYTHONPATH="$SHARE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONSAFEPATH=1
 export PYTHONDONTWRITEBYTECODE=1

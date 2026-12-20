@@ -583,5 +583,31 @@ def test_fast_update_pulsing_cta_conditions(tmp_path: Path, monkeypatch: pytest.
         ws.close()
 
 
+def test_main_missing_pyqt6_prints_distro_hints(monkeypatch, capsys) -> None:
+    """Launching `python -m hub` without PyQt6 exits cleanly with distro install hints."""
+    import builtins
+    import sys
+
+    import hub.__main__ as hub_main
+
+    monkeypatch.delitem(sys.modules, "hub.gui", raising=False)
+    real_import = builtins.__import__
+
+    def _fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "hub.gui":
+            raise ModuleNotFoundError("No module named 'PyQt6'", name="PyQt6")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import)
+    rc = hub_main.main(["hub"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "PyQt6" in captured.err
+    assert "pacman -S --needed python python-pyqt6 python-pillow" in captured.err
+    assert "apt install -y python3 python3-pyqt6 python3-pil" in captured.err
+    assert "dnf install -y python3 python3-pyqt6 python3-pillow" in captured.err
+
+
+
 
 
