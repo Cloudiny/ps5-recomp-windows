@@ -2,7 +2,7 @@
 
 **One unified hub for PS5 Static Recompilations on Windows 10/11 and Linux.**
 
-![PS5RecompHub 3D Carousel](assets/hub-preview-v0.2.0.jpg)
+![PS5RecompHub 3D Carousel](assets/hub-preview.jpg)
 
 `PS5RecompHub` is a single desktop application for **Windows 10/11** and **Linux** that auto-syncs with **[cloudiny.github.io](https://cloudiny.github.io)**, downloads each port's lightweight `~15–26 MB` Linux `.AppImage` engine, builds PS5 packages from your **already-decrypted game dump**, and deploys/updates directly to your PS5 over FTP — all from one unified interface.
 
