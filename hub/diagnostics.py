@@ -61,7 +61,7 @@ class DoctorReport:
 
 
 def suggest_build_workers(ram_avail_gib: float | None, cpu_cores: int | None = None) -> int:
-    """Conservative worker count matching Rule 12c (768 MiB/worker + 1 GiB headroom)."""
+    """Conservative worker count (768 MiB/worker + 1 GiB headroom) to avoid OOM on low-RAM hosts."""
     cores = max(1, int(cpu_cores or os.cpu_count() or 2))
     if ram_avail_gib is None or ram_avail_gib <= 0:
         return max(1, min(cores, 2))
