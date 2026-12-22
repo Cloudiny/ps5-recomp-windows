@@ -570,23 +570,25 @@ def write_ps5_installed_version(
     title_id: str,
     version_tag: str,
     *,
+    install_mode: str = "",
     ftp_factory: Callable[[], ftplib.FTP] | None = None,
 ) -> bool:
-    """Record deployed port version in ``/<root>/homebrew/<TITLE_ID>/hub_version.json`` on PS5."""
+    """Record deployed port version (and optional install mode) in ``/<root>/homebrew/<TITLE_ID>/hub_version.json``."""
     tag = (version_tag or "").strip()
     if not tag or not cfg.host.strip():
         return False
     import io as _io
     from datetime import datetime, timezone
 
-    payload = json.dumps(
-        {
-            "title_id": title_id,
-            "version": tag,
-            "deployed_utc": datetime.now(timezone.utc).isoformat(),
-        },
-        indent=2,
-    ).encode("utf-8")
+    data: dict[str, Any] = {
+        "title_id": title_id,
+        "version": tag,
+        "deployed_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    clean_mode = (install_mode or "").strip().lower()
+    if clean_mode in ("loose", "ffpkg"):
+        data["install_mode"] = clean_mode
+    payload = json.dumps(data, indent=2).encode("utf-8")
     try:
         with _open_ftp(cfg, ftp_factory) as ftp:
             root = _resolve_target_storage_root(ftp, cfg)
@@ -598,45 +600,68 @@ def write_ps5_installed_version(
         return False
 
 
-def probe_ps5_installed_versions(
+def probe_ps5_installed_titles(
     cfg: PS5ConnectionConfig,
     title_ids: list[str],
     *,
     ftp_factory: Callable[[], ftplib.FTP] | None = None,
-) -> dict[str, str]:
-    """Return ``{title_id: version_or_installed}`` for ports present on the connected PS5.
+) -> dict[str, dict[str, str]]:
+    """Return ``{title_id: {'version': ..., 'mode': 'loose'|'ffpkg'|'both'|'', 'storage_root': ...}}``.
 
-    Reads ``hub_version.json`` when present; falls back to ``"installed"`` when ``eboot.bin``
-    or ``<TITLE_ID>.ffpkg`` exists without a Hub version stamp yet.
+    Reads ``hub_version.json`` when present and detects actual installation format
+    (``eboot.bin`` loose folder vs ``<TITLE_ID>.ffpkg`` single-file package) in the same FTP pass.
     """
     if not cfg.host.strip() or not title_ids:
         return {}
-    found: dict[str, str] = {}
+    found: dict[str, dict[str, str]] = {}
     with _open_ftp(cfg, ftp_factory) as ftp:
         roots = _probe_roots_with_ftp(ftp) or _candidate_roots(cfg)
         for tid in title_ids:
             if not tid:
                 continue
             for root in roots:
+                ver = ""
+                meta_mode = ""
                 ver_path = f"{root}/homebrew/{tid}/hub_version.json"
                 buf = bytearray()
                 try:
                     ftp.retrbinary(f"RETR {ver_path}", buf.extend)
                     meta = json.loads(buf.decode("utf-8", errors="ignore"))
                     ver = str(meta.get("version") or "").strip()
-                    if ver:
-                        found[tid] = ver
-                        break
+                    raw_mode = str(meta.get("install_mode") or meta.get("mode") or "").strip().lower()
+                    if raw_mode in ("loose", "ffpkg", "both"):
+                        meta_mode = raw_mode
                 except Exception:
                     pass
-                # Fallback: check if game is installed even without hub_version.json
-                if (
-                    _ftp_size(ftp, f"{root}/homebrew/{tid}/eboot.bin") is not None
-                    or _ftp_size(ftp, f"{root}/homebrew/{tid}.ffpkg") is not None
-                ):
-                    found[tid] = "installed"
+                has_eboot = _ftp_size(ftp, f"{root}/homebrew/{tid}/eboot.bin") is not None
+                has_ffpkg = _ftp_size(ftp, f"{root}/homebrew/{tid}.ffpkg") is not None
+                if has_eboot and has_ffpkg:
+                    mode = "both"
+                elif has_eboot:
+                    mode = "loose"
+                elif has_ffpkg:
+                    mode = "ffpkg"
+                else:
+                    mode = meta_mode
+                if ver or has_eboot or has_ffpkg:
+                    found[tid] = {
+                        "version": ver or "installed",
+                        "mode": mode,
+                        "storage_root": root,
+                    }
                     break
     return found
+
+
+def probe_ps5_installed_versions(
+    cfg: PS5ConnectionConfig,
+    title_ids: list[str],
+    *,
+    ftp_factory: Callable[[], ftplib.FTP] | None = None,
+) -> dict[str, str]:
+    """Return ``{title_id: version_or_installed}`` for ports present on the connected PS5."""
+    titles = probe_ps5_installed_titles(cfg, title_ids, ftp_factory=ftp_factory)
+    return {tid: info["version"] for tid, info in titles.items()}
 
 
 def probe_ps5_connection(

@@ -19,11 +19,13 @@
 
 ---
 
-## What's New & Full Feature Set (`v0.4.0`)
+## What's New & Full Feature Set (`v0.4.2`)
 
 ### Frameless Console UI, 5-Card 3D Carousel & Responsive Grid View
 - **Frameless Fullscreen by Default:** Launches in clean fullscreen (`F11` to toggle, with built-in Minimize / Fullscreen / Close controls and native header dragging across Windows 11, X11, and KDE/GNOME Wayland).
-- **5-Card 3D Cover-Flow Carousel:** Smooth 1440p@144Hz-optimized 3D tilt and hover effects with instant click-through across all 5 visible cards, live GitHub star counters, and 2-pill PS5 install / update status badges (`[vX.Y.Z]` + `[▲ New vA.B.C]` when an update is available, or green `[✓ vA.B.C · Up to date]` when verified current on PS5).
+- **5-Card 3D Cover-Flow Carousel:** Smooth 1440p@144Hz-optimized 3D tilt and hover effects with instant click-through across all 5 visible cards, live GitHub star counters, top-right PS5 install format pills (**`Loose`** / **`.ffpkg`** / **`Loose+.ffpkg`**), and explicit PS5 version/update badges (`[PS5 vX.Y.Z]` + `[▲ New vA.B.C]` when an update is available, or green `[✓ PS5 vA.B.C · Up to date]` when current on PS5).
+- **Obsidian Cosmic Lounge Ambient Audio & Console Micro-SFX:** Original procedurally synthesized 32-second looping console soundtrack plus subtle semantic UI sound effects across carousel navigation, tab switches, dialogs/browse pickers, Build/Deploy start, back navigation, and completion chimes — with a top-bar **`🔊 / 🔇`** mute toggle (saved in preferences), auto-pause when minimized or watching gameplay videos, and optional `custom_theme.{ogg,mp3,wav}` user override.
+- **WIP (`Release Soon`) Guard:** Ports still in development show a styled **Work in Progress** modal notice instead of opening an unbuildable workspace.
 - **5-Column Responsive Grid View (`G`):** Scales card dimensions smoothly to your monitor resolution (1080p / 1440p / 4K).
 - **Instant Bilingual UI (`EN / ES`) & Environment Doctor:** Switch between English and Spanish live from the footer, or open **`Doctor`** for a 1-click read-only check of RAM, free disk space, toolchain/WSL2/SDK status, and PS5 connectivity (with **Copy Report**).
 
@@ -33,7 +35,7 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
 - **Strictly Decrypted Dumps Only:** Select your decrypted game dump (`exefs/` + `romfs/` folder or `.nup` file). Never asks for `prod.keys`, `title.keys`, or encrypted `.nsp` / `.xci` / `.nsz` / `.xcz` files.
 - **Smart Port Update Banner, In-App "What's New" & Pulsing Action Guidance:**
   - Automatically classifies new releases as **`Fast Update (Send eboot.bin)`** vs **`Full Rebuild Required`** (with an offline-safe `releases.atom` fallback and 15-minute cache) and opens an in-app **`What's New`** changelog popup.
-  - **Pulsing CTA Highlight:** When a Fast Update is available for a game already installed on your PS5 (loose files), **`⚡ Send eboot.bin (Fast Update)`** lights up and pulses automatically (and rebuilds `eboot.bin` automatically if your local copy is outdated or deleted). For new installs, `.ffpkg`, or Full Rebuilds, **`▲ Build PS5`** pulses instead.
+  - **Pulsing CTA Highlight & `.ffpkg` Fast Update Guard:** When a Fast Update is available for a game installed as **Loose Files** on your PS5, **`⚡ Send eboot.bin (Fast Update)`** lights up and pulses automatically (and rebuilds `eboot.bin` automatically if your local copy is outdated or deleted). If a game is installed as **`.ffpkg`** (or **Pack `.ffpkg`** is checked), Fast Update is disabled with an explicit **`Full Rebuild Required`** banner and **`▲ Build PS5`** pulses instead.
   - **PS5 Version Tracking:** Stamps `hub_version.json` on PS5 after deploy / Fast Update so Home cards and Workspace badges accurately reflect your installed PS5 build.
 - **Live Color-Coded Disk Space Bars & RAM Worker Estimator:**
   - Displays projected free space bars (**Blue** `>30%` free, **Orange** `10–30%`, **Red** `≤10%`) for both your **Output Drive** and **Build Engine Drive** (including Windows WSL2 `.vhdx` size), recalculating instantly when toggling `.ffpkg` and blocking builds if free space is insufficient.
@@ -85,7 +87,7 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
    ```
    *(Reboot if Windows prompts.)*
 2. **Already on `v0.2.x` / `v0.3.x`?** Just open `PS5RecompHub.exe` and click the top-left **`↑ Update`** badge — it applies the tiny `~400 KB` core update automatically while keeping your `PS5RecompHub-v2` engine and caches intact.
-3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.1-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) and double-click **`PS5RecompHub.exe`**.
+3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.2-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) and double-click **`PS5RecompHub.exe`**.
 4. Configure your PS5 IP/port/SSD via the top-right **`PS5`** badge, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
 
 ### Linux (x86_64)
@@ -103,11 +105,11 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
      sudo dnf install -y python3 python3-pyqt6 python3-pillow gcc-c++ clang ninja-build glslang spirv-tools zstd dotnet-sdk-8.0
      ```
    *(GUI minimum: `python` + `PyQt6` + `Pillow`. The compiler/shader tools are used when building ports locally.)*
-2. Download **`PS5RecompHub-v0.4.1-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
+2. Download **`PS5RecompHub-v0.4.2-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
 3. Make it executable and launch:
    ```bash
-   chmod +x PS5RecompHub-v0.4.1-linux-x64.AppImage
-   ./PS5RecompHub-v0.4.1-linux-x64.AppImage
+   chmod +x PS5RecompHub-v0.4.2-linux-x64.AppImage
+   ./PS5RecompHub-v0.4.2-linux-x64.AppImage
    ```
 4. On first build (or via the top-right **`Linux · Install ps5-kit`** badge), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit).
 5. Future Hub updates install in 1 click directly from the top-left version badge.
@@ -141,7 +143,7 @@ python3 scripts/make_windows_hub.py \
   --rootfs-sha256 build/wsl-rootfs.tar.sha256 \
   --package-manifest /path/to/wsl-rootfs-packages.txt \
   --sdk-archive /path/to/ps5-kit-v1.tar.zst \
-  --out out/PS5RecompHub-v0.4.1-windows-x64.zip
+  --out out/PS5RecompHub-v0.4.2-windows-x64.zip
 ```
 
 ---

@@ -213,7 +213,11 @@ class GameWorkspaceWidget(QWidget):
     minimize_requested = pyqtSignal()
     close_requested = pyqtSignal()
     ps5_config_changed = pyqtSignal(object)
-    ps5_version_deployed = pyqtSignal(str, str)
+    ps5_version_deployed = pyqtSignal(str, str, str)
+    operation_started = pyqtSignal()
+    operation_completed = pyqtSignal()
+    popup_opened = pyqtSignal()
+    tab_switched = pyqtSignal()
     hints_changed = pyqtSignal(list)
 
     def __init__(
@@ -234,11 +238,13 @@ class GameWorkspaceWidget(QWidget):
         self._ps5_cfg: PS5ConnectionConfig = load_ps5_config()
         self._ps5_connected: bool = False
         self._ps5_installed_version: str | None = None
+        self._ps5_install_mode: str | None = None
         self._dump_size_cache: dict[tuple[str, int], int] = {}
         self._preflight_worker: QThread | None = None
         self._preflight_seq: int = 0
         self._build_eta: EtaTracker | None = None
         self._loading_port = False
+        self._active_tab_key: str = "build"
         self._port_session_id: int = 0
         self._mods_loaded_session_id: int = -1
 
@@ -321,8 +327,9 @@ class GameWorkspaceWidget(QWidget):
 
         self._cta_pulse_phase: float = 0.0
         self._cta_pulse_target: str | None = None
+        self._cta_last_css: str = ""
         self._cta_pulse_timer = QTimer(self)
-        self._cta_pulse_timer.setInterval(90)
+        self._cta_pulse_timer.setInterval(220)
         self._cta_pulse_timer.timeout.connect(self._on_cta_pulse_tick)
 
         self._tab_bar.tab_changed.connect(self._on_tab_changed)
@@ -647,13 +654,16 @@ class GameWorkspaceWidget(QWidget):
             "Package the PS5 build into a single .ffpkg image. Leave unchecked (loose files) for fast eboot.bin updates."
         )
         self._ffpkg_check.clicked.connect(self._on_ffpkg_clicked)
-        self._ffpkg_check.toggled.connect(lambda _c: (self._refresh_preflight_estimate(), self._refresh_cta_highlight()))
+        self._ffpkg_check.toggled.connect(
+            lambda _c: (self._refresh_preflight_estimate(), self._refresh_update_banner(), self._refresh_cta_highlight())
+        )
         self._dump_edit.textChanged.connect(lambda _t: self._refresh_preflight_estimate())
         self._out_edit.textChanged.connect(lambda _t: self._refresh_preflight_estimate())
         self._ffpkg_hint_lbl = QLabel("Tip: leave unchecked (loose files) for fast eboot.bin updates.", opts_box)
         self._ffpkg_hint_lbl.setStyleSheet("color: #f5c542; font-size: 11px; font-weight: 600;")
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
         self._auto_deploy_check.setToolTip("Automatically upload the completed build to your configured PS5 over FTP.")
+        self._auto_deploy_check.clicked.connect(self._on_auto_deploy_clicked)
         self._auto_deploy_hint_lbl = QLabel(
             "Tip: Keep Auto-Deploy checked to install directly on your PS5. Only uncheck if you want to transfer files manually.",
             opts_box,
@@ -1148,6 +1158,10 @@ class GameWorkspaceWidget(QWidget):
         return ok
 
     def _on_tab_changed(self, key: str) -> None:
+        prev_key = self._active_tab_key
+        self._active_tab_key = key
+        if self.isVisible() and not self._loading_port and prev_key != key:
+            self.tab_switched.emit()
         page = self._tab_pages.get(key)
         if page is not None:
             idx = list(self._tab_pages.keys()).index(key)
@@ -1488,6 +1502,7 @@ class GameWorkspaceWidget(QWidget):
         return str(parent / "out")
 
     def _browse_dump_dir(self) -> None:
+        self.popup_opened.emit()
         chosen = QFileDialog.getExistingDirectory(
             self,
             "Select Decrypted Game Dump Folder (exefs/ + romfs/)",
@@ -1498,6 +1513,7 @@ class GameWorkspaceWidget(QWidget):
             self._out_edit.setText(self._default_out_for_dump(chosen))
 
     def _browse_nup_file(self) -> None:
+        self.popup_opened.emit()
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Select Decrypted .nup Archive",
@@ -1509,6 +1525,7 @@ class GameWorkspaceWidget(QWidget):
             self._out_edit.setText(self._default_out_for_dump(chosen))
 
     def _browse_out_dir(self) -> None:
+        self.popup_opened.emit()
         start_dir = self._out_edit.text().strip()
         if not start_dir or is_ephemeral_mount_path(start_dir):
             start_dir = str(default_output_root())
@@ -1587,7 +1604,7 @@ class GameWorkspaceWidget(QWidget):
         has_dump = self._has_dump_selected()
 
         self._deploy_btn.setEnabled(has_build and not busy)
-        self._fast_update_btn.setEnabled((has_eboot or has_dump) and not busy)
+        self._fast_update_btn.setEnabled((has_eboot or has_dump) and not busy and self._ps5_install_mode != "ffpkg")
 
         if not has_build:
             self._deploy_btn.setToolTip("Run Build PS5 first — no built output found in Output Folder yet.")
@@ -1596,7 +1613,12 @@ class GameWorkspaceWidget(QWidget):
                 "Upload the built game to your PS5 over FTP (automatically sends .ffpkg when Pack .ffpkg is enabled)."
             )
 
-        if has_eboot:
+        if self._ps5_install_mode == "ffpkg":
+            self._fast_update_btn.setToolTip(
+                "Installed on PS5 as .ffpkg — Fast eboot.bin updates require Loose Files "
+                "(run Build PS5 to rebuild or switch to Loose Files)."
+            )
+        elif has_eboot:
             self._fast_update_btn.setToolTip(
                 "Fast Update: upload only the new eboot.bin + .ini + sce_sys to an already-installed loose game on PS5."
             )
@@ -1617,7 +1639,10 @@ class GameWorkspaceWidget(QWidget):
             return None
         mode = str(info.get("mode", "unknown") or "unknown").lower()
         ps5_installed = bool(self._ps5_installed_version)
-        ffpkg_mode = bool(hasattr(self, "_ffpkg_check") and self._ffpkg_check.isChecked())
+        ffpkg_mode = bool(
+            (hasattr(self, "_ffpkg_check") and self._ffpkg_check.isChecked())
+            or self._ps5_install_mode == "ffpkg"
+        )
         has_ready_for_fast = self._has_built_eboot() or self._has_dump_selected()
 
         if mode == "fast" and ps5_installed and not ffpkg_mode:
@@ -1638,6 +1663,7 @@ class GameWorkspaceWidget(QWidget):
         self._fast_update_btn.setStyleSheet("")
         self._fast_update_btn.setText(i18n_t("fast_update_btn"))
         self._build_btn.setText(i18n_t("build_ps5"))
+        self._cta_last_css = ""
 
     def _refresh_cta_highlight(self) -> None:
         if not hasattr(self, "_cta_pulse_timer") or not hasattr(self, "_fast_update_btn"):
@@ -1674,28 +1700,34 @@ class GameWorkspaceWidget(QWidget):
             border_a = int(135 + 120 * wave)
             glow_top = f"rgba(245, 158, 11, {int(205 + 50 * wave)})"
             glow_bot = f"rgba(251, 191, 36, {int(215 + 40 * wave)})"
-            self._fast_update_btn.setStyleSheet(
+            css = (
                 f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {glow_top}, stop:1 {glow_bot});"
                 f"  color: #1c1000; border: 2px solid rgba(254, 249, 195, {border_a});"
                 "  border-radius: 10px; padding: 6px 15px; font-weight: 900; }"
                 "QPushButton:hover { background: #fde68a; border-color: #ffffff; color: #0f0900; }"
             )
+            if css != self._cta_last_css:
+                self._cta_last_css = css
+                self._fast_update_btn.setStyleSheet(css)
         elif self._cta_pulse_target == "build":
             a = _qcolor(self._port.accent)
             a2 = _qcolor(self._port.accent2, "#f5c542")
             border_a = int(110 + 145 * wave)
-            self._build_btn.setStyleSheet(
+            css = (
                 f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {a.name()}, stop:1 {a2.name()});"
                 f"  color: #080d18; border: 2px solid rgba(255, 255, 255, {border_a});"
                 "  border-radius: 10px; padding: 6px 15px; font-weight: 900; }"
                 "QPushButton:hover { border-color: #ffffff; }"
             )
+            if css != self._cta_last_css:
+                self._cta_last_css = css
+                self._build_btn.setStyleSheet(css)
 
     def _on_cta_pulse_tick(self) -> None:
         if not self.isVisible() or self._cta_pulse_target is None or self.is_write_busy():
             self._cta_pulse_timer.stop()
             return
-        self._cta_pulse_phase = (self._cta_pulse_phase + 0.34) % (2.0 * math.pi)
+        self._cta_pulse_phase = (self._cta_pulse_phase + 0.62) % (2.0 * math.pi)
         self._apply_cta_pulse_frame()
 
     def showEvent(self, event: Any) -> None:
@@ -1862,6 +1894,7 @@ class GameWorkspaceWidget(QWidget):
                 f"[preflight] RAM available: {ram_val} GiB · suggested workers: {workers}"
             )
         self._progress_bar.set_stage(0, f"Starting {self._port.name} build...", active=True)
+        self.operation_started.emit()
         self._build_eta = EtaTracker(total=100.0)
         worker = EngineBuildWorker(req, self)
         self._build_worker = worker
@@ -2093,10 +2126,24 @@ class GameWorkspaceWidget(QWidget):
             self._preflight_wrap.setVisible(False)
             self._build_btn.setEnabled(True)
 
-    def set_ps5_installed_version(self, ver: str | None) -> None:
+    def set_ps5_installed_version(self, ver: str | None, *, install_mode: str | None = None) -> None:
         self._ps5_installed_version = ver
+        self._ps5_install_mode = (install_mode or None) if ver else None
         self._refresh_version_chip()
+        self._refresh_update_banner()
+        self._refresh_deploy_buttons_state()
         self._refresh_cta_highlight()
+
+    @staticmethod
+    def _format_install_mode_label(mode: str | None) -> str:
+        m = (mode or "").strip().lower()
+        if m == "loose":
+            return "Loose Files"
+        if m == "ffpkg":
+            return ".ffpkg"
+        if m == "both":
+            return "Loose + .ffpkg"
+        return ""
 
     def _refresh_version_chip(self) -> None:
         if not hasattr(self, "_version_chip_lbl") or self._port is None:
@@ -2112,9 +2159,12 @@ class GameWorkspaceWidget(QWidget):
         latest_ver = (self._port_update_info or {}).get("tag") or ""
         target_ver = latest_ver or local_ver or ""
         ps5_ver = self._ps5_installed_version
+        mode_lbl = self._format_install_mode_label(self._ps5_install_mode)
+        mode_suffix = f" · {mode_lbl}" if mode_lbl else ""
+        mode_paren = f" ({mode_lbl})" if mode_lbl else ""
 
         if ps5_ver and ps5_ver != "installed" and target_ver and not is_newer_version(target_ver, ps5_ver):
-            txt = f"✓ PS5 {ps5_ver} · Up to date"
+            txt = f"✓ PS5 {ps5_ver} · Up to date{mode_suffix}"
             css = (
                 "background: rgba(20, 83, 45, 220); color: #bbf7d0; "
                 "border: 1px solid rgba(74, 222, 128, 160); border-radius: 8px; "
@@ -2122,10 +2172,18 @@ class GameWorkspaceWidget(QWidget):
             )
         elif ps5_ver and target_ver:
             cur_lbl = ps5_ver if ps5_ver != "installed" else (local_ver or "Installed")
-            txt = f"PS5: {cur_lbl}  →  Build: {target_ver}"
+            txt = f"PS5: {cur_lbl}{mode_paren}  →  Build: {target_ver}"
             css = (
                 "background: rgba(120, 53, 15, 220); color: #fde68a; "
                 "border: 1px solid rgba(251, 191, 36, 175); border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 700;"
+            )
+        elif ps5_ver:
+            cur_lbl = ps5_ver if ps5_ver != "installed" else "Installed"
+            txt = f"PS5: {cur_lbl}{mode_suffix}"
+            css = (
+                "background: rgba(30, 41, 59, 220); color: #e2e8f0; "
+                "border: 1px solid rgba(148, 163, 184, 150); border-radius: 8px; "
                 "padding: 3px 9px; font-size: 11px; font-weight: 700;"
             )
         elif target_ver:
@@ -2143,19 +2201,21 @@ class GameWorkspaceWidget(QWidget):
         self._version_chip_lbl.setStyleSheet(css)
         self._version_chip_lbl.setVisible(True)
 
-    def set_port_update_info(self, info: dict[str, str] | None) -> None:
-        """Show or hide the in-workspace update banner with Fast Update / Full Rebuild type."""
-        self._port_update_info = info
-        self._refresh_version_chip()
+    def _refresh_update_banner(self) -> None:
         if not hasattr(self, "_update_banner"):
             return
+        info = self._port_update_info
         if not info or info.get("is_newer") != "1":
             self._update_banner.setVisible(False)
-            self._refresh_cta_highlight()
             return
         tag = info.get("tag", "")
         mode = info.get("mode", "unknown")
-        if mode == "fast":
+        ffpkg_checked = bool(hasattr(self, "_ffpkg_check") and self._ffpkg_check.isChecked())
+        if mode == "fast" and self._ps5_install_mode == "ffpkg":
+            mode_txt = "Installed as .ffpkg — Fast Update does not apply · Full Rebuild Required"
+        elif mode == "fast" and ffpkg_checked:
+            mode_txt = "Pack .ffpkg selected — Fast Update does not apply · Full Rebuild Required"
+        elif mode == "fast":
             mode_txt = "Fast Update (Send eboot.bin)"
         elif mode == "full":
             mode_txt = "Full Rebuild Required"
@@ -2163,6 +2223,12 @@ class GameWorkspaceWidget(QWidget):
             mode_txt = "New Release Available"
         self._update_banner_lbl.setText(f"▲ Update available: {tag}  ·  {mode_txt}")
         self._update_banner.setVisible(True)
+
+    def set_port_update_info(self, info: dict[str, str] | None) -> None:
+        """Show or hide the in-workspace update banner with Fast Update / Full Rebuild type."""
+        self._port_update_info = info
+        self._refresh_version_chip()
+        self._refresh_update_banner()
         self._refresh_cta_highlight()
 
     def _show_whats_new_dialog(self) -> None:
@@ -2173,11 +2239,16 @@ class GameWorkspaceWidget(QWidget):
         name = self._port.name if self._port is not None else "Port"
         mode = info.get("mode", "unknown")
         mode_lbl = (
-            "Fast Update (use Send eboot.bin)"
-            if mode == "fast"
-            else ("Full Rebuild Required" if mode == "full" else "Update")
+            "Installed as .ffpkg — Full Rebuild Required"
+            if (mode == "fast" and self._ps5_install_mode == "ffpkg")
+            else (
+                "Fast Update (use Send eboot.bin)"
+                if mode == "fast"
+                else ("Full Rebuild Required" if mode == "full" else "Update")
+            )
         )
         notes = (info.get("notes") or "No release notes available.").strip()
+        self.popup_opened.emit()
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"What's New — {name} {tag}")
@@ -2309,6 +2380,7 @@ class GameWorkspaceWidget(QWidget):
     def _create_local_save_backup(self) -> None:
         if self._port is None:
             return
+        self.popup_opened.emit()
         folder = QFileDialog.getExistingDirectory(
             self,
             f"Select Local Save Folder to Backup ({self._port.name})",
@@ -2336,6 +2408,7 @@ class GameWorkspaceWidget(QWidget):
         zip_str = cur.data(Qt.ItemDataRole.UserRole)
         if not zip_str:
             return
+        self.popup_opened.emit()
         dest = QFileDialog.getExistingDirectory(
             self,
             f"Choose Destination Folder to Restore Save Backup ({self._port.name})",
@@ -2366,8 +2439,9 @@ class GameWorkspaceWidget(QWidget):
         if result.get("deploy_summary"):
             self._progress_bar.set_complete("Build & Deploy complete")
             dep_ver = str(result.get("deployed_version") or "").strip()
+            dep_mode = str(result.get("deployed_mode") or "").strip()
             if dep_ver and self._port is not None:
-                self.ps5_version_deployed.emit(self._port.title_id, dep_ver)
+                self.ps5_version_deployed.emit(self._port.title_id, dep_ver, dep_mode)
         else:
             self._progress_bar.set_complete(
                 "Build complete (local only) — click 'Deploy to PS5 (FTP)' to install on PS5.",
@@ -2375,6 +2449,7 @@ class GameWorkspaceWidget(QWidget):
             )
         self._build_log.appendPlainText(f"[OK] Title output: {result.get('title_dir', '')}")
         self._refresh_deploy_buttons_state()
+        self.operation_completed.emit()
 
     def _on_build_failed(self, err: str) -> None:
         first_line = err.splitlines()[0] if err else "Build failed"
@@ -2407,10 +2482,43 @@ class GameWorkspaceWidget(QWidget):
             on_err=lambda e: self._ps5_status_badge.setText(f"PS5 Status Error: {e}"),
         )
 
+    def _confirm_disable_auto_deploy(self) -> bool:
+        """Ask confirmation when a user unchecks Auto-Deploy, explaining the all-in-one flow.
+
+        Returns True to keep Auto-Deploy disabled, False to re-enable it.
+        """
+        self.popup_opened.emit()
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("Disable Auto-Deploy to PS5?")
+        box.setText("<b>PS5RecompHub is designed as an all-in-one experience</b>")
+        box.setInformativeText(
+            "With Auto-Deploy enabled, the Hub handles everything automatically — building, verifying, "
+            "and installing straight onto your PS5 as soon as the build completes.\n\n"
+            "If you uncheck this option, once the build finishes you will need to either:\n"
+            "  • Click 'Deploy to PS5 (FTP)' at the bottom of this workspace, or\n"
+            "  • Transfer the files manually with a third-party FTP tool (not recommended).\n\n"
+            "Do you still want to disable Auto-Deploy?"
+        )
+        keep_btn = box.addButton("Keep Auto-Deploy Enabled", QMessageBox.ButtonRole.RejectRole)
+        disable_btn = box.addButton("Disable Auto-Deploy", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(keep_btn)
+        box.exec()
+        return box.clickedButton() == disable_btn
+
+    def _on_auto_deploy_clicked(self, checked: bool) -> None:
+        if checked:
+            return
+        if not self._confirm_disable_auto_deploy():
+            self._auto_deploy_check.blockSignals(True)
+            self._auto_deploy_check.setChecked(True)
+            self._auto_deploy_check.blockSignals(False)
+
     def _on_ffpkg_clicked(self, checked: bool) -> None:
         if not checked:
             self._refresh_preflight_estimate()
             return
+        self.popup_opened.emit()
         port = self._port
         port_name = port.name if port is not None else "this port"
         ver = (
@@ -2600,6 +2708,7 @@ class GameWorkspaceWidget(QWidget):
             f"[version] Sending {self._port.name} ({'Fast Update eboot.bin' if fast_update else 'Full Deploy'}) "
             f"· local engine={local_tag or 'unknown'} · latest={latest_tag or 'unknown'}"
         )
+        self.operation_started.emit()
 
         def _do_deploy(cb):
             summary = deploy_title(
@@ -2619,11 +2728,16 @@ class GameWorkspaceWidget(QWidget):
                 (extract_tag_from_appimage_name(cached[0]) if cached else None)
                 or (cached[0] if cached else None)
             )
+            dep_mode = "ffpkg" if getattr(summary, "mode", "") == "ffpkg" else "loose"
             if tag and not self._offline_preview:
                 if write_ps5_installed_version(
-                    self._ps5_cfg, port.title_id, tag, ftp_factory=self._ftp_factory
+                    self._ps5_cfg,
+                    port.title_id,
+                    tag,
+                    install_mode=dep_mode,
+                    ftp_factory=self._ftp_factory,
                 ):
-                    self.ps5_version_deployed.emit(port.title_id, tag)
+                    self.ps5_version_deployed.emit(port.title_id, tag, dep_mode)
             return summary
 
         self._run_task(
@@ -2631,6 +2745,7 @@ class GameWorkspaceWidget(QWidget):
             on_ok=lambda s: (
                 self._progress_bar.set_complete(f"Deployed {len(s.uploaded)} files to {s.storage_root}"),
                 self._build_log.appendPlainText(f"[FTP] Deployed {len(s.uploaded)} files ({s.mode})."),
+                self.operation_completed.emit(),
             ),
             on_err=self._on_build_failed,
             on_msg=self._build_log.appendPlainText,
@@ -2646,11 +2761,15 @@ class GameWorkspaceWidget(QWidget):
         port = self._port
         ffpkg = self._resolved_ffpkg_path()
         self._progress_bar.set_stage(5, f"Deploying {ffpkg.name} to PS5...", active=True)
+        self.operation_started.emit()
         self._run_task(
             lambda cb: deploy_ffpkg(
                 self._ps5_cfg, port.title_id, ffpkg, progress_cb=cb, ftp_factory=self._ftp_factory
             ),
-            on_ok=lambda s: self._progress_bar.set_complete(f"Uploaded {port.title_id}.ffpkg to {s.storage_root}"),
+            on_ok=lambda s: (
+                self._progress_bar.set_complete(f"Uploaded {port.title_id}.ffpkg to {s.storage_root}"),
+                self.operation_completed.emit(),
+            ),
             on_err=self._on_build_failed,
             on_msg=self._build_log.appendPlainText,
             write=True,
@@ -2667,6 +2786,7 @@ class GameWorkspaceWidget(QWidget):
     def _stage_mod_folder(self) -> None:
         if self._port is None:
             return
+        self.popup_opened.emit()
         folder = QFileDialog.getExistingDirectory(self, "Select RomFS Mod Folder", str(Path.home()))
         if not folder:
             return
@@ -2680,6 +2800,7 @@ class GameWorkspaceWidget(QWidget):
     def _stage_mod_archive(self) -> None:
         if self._port is None:
             return
+        self.popup_opened.emit()
         arc, _ = QFileDialog.getOpenFileName(
             self, "Select Mod Archive", str(Path.home()), "Mod Archives (*.zip *.7z);;All Files (*)"
         )
@@ -2916,6 +3037,7 @@ class GameWorkspaceWidget(QWidget):
             self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
         slug = resolve_data_slug(self._port, self._port_config)
+        self.popup_opened.emit()
         if as_zip:
             dest_raw, _ = QFileDialog.getSaveFileName(
                 self, "Export PS5 Saves (.zip)", str(Path.home() / f"{slug}-saves.zip"), "ZIP Archive (*.zip)"
@@ -2945,6 +3067,7 @@ class GameWorkspaceWidget(QWidget):
         if not self._ps5_cfg.host:
             self._logs_status_lbl.setText("Configure PS5 IP via PS5 Setup... first.")
             return
+        self.popup_opened.emit()
         if as_folder:
             src_raw = QFileDialog.getExistingDirectory(
                 self, "Select Switch Emulator Save Folder (Eden / Ryujinx / Citron / Yuzu / JKSV)", str(Path.home())
@@ -3099,6 +3222,7 @@ class GameWorkspaceWidget(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._logs_dest_dir())))
 
     def _attach_issue_screenshots(self) -> None:
+        self.popup_opened.emit()
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Attach Screenshots for GitHub Issue",
@@ -3133,6 +3257,7 @@ class GameWorkspaceWidget(QWidget):
             self._issue_status_lbl.setText(
                 f"✓ Saved {res.zip_path.name} ({len(res.collected_logs)} log(s), {len(res.attached_images)} screenshot(s))."
             )
+            self.operation_completed.emit()
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(res.zip_path.parent)))
             if open_github and res.issue_url:
                 QDesktopServices.openUrl(QUrl(res.issue_url))
@@ -3168,6 +3293,7 @@ class GameWorkspaceWidget(QWidget):
         ).clamped()
 
     def _browse_cover_image(self) -> None:
+        self.popup_opened.emit()
         start = self._cover_path_edit.text().strip()
         if start.lower().startswith(("http://", "https://")) or not start:
             start = str(Path.home())

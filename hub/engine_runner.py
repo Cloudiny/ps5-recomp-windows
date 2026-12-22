@@ -1031,9 +1031,16 @@ class EngineBuildWorker(QThread):
                         (extract_tag_from_appimage_name(cached[0]) if cached else None)
                         or (cached[0] if cached else None)
                     )
+                    dep_mode = "ffpkg" if self.request.pack_ffpkg else "loose"
                     if dep_tag:
-                        write_ps5_installed_version(ps5_cfg, self.request.port.title_id, dep_tag)
+                        write_ps5_installed_version(
+                            ps5_cfg,
+                            self.request.port.title_id,
+                            dep_tag,
+                            install_mode=dep_mode,
+                        )
                         result_payload["deployed_version"] = dep_tag
+                    result_payload["deployed_mode"] = dep_mode
                 except Exception:
                     pass
 

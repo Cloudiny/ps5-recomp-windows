@@ -608,6 +608,227 @@ def test_main_missing_pyqt6_prints_distro_hints(monkeypatch, capsys) -> None:
     assert "dnf install -y python3 python3-pyqt6 python3-pillow" in captured.err
 
 
+def test_probe_ps5_installed_titles_detects_loose_ffpkg_and_both() -> None:
+    """probe_ps5_installed_titles detects Loose Files, .ffpkg, and duplicate installations in one pass."""
+    import ftplib
+
+    from hub.ps5_ftp import PS5ConnectionConfig, probe_ps5_installed_titles, write_ps5_installed_version
+
+    fs: dict[str, bytes] = {
+        "/mnt/ext1/homebrew/PPSA89208/eboot.bin": b"ELF",
+        "/mnt/ext1/homebrew/PPSA99205.ffpkg": b"UFS2",
+        "/mnt/ext1/homebrew/PPSA99200/eboot.bin": b"ELF",
+        "/mnt/ext1/homebrew/PPSA99200.ffpkg": b"UFS2",
+    }
+
+    dirs: set[str] = {"/mnt/ext1", "/mnt/ext1/homebrew", "/mnt/ext1/homebrew/PPSA89208"}
+
+    class _FakeFTP:
+        def connect(self, host, port, timeout=None) -> None:
+            pass
+
+        def login(self) -> None:
+            pass
+
+        def set_pasv(self, val) -> None:
+            pass
+
+        def cwd(self, path: str) -> str:
+            if path in dirs:
+                return "250 OK"
+            raise ftplib.error_perm("550 Not found")
+
+        def mkd(self, path: str) -> str:
+            dirs.add(path)
+            return "257 OK"
+
+        def size(self, path: str) -> int:
+            if path in fs:
+                return len(fs[path])
+            raise ftplib.error_perm("550 Not found")
+
+        def storbinary(self, cmd: str, fp) -> str:
+            fs[cmd.split(" ", 1)[1]] = fp.read()
+            return "226 OK"
+
+        def retrbinary(self, cmd: str, cb) -> str:
+            path = cmd.split(" ", 1)[1]
+            if path not in fs:
+                raise ftplib.error_perm("550 Not found")
+            cb(fs[path])
+            return "226 OK"
+
+        def nlst(self, _path: str = "") -> list[str]:
+            return []
+
+        def quit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    cfg = PS5ConnectionConfig(host="192.0.2.10", port=2121, storage_root="/mnt/ext1")
+    assert write_ps5_installed_version(cfg, "PPSA89208", "v0.1.1", install_mode="loose", ftp_factory=_FakeFTP)
+    probed = probe_ps5_installed_titles(cfg, ["PPSA89208", "PPSA99205", "PPSA99200", "PPSA99999"], ftp_factory=_FakeFTP)
+    assert probed["PPSA89208"]["version"] == "v0.1.1"
+    assert probed["PPSA89208"]["mode"] == "loose"
+    assert probed["PPSA99205"]["version"] == "installed"
+    assert probed["PPSA99205"]["mode"] == "ffpkg"
+    assert probed["PPSA99200"]["mode"] == "both"
+    assert "PPSA99999" not in probed
+
+
+def test_release_soon_blocks_workspace_and_shows_wip_notice() -> None:
+    """Opening a release_soon port stays on Home instead of opening GameWorkspaceWidget."""
+    from PyQt6.QtWidgets import QApplication
+
+    from hub.catalog import PortEntry
+    from hub.gui import PS5RecompHubWindow
+
+    _app = QApplication.instance() or QApplication([])
+    win = PS5RecompHubWindow(offline_preview=True)
+    try:
+        wip_port = PortEntry(
+            id="smpj",
+            name="Super Mario Party Jamboree",
+            title_id="PPSA89209",
+            series="Mario Party",
+            status="wip",
+            resolution="1080p",
+            fps="60 FPS (Target)",
+            accent="#f97316",
+            accent2="#facc15",
+            repo="",
+            release_soon=True,
+        )
+        win.open_port_workspace(wip_port)
+        assert win._root_stack.currentIndex() == 0
+        assert "Work in Progress" in win._status_label.text()
+    finally:
+        win.close()
+
+
+def test_workspace_install_mode_chip_and_auto_deploy_uncheck_prompt(tmp_path: Path, monkeypatch) -> None:
+    """Workspace shows Loose Files / .ffpkg, guards Fast Update on .ffpkg, and confirms Auto-Deploy disable."""
+    from PyQt6.QtWidgets import QApplication
+
+    from hub.catalog import load_catalog
+    from hub.game_workspace import GameWorkspaceWidget
+
+    _app = QApplication.instance() or QApplication([])
+    xc3 = next(p for p in load_catalog(prefer_live=False)[0] if p.id == "xc3n2")
+    ws = GameWorkspaceWidget(offline_preview=True)
+    ws.set_port(xc3)
+    ws.show()
+    try:
+        dump_dir = tmp_path / "dump"
+        dump_dir.mkdir()
+        ws._dump_edit.setText(str(dump_dir))
+
+        # Loose Files installed with fast update -> shows Loose Files and recommends fast_update
+        ws.set_ps5_installed_version("v0.1.1", install_mode="loose")
+        ws.set_port_update_info({"tag": "v0.1.2", "mode": "fast", "is_newer": "1", "notes": "- perf"})
+        assert "PS5: v0.1.1 (Loose Files)" in ws._version_chip_lbl.text()
+        assert ws._recommended_cta_target() == "fast_update"
+
+        # Installed as .ffpkg -> shows .ffpkg, disables Fast Update, explains Full Rebuild Required in banner
+        ws.set_ps5_installed_version("v0.1.1", install_mode="ffpkg")
+        assert "PS5: v0.1.1 (.ffpkg)" in ws._version_chip_lbl.text()
+        assert ws._recommended_cta_target() == "build"
+        assert ws._fast_update_btn.isEnabled() is False
+        assert ".ffpkg" in ws._fast_update_btn.toolTip()
+        assert "Fast Update does not apply" in ws._update_banner_lbl.text()
+        assert "Full Rebuild Required" in ws._update_banner_lbl.text()
+
+        # Up to date with Loose Files
+        ws.set_ps5_installed_version("v0.1.2", install_mode="loose")
+        ws.set_port_update_info({"tag": "v0.1.2", "mode": "fast", "is_newer": "0"})
+        assert "✓ PS5 v0.1.2 · Up to date · Loose Files" in ws._version_chip_lbl.text()
+
+        # Auto-Deploy uncheck confirmation: Keep re-checks, Disable leaves unchecked
+        ws._auto_deploy_check.setChecked(True)
+        monkeypatch.setattr(ws, "_confirm_disable_auto_deploy", lambda: False)
+        ws._auto_deploy_check.setChecked(False)
+        ws._on_auto_deploy_clicked(False)
+        assert ws._auto_deploy_check.isChecked() is True
+
+        monkeypatch.setattr(ws, "_confirm_disable_auto_deploy", lambda: True)
+        ws._auto_deploy_check.setChecked(False)
+        ws._on_auto_deploy_clicked(False)
+        assert ws._auto_deploy_check.isChecked() is False
+    finally:
+        ws.shutdown_workers()
+        ws.close()
+
+
+def test_obsidian_cosmic_audio_assets_and_toggle(tmp_path: Path) -> None:
+    """Obsidian Cosmic synth generates valid seamless stereo WAVs and Hub audio toggle persists cleanly."""
+    import struct
+    import wave
+
+    from PyQt6.QtWidgets import QApplication
+
+    from hub.ambient_audio import (
+        find_custom_theme,
+        synthesize_sfx_back,
+        synthesize_sfx_complete,
+        synthesize_sfx_open,
+        synthesize_sfx_popup,
+        synthesize_sfx_start,
+        synthesize_sfx_step,
+    )
+    from hub.gui import PS5RecompHubWindow
+
+    step_p = synthesize_sfx_step(tmp_path / "step.wav")
+    open_p = synthesize_sfx_open(tmp_path / "open.wav")
+    back_p = synthesize_sfx_back(tmp_path / "back.wav")
+    popup_p = synthesize_sfx_popup(tmp_path / "popup.wav")
+    start_p = synthesize_sfx_start(tmp_path / "start.wav")
+    done_p = synthesize_sfx_complete(tmp_path / "done.wav")
+    for p in (step_p, open_p, back_p, popup_p, start_p, done_p):
+        with wave.open(str(p), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getsampwidth() == 2
+            n = wf.getnframes()
+            assert n > 100
+            raw = wf.readframes(n)
+            last = struct.unpack_from("<hh", raw, (n - 1) * 4)
+            assert max(abs(last[0]), abs(last[1])) <= 32  # clean tail fade to silence
+
+    # Custom user theme override detection
+    assert find_custom_theme(tmp_path) is None
+    custom = tmp_path / "custom_theme.ogg"
+    custom.write_bytes(b"OggS" + b"\x00" * 2048)
+    assert find_custom_theme(tmp_path) == custom
+
+    # Semantic global button SFX classification
+    from hub.ambient_audio import HubAudioController
+
+    assert HubAudioController._classify_button_sfx("Close") == "back"
+    assert HubAudioController._classify_button_sfx("Clear") == "back"
+    assert HubAudioController._classify_button_sfx("Install to PS5") == "start"
+    assert HubAudioController._classify_button_sfx("Extract Logs (.zip)") == "start"
+    assert HubAudioController._classify_button_sfx("Extract Logs & Open GitHub Issue") == "start"
+    assert HubAudioController._classify_button_sfx("Open page") == "open"
+    assert HubAudioController._classify_button_sfx("Expand preview") == "open"
+    assert HubAudioController._classify_button_sfx("◀") == "step"
+
+    # UI toggle works cleanly in offscreen mode without crashing
+    _app = QApplication.instance() or QApplication([])
+    win = PS5RecompHubWindow(offline_preview=True)
+    try:
+        before = win._audio.enabled
+        win._toggle_audio()
+        assert win._audio.enabled is (not before)
+        assert win._audio_btn.text() == ("🔊" if win._audio.enabled else "🔇")
+        win._toggle_audio()
+        assert win._audio.enabled is before
+    finally:
+        win.close()
+
+
+
+
 
 
 

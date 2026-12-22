@@ -14,6 +14,7 @@ from typing import Any
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
     QObject,
     QPointF,
     QRectF,
@@ -64,6 +65,7 @@ from PyQt6.QtWidgets import (
 )
 
 from hub import APP_NAME, APP_TITLE, DISTRO, GITHUB_PROFILE_URL, HUB_URL, SUPPORT_URL, __version__, data_home, hub_root
+from hub.ambient_audio import HubAudioController
 from hub.diagnostics import run_environment_doctor
 from hub.i18n import get_language, set_language, t
 from hub.catalog import (
@@ -90,6 +92,7 @@ from hub.ps5_ftp import (
     load_ps5_config,
     probe_ps5_connection,
     probe_ps5_free_space,
+    probe_ps5_installed_titles,
     probe_ps5_installed_versions,
     save_ps5_config,
     storage_bar_color,
@@ -370,6 +373,7 @@ class PS5ProbeThread(QThread):
     probed = pyqtSignal(object, list, str)
     space_probed = pyqtSignal(object, object, object)
     versions_probed = pyqtSignal(object, dict)
+    titles_probed = pyqtSignal(object, dict)
 
     def __init__(self, cfg: PS5ConnectionConfig, parent: Any = None, *, title_ids: list[str] | None = None) -> None:
         super().__init__(parent)
@@ -387,13 +391,17 @@ class PS5ProbeThread(QThread):
                 self.space_probed.emit(self._cfg, None, None)
             if self._title_ids:
                 try:
-                    vers = probe_ps5_installed_versions(self._cfg, self._title_ids)
+                    titles = probe_ps5_installed_titles(self._cfg, self._title_ids)
+                    vers = {tid: info["version"] for tid, info in titles.items()}
+                    self.titles_probed.emit(self._cfg, titles)
                     self.versions_probed.emit(self._cfg, vers)
                 except Exception:
+                    self.titles_probed.emit(self._cfg, {})
                     self.versions_probed.emit(self._cfg, {})
         except Exception as exc:
             self.probed.emit(self._cfg, [], str(exc))
             self.space_probed.emit(self._cfg, None, None)
+            self.titles_probed.emit(self._cfg, {})
             self.versions_probed.emit(self._cfg, {})
 
 
@@ -591,6 +599,7 @@ class TiltCardWidget(QWidget):
         self._update_tag: str | None = None
         self._latest_tag: str | None = None
         self._ps5_version: str | None = None
+        self._ps5_install_mode: str | None = None
         self._update_mode: str = "unknown"
         self._star_count: int | None = None
         self._cover_pixmap: QPixmap | None = None
@@ -678,17 +687,20 @@ class TiltCardWidget(QWidget):
         *,
         latest_tag: str | None = None,
         ps5_version: str | None = None,
+        ps5_install_mode: str | None = None,
     ) -> None:
         if (
             tag != self._update_tag
             or mode != self._update_mode
             or latest_tag != self._latest_tag
             or ps5_version != self._ps5_version
+            or ps5_install_mode != self._ps5_install_mode
         ):
             self._update_tag = tag
             self._update_mode = mode
             self._latest_tag = latest_tag
             self._ps5_version = ps5_version
+            self._ps5_install_mode = ps5_install_mode
             self._fg_cache = None
             self.update()
 
@@ -1116,7 +1128,8 @@ class TiltCardWidget(QWidget):
             tid,
         )
 
-        # Gold ★ GitHub stars pill beside Title ID (leaves space for hover cover button)
+        # Gold ★ GitHub stars pill beside Title ID (leaves space for top-right install mode pill)
+        after_top_left_x = pill_rect.right()
         if self._star_count is not None:
             star_txt = f"★ {self._star_count}"
             sfont = QFont("DejaVu Sans", 8, QFont.Weight.Bold)
@@ -1131,18 +1144,56 @@ class TiltCardWidget(QWidget):
                 p.drawRoundedRect(srect, 12.0, 12.0)
                 p.setPen(QColor("#fde68a"))
                 p.drawText(srect, Qt.AlignmentFlag.AlignCenter, star_txt)
+                after_top_left_x = srect.right()
+
+        # Option A: Top-right compact PS5 installation format badge ("Loose", ".ffpkg", "Loose+.ffpkg")
+        inst_mode_pill: tuple[str, QColor, QColor, QColor] | None = None
+        if self._ps5_install_mode == "loose":
+            inst_mode_pill = (
+                "Loose",
+                QColor(15, 52, 96, 228),
+                QColor(56, 189, 248, 200),
+                QColor("#bae6fd"),
+            )
+        elif self._ps5_install_mode == "ffpkg":
+            inst_mode_pill = (
+                ".ffpkg",
+                QColor(76, 29, 149, 228),
+                QColor(192, 132, 252, 205),
+                QColor("#f3e8ff"),
+            )
+        elif self._ps5_install_mode == "both":
+            inst_mode_pill = (
+                "Loose+.ffpkg",
+                QColor(120, 53, 15, 232),
+                QColor(251, 191, 36, 215),
+                QColor("#fef08a"),
+            )
+        inst_mode_drawn_top = False
+        if inst_mode_pill is not None:
+            m_txt, m_bg, m_bd, m_fg = inst_mode_pill
+            mfont = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
+            p.setFont(mfont)
+            mfm = QFontMetrics(mfont)
+            mw = mfm.horizontalAdvance(m_txt) + 14.0
+            mx = float(w) - 12.0 - mw
+            if mx >= after_top_left_x + 6.0:
+                mrect = QRectF(mx, top_y + 2.0, mw, 20.0)
+                p.setPen(QPen(m_bd, 1.0))
+                p.setBrush(m_bg)
+                p.drawRoundedRect(mrect, 10.0, 10.0)
+                p.setPen(m_fg)
+                p.drawText(mrect, Qt.AlignmentFlag.AlignCenter, m_txt)
+                inst_mode_drawn_top = True
 
         # Status badges below Title ID (two pills when update available: installed + new)
         installed_ver = self._ps5_version
         cached_ver = extract_tag_from_appimage_name(self._cached_tag or "") or self._cached_tag
-        cur_ver = (
-            installed_ver
-            if (installed_ver and installed_ver != "installed")
-            else cached_ver
-        )
+        has_ps5_ver = bool(installed_ver and installed_ver != "installed")
+        cur_ver = installed_ver if has_ps5_ver else cached_ver
         second_badge: tuple[str, QColor, QColor, QColor] | None = None
         if self._latest_tag and cur_ver and is_newer_version(self._latest_tag, cur_ver):
-            badge_txt = f"{cur_ver}"
+            badge_txt = f"PS5 {cur_ver}" if has_ps5_ver else f"Local {cur_ver}"
             bg = QColor(154, 52, 18, 232)
             bd = QColor(251, 146, 60, 225)
             fg = QColor("#ffedd5")
@@ -1164,7 +1215,7 @@ class TiltCardWidget(QWidget):
                 QColor("#fef08a"),
             )
         elif self._latest_tag and cur_ver:
-            badge_txt = f"✓ {cur_ver} · Up to date"
+            badge_txt = f"✓ PS5 {cur_ver} · Up to date" if has_ps5_ver else f"✓ Local {cur_ver} · Up to date"
             bg = QColor(20, 110, 80, 225)
             bd = QColor(74, 222, 128, 195)
             fg = QColor("#d9fff0")
@@ -1225,6 +1276,22 @@ class TiltCardWidget(QWidget):
             p.drawRoundedRect(srect2, 9.5, 9.5)
             p.setPen(s_fg)
             p.drawText(srect2, Qt.AlignmentFlag.AlignCenter, s_txt)
+            last_badge_rect = srect2
+        else:
+            last_badge_rect = brect
+        if inst_mode_pill is not None and not inst_mode_drawn_top:
+            m_txt, m_bg, m_bd, m_fg = inst_mode_pill
+            mw = bfm.horizontalAdvance(m_txt) + 14.0
+            mx = last_badge_rect.right() + 5.0
+            if mx + mw <= float(w - 12):
+                mrect = QRectF(mx, last_badge_rect.top(), mw, 19.0)
+            else:
+                mrect = QRectF(12.0, last_badge_rect.bottom() + 4.0, min(float(w - 28), mw), 19.0)
+            p.setPen(QPen(m_bd, 1.0))
+            p.setBrush(m_bg)
+            p.drawRoundedRect(mrect, 9.5, 9.5)
+            p.setPen(m_fg)
+            p.drawText(mrect, Qt.AlignmentFlag.AlignCenter, m_txt)
 
         # ── Bottom Compact Floating Frosted Glass Footer Bar (~58-72px) ───────
         footer_h = max(56.0, min(72.0, float(h) * 0.16))
@@ -2084,6 +2151,8 @@ class PS5RecompHubWindow(QMainWindow):
             dict(_cached_upds) if isinstance(_cached_upds, dict) else {}
         )
         self._ps5_installed_versions: dict[str, str] = {}
+        self._ps5_installed_modes: dict[str, str] = {}
+        self._audio = HubAudioController(self, enabled=bool(self._prefs.get("audio_enabled", True)))
         self._bg_threads: list[QThread] = []
         self._stars_by_repo: dict[str, int] = cached_repo_stars()
         self._thumbs_by_port: dict[str, Path] = {}
@@ -2217,6 +2286,15 @@ class PS5RecompHubWindow(QMainWindow):
             "  background: rgba(28, 40, 66, 230); border-color: rgba(245,197,66,145); color: #ffffff;"
             "}"
         )
+        self._audio_btn = QPushButton("🔊" if self._audio.enabled else "🔇")
+        self._audio_btn.setProperty("_hub_no_click_sfx", True)
+        self._audio_btn.setFixedSize(34, 32)
+        self._audio_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._audio_btn.setStyleSheet(icon_pill_css)
+        self._audio_btn.setToolTip("Obsidian Cosmic ambient audio & UI SFX (Click to mute/unmute)")
+        self._audio_btn.clicked.connect(self._toggle_audio)
+        top.addWidget(self._audio_btn)
+
         # "⋮" overflow menu (Windows only: the build engine lives in a WSL2 disk there).
         self._menu_btn = QPushButton("⋮")
         self._menu_btn.setFixedSize(34, 32)
@@ -2532,6 +2610,10 @@ class PS5RecompHubWindow(QMainWindow):
         self._workspace.close_requested.connect(self.close)
         self._workspace.ps5_config_changed.connect(self._on_ps5_config_updated)
         self._workspace.ps5_version_deployed.connect(self._on_ps5_version_deployed)
+        self._workspace.operation_started.connect(self._audio.play_start)
+        self._workspace.operation_completed.connect(self._audio.play_complete)
+        self._workspace.popup_opened.connect(self._audio.play_open)
+        self._workspace.tab_switched.connect(self._audio.play_step)
         self._workspace.hints_changed.connect(self._on_workspace_hints_changed)
 
         # Smooth ambient glow interpolation timer (runs only while transitioning, 0% CPU idle!)
@@ -2697,10 +2779,19 @@ class PS5RecompHubWindow(QMainWindow):
                 c._fg_cache = None
         self._apply_translations()
 
+    def _toggle_audio(self) -> None:
+        new_state = not self._audio.enabled
+        self._audio.set_enabled(new_state)
+        self._audio_btn.setText("🔊" if new_state else "🔇")
+        save_prefs(audio_enabled=new_state)
+        if new_state:
+            self._audio.play_step()
+
     def _toggle_view_mode(self) -> None:
         self._view_mode = "grid" if self._view_mode == "carousel" else "carousel"
         save_prefs(view_mode=self._view_mode)
         self._apply_view_mode()
+        self._audio.play_step()
 
     def _load_cached_thumbs(self) -> None:
         for port in self._all_ports:
@@ -2718,12 +2809,14 @@ class PS5RecompHubWindow(QMainWindow):
             card.set_video_thumb(thumb)
         upd = self._port_updates.get(card.port.id)
         ps5_ver = self._ps5_installed_versions.get(card.port.title_id)
+        ps5_mode = self._ps5_installed_modes.get(card.port.title_id)
         if upd and upd.get("is_newer") == "1":
             card.set_update_info(
                 upd.get("tag"),
                 upd.get("mode", "unknown"),
                 latest_tag=upd.get("tag"),
                 ps5_version=ps5_ver,
+                ps5_install_mode=ps5_mode,
             )
         elif upd and upd.get("tag"):
             card.set_update_info(
@@ -2731,9 +2824,16 @@ class PS5RecompHubWindow(QMainWindow):
                 upd.get("mode", "unknown"),
                 latest_tag=upd.get("tag"),
                 ps5_version=ps5_ver,
+                ps5_install_mode=ps5_mode,
             )
         else:
-            card.set_update_info(None, "unknown", latest_tag=None, ps5_version=ps5_ver)
+            card.set_update_info(
+                None,
+                "unknown",
+                latest_tag=None,
+                ps5_version=ps5_ver,
+                ps5_install_mode=ps5_mode,
+            )
 
     def _effective_update_info(self, port: PortEntry | None) -> dict[str, str] | None:
         if port is None:
@@ -2882,6 +2982,8 @@ class PS5RecompHubWindow(QMainWindow):
     def _on_carousel_index_changed(self, _idx: int) -> None:
         self._style_dots()
         self._update_active_summary()
+        if self.isVisible():
+            self._audio.play_step()
 
     def _update_active_summary(self) -> None:
         port = self._carousel.active_port()
@@ -2957,6 +3059,7 @@ class PS5RecompHubWindow(QMainWindow):
             return
 
         dlg = QDialog(self)
+        dlg.setProperty("_hub_no_open_sfx", True)
         dlg.setWindowTitle(f"{port.name} — PS5 Hardware Capture")
         dlg.resize(920, 560)
         dlg.setStyleSheet("QDialog { background: #070b14; color: #f5f8ff; }")
@@ -2978,7 +3081,11 @@ class PS5RecompHubWindow(QMainWindow):
         view = QWebEngineView(dlg)
         view.setUrl(QUrl(f"https://www.youtube.com/embed/{yt_id}?autoplay=1&rel=0"))
         lay.addWidget(view, 1)
-        dlg.exec()
+        self._audio.set_video_paused(True)
+        try:
+            dlg.exec()
+        finally:
+            self._audio.set_video_paused(False)
 
     def _tick_ambient_bg(self) -> None:
         # Smoothly blend window backdrop glow towards active card's palette, then stop timer
@@ -3128,6 +3235,7 @@ class PS5RecompHubWindow(QMainWindow):
     def _open_doctor_dialog(self) -> None:
         from PyQt6.QtWidgets import QDialog, QTextBrowser
 
+        self._audio.play_popup()
         dlg = QDialog(self)
         dlg.setWindowTitle(t("doctor_title"))
         dlg.resize(560, 400)
@@ -3203,6 +3311,7 @@ class PS5RecompHubWindow(QMainWindow):
             return
         from hub.engine_location import EngineLocationDialog
 
+        self._audio.play_popup()
         dlg = EngineLocationDialog(self, is_build_running=self._engine_build_running)
         dlg.exec()
         self._on_runtime_prepared(self._status_label.text())
@@ -3215,6 +3324,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._status_probe.start()
 
     def _pick_local_appimage(self) -> None:
+        self._audio.play_open()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Linux PS5 Builder .AppImage",
@@ -3224,9 +3334,86 @@ class PS5RecompHubWindow(QMainWindow):
         if path:
             self._start_launch_worker(port=None, local_appimage=Path(path))
 
+    def _show_wip_port_dialog(self, port: PortEntry) -> None:
+        """Show a styled modal notice for ports still marked as Release Soon (WIP)."""
+        msg = f"{port.name} ({port.title_id or 'PS5'}) is currently Work in Progress (Release Soon)."
+        self._status_label.setText(msg)
+        self._audio.play_popup()
+        from PyQt6.QtWidgets import QDialog
+
+        a = _color(port.accent, "#38bdf8")
+        a2 = _color(port.accent2, "#f5c542")
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{port.name} — Work in Progress")
+        dlg.setModal(True)
+        dlg.setFixedWidth(440)
+        dlg.setStyleSheet(
+            f"QDialog {{ background: #0c1222; border: 1.5px solid rgba({a2.red()}, {a2.green()}, {a2.blue()}, 190); "
+            "border-radius: 14px; color: #eef4ff; }}"
+        )
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(12)
+
+        badge_row = QHBoxLayout()
+        badge_row.setSpacing(8)
+        if port.title_id:
+            tid_lbl = QLabel(port.title_id, dlg)
+            tid_lbl.setStyleSheet(
+                "background: rgba(15, 23, 42, 235); color: #e2e8f0; "
+                "border: 1px solid rgba(255,255,255,45); border-radius: 9px; "
+                "padding: 3px 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; font-weight: 800;"
+            )
+            badge_row.addWidget(tid_lbl)
+        wip_lbl = QLabel("WIP · RELEASE SOON", dlg)
+        wip_lbl.setStyleSheet(
+            "background: rgba(120, 86, 20, 230); color: #fef08a; "
+            "border: 1px solid rgba(245, 197, 66, 200); border-radius: 9px; "
+            "padding: 3px 10px; font-size: 11px; font-weight: 800;"
+        )
+        badge_row.addWidget(wip_lbl)
+        badge_row.addStretch(1)
+        lay.addLayout(badge_row)
+
+        title_lbl = QLabel(port.name, dlg)
+        title_lbl.setWordWrap(True)
+        title_lbl.setStyleSheet("color: #ffffff; font-size: 18px; font-weight: 800; background: transparent;")
+        lay.addWidget(title_lbl)
+
+        body_lbl = QLabel(
+            "This PlayStation 5 static recompilation is currently <b>Work in Progress</b> "
+            "and does not have a public release yet.<br><br>"
+            "As soon as the port is ready and published, it will unlock automatically right here "
+            "in <b>PS5RecompHub</b>.",
+            dlg,
+        )
+        body_lbl.setWordWrap(True)
+        body_lbl.setStyleSheet("color: #cbd5e1; font-size: 12.5px; line-height: 1.45; background: transparent;")
+        lay.addWidget(body_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        ok_btn = QPushButton("Got it", dlg)
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok_btn.setStyleSheet(
+            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {a.name()}, stop:1 {a2.name()}); "
+            "color: #080d18; border: none; border-radius: 10px; padding: 8px 22px; font-size: 12.5px; font-weight: 800; }"
+            "QPushButton:hover { border: 1px solid #ffffff; }"
+        )
+        ok_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(ok_btn)
+        lay.addLayout(btn_row)
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            dlg.close()
+            return
+        dlg.exec()
+
     def open_port_workspace(self, port: PortEntry) -> None:
         """Transition into the unified GameWorkspaceWidget for the selected port."""
         if port is None:
+            return
+        if port.release_soon or not port.repo:
+            self._show_wip_port_dialog(port)
             return
         if self._workspace.is_write_busy():
             msg = "Workspace build or transfer in progress — please wait or cancel before switching ports."
@@ -3236,8 +3423,12 @@ class PS5RecompHubWindow(QMainWindow):
         self._workspace.set_ps5_config(load_ps5_config())
         self._workspace.set_ps5_connected(self._ps5_connected)
         self._workspace.set_port(port)
-        self._workspace.set_ps5_installed_version(self._ps5_installed_versions.get(port.title_id))
+        self._workspace.set_ps5_installed_version(
+            self._ps5_installed_versions.get(port.title_id),
+            install_mode=self._ps5_installed_modes.get(port.title_id),
+        )
         self._workspace.set_port_update_info(self._effective_update_info(port))
+        self._audio.play_open()
         self._root_stack.setCurrentIndex(1)
         self._workspace.setFocus()
 
@@ -3252,6 +3443,8 @@ class PS5RecompHubWindow(QMainWindow):
             return
         self._workspace._mods_browser.shutdown_workers()
         self._workspace.clear_busy_notice()
+        if self._root_stack.currentIndex() != 0:
+            self._audio.play_back()
         self._root_stack.setCurrentIndex(0)
         self._update_active_summary()
         self.setFocus()
@@ -3322,8 +3515,35 @@ class PS5RecompHubWindow(QMainWindow):
         self._track_bg_thread(thr)
         thr.probed.connect(self._on_ps5_probed)
         thr.space_probed.connect(self._on_ps5_space_probed)
-        thr.versions_probed.connect(self._on_ps5_versions_probed)
+        thr.titles_probed.connect(self._on_ps5_titles_probed)
         thr.start()
+
+    def _on_ps5_titles_probed(self, cfg: PS5ConnectionConfig, titles: dict) -> None:
+        if cfg.host != self._ps5_cfg.host or cfg.port != self._ps5_cfg.port:
+            return
+        vers: dict[str, str] = {}
+        modes: dict[str, str] = {}
+        for tid, info in (titles or {}).items():
+            if isinstance(info, dict):
+                v = str(info.get("version") or "").strip()
+                m = str(info.get("mode") or "").strip()
+                if v:
+                    vers[tid] = v
+                if m:
+                    modes[tid] = m
+        self._ps5_installed_versions = vers
+        self._ps5_installed_modes = modes
+        self._sync_all_cards_metadata()
+        try:
+            cur_port = self._workspace._port
+            if cur_port is not None:
+                self._workspace.set_ps5_installed_version(
+                    self._ps5_installed_versions.get(cur_port.title_id),
+                    install_mode=self._ps5_installed_modes.get(cur_port.title_id),
+                )
+                self._workspace.set_port_update_info(self._effective_update_info(cur_port))
+        except Exception:
+            pass
 
     def _on_ps5_versions_probed(self, cfg: PS5ConnectionConfig, versions: dict) -> None:
         if cfg.host != self._ps5_cfg.host or cfg.port != self._ps5_cfg.port:
@@ -3333,20 +3553,28 @@ class PS5RecompHubWindow(QMainWindow):
         try:
             cur_port = self._workspace._port
             if cur_port is not None:
-                self._workspace.set_ps5_installed_version(self._ps5_installed_versions.get(cur_port.title_id))
+                self._workspace.set_ps5_installed_version(
+                    self._ps5_installed_versions.get(cur_port.title_id),
+                    install_mode=self._ps5_installed_modes.get(cur_port.title_id),
+                )
                 self._workspace.set_port_update_info(self._effective_update_info(cur_port))
         except Exception:
             pass
 
-    def _on_ps5_version_deployed(self, title_id: str, tag: str) -> None:
+    def _on_ps5_version_deployed(self, title_id: str, tag: str, mode: str = "") -> None:
         if not title_id or not tag:
             return
         self._ps5_installed_versions[title_id] = tag
+        if mode:
+            self._ps5_installed_modes[title_id] = mode
         self._sync_all_cards_metadata()
         try:
             cur_port = self._workspace._port
             if cur_port is not None and cur_port.title_id == title_id:
-                self._workspace.set_ps5_installed_version(tag)
+                self._workspace.set_ps5_installed_version(
+                    tag,
+                    install_mode=self._ps5_installed_modes.get(title_id),
+                )
                 self._workspace.set_port_update_info(self._effective_update_info(cur_port))
         except Exception:
             pass
@@ -3393,6 +3621,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._render_ps5_badge(cfg, connected=None)
 
     def _on_ps5_btn_clicked(self) -> None:
+        self._audio.play_popup()
         dlg = PS5ConnectionDialog(config=load_ps5_config(), parent=self)
         if dlg.exec():
             cfg = dlg.connection_config()
@@ -3480,6 +3709,12 @@ class PS5RecompHubWindow(QMainWindow):
         self._status_probe.probed.connect(self._on_runtime_probed)
         self._status_probe.start()
 
+    def changeEvent(self, event) -> None:
+        if event is not None and event.type() == QEvent.Type.WindowStateChange:
+            # Keep ambient music flowing across modal popups and unfocused monitors; only pause when minimized.
+            self._audio.set_window_active(not self.isMinimized())
+        super().changeEvent(event)
+
     def closeEvent(self, event) -> None:
         if self._active_worker is not None and self._active_worker.isRunning():
             self._status_label.setText("Operation in progress — please wait before closing.")
@@ -3493,6 +3728,7 @@ class PS5RecompHubWindow(QMainWindow):
             return
 
         self._workspace.shutdown_workers()
+        self._audio.shutdown()
 
         seen: set[int] = set()
         threads: list[QThread] = []
