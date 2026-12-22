@@ -2736,6 +2736,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._workspace.popup_opened.connect(self._audio.play_open)
         self._workspace.tab_switched.connect(self._audio.play_step)
         self._workspace.hints_changed.connect(self._on_workspace_hints_changed)
+        self._workspace.engine_location_requested.connect(self._open_engine_location)
 
         # Smooth ambient glow interpolation timer (runs only while transitioning, 0% CPU idle!)
         self._bg_timer = QTimer(self)
@@ -3378,16 +3379,44 @@ class PS5RecompHubWindow(QMainWindow):
         if self._active_worker is not None and self._active_worker.isRunning():
             return
         if self._runtime_status.distro_ready and self._runtime_status.sdk_ready:
+            if engine_location_supported():
+                box = QMessageBox(self)
+                box.setWindowTitle(APP_NAME)
+                box.setText(self._runtime_status.detail)
+                box.setIcon(QMessageBox.Icon.Information)
+                change_btn = box.addButton("Change Engine Drive...", QMessageBox.ButtonRole.ActionRole)
+                box.addButton(QMessageBox.StandardButton.Ok)
+                box.exec()
+                if box.clickedButton() == change_btn:
+                    self._open_engine_location()
+                return
             QMessageBox.information(self, APP_NAME, self._runtime_status.detail)
             return
         tr = STRINGS
         if self._runtime_status.is_windows:
-            title, msg = tr["prepare_wsl_title"], tr["prepare_wsl_msg"]
+            if engine_location_supported():
+                box = QMessageBox(self)
+                box.setWindowTitle(tr["prepare_wsl_title"])
+                box.setText(tr["prepare_wsl_msg"])
+                box.setIcon(QMessageBox.Icon.Question)
+                change_btn = box.addButton("Change Engine Drive...", QMessageBox.ButtonRole.ActionRole)
+                yes_btn = box.addButton(QMessageBox.StandardButton.Yes)
+                box.addButton(QMessageBox.StandardButton.No)
+                box.exec()
+                if box.clickedButton() == change_btn:
+                    self._open_engine_location()
+                    return
+                if box.clickedButton() != yes_btn:
+                    return
+            else:
+                reply = QMessageBox.question(self, tr["prepare_wsl_title"], tr["prepare_wsl_msg"])
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
         else:
             title, msg = tr["prepare_linux_sdk_title"], tr["prepare_linux_sdk_msg"]
-        reply = QMessageBox.question(self, title, msg)
-        if reply != QMessageBox.StandardButton.Yes:
-            return
+            reply = QMessageBox.question(self, title, msg)
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         worker = PrepareRuntimeWorker(self)
         worker.progress.connect(lambda p, m: self._status_label.setText(f"[{p}%] {m}"))
         worker.finished_ok.connect(self._on_runtime_prepared)
@@ -3519,6 +3548,10 @@ class PS5RecompHubWindow(QMainWindow):
         dlg = EngineLocationDialog(self, is_build_running=self._engine_build_running)
         dlg.exec()
         self._on_runtime_prepared(self._status_label.text())
+        try:
+            self._workspace._refresh_preflight_estimate()
+        except Exception:
+            pass
 
     def _on_runtime_prepared(self, msg: str) -> None:
         self._status_label.setText(msg)

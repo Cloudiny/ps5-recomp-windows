@@ -48,6 +48,7 @@ from PyQt6.QtWidgets import (
 from hub import (
     CODEBERG_PROFILE_URL,
     GITHUB_PROFILE_URL,
+    GITHUB_REPO,
     SUPPORT_URL,
     active_profile_url,
     data_home,
@@ -229,6 +230,7 @@ class GameWorkspaceWidget(QWidget):
     popup_opened = pyqtSignal()
     tab_switched = pyqtSignal()
     hints_changed = pyqtSignal(list)
+    engine_location_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -745,6 +747,19 @@ class GameWorkspaceWidget(QWidget):
         self._disk_bars_row.addWidget(self._out_disk_bar, 1)
         self._disk_bars_row.addWidget(self._eng_disk_bar_lbl)
         self._disk_bars_row.addWidget(self._eng_disk_bar, 1)
+        self._change_engine_drive_btn = QPushButton(i18n_t("change_engine_drive_btn"), self._preflight_wrap)
+        self._change_engine_drive_btn.setObjectName("changeEngineDriveBtn")
+        self._change_engine_drive_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._change_engine_drive_btn.setToolTip(i18n_t("change_engine_drive_tip"))
+        self._change_engine_drive_btn.setStyleSheet(
+            "QPushButton { background: rgba(30, 41, 59, 220); color: #fde68a; "
+            "border: 1px solid rgba(245, 197, 66, 120); border-radius: 7px; "
+            "padding: 2px 9px; font-size: 10.5px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(51, 65, 85, 240); color: #ffffff; border-color: #f5c542; }"
+        )
+        self._change_engine_drive_btn.setVisible(sys.platform == "win32")
+        self._change_engine_drive_btn.clicked.connect(self.engine_location_requested.emit)
+        self._disk_bars_row.addWidget(self._change_engine_drive_btn)
         pf_lay.addLayout(self._disk_bars_row)
         o_lay.addWidget(self._preflight_wrap)
 
@@ -969,6 +984,17 @@ class GameWorkspaceWidget(QWidget):
         ib_hint.setWordWrap(True)
         ib_hint.setStyleSheet("color: #9bb0cf; font-size: 11.5px;")
         ib_lay.addWidget(ib_hint)
+
+        target_row = QHBoxLayout()
+        target_row.setSpacing(8)
+        self._issue_target_lbl = QLabel(i18n_t("issue_target_label"), issue_box)
+        self._issue_target_combo = QComboBox(issue_box)
+        self._issue_target_combo.setObjectName("issueTargetCombo")
+        self._issue_target_combo.addItem(i18n_t("issue_target_port", repo="(port repo)"), "port")
+        self._issue_target_combo.addItem(i18n_t("issue_target_hub", repo=GITHUB_REPO), "hub")
+        target_row.addWidget(self._issue_target_lbl)
+        target_row.addWidget(self._issue_target_combo, 1)
+        ib_lay.addLayout(target_row)
 
         ib_lay.addWidget(QLabel("Issue Title", issue_box))
         self._issue_title_edit = QLineEdit(issue_box)
@@ -1235,6 +1261,7 @@ class GameWorkspaceWidget(QWidget):
         self._title_badge.setText(port.title_id)
         self._game_title_lbl.setText(port.name)
         self._refresh_origin_chip()
+        self._refresh_issue_target_options()
         self._apply_port_theme(port)
 
         supports_mods = port_supports_mods(port, self._port_config)
@@ -2382,10 +2409,27 @@ class GameWorkspaceWidget(QWidget):
                 self._ws_github_btn.setText("GitHub ↗")
                 self._ws_github_btn.setToolTip(GITHUB_PROFILE_URL)
 
+    def _refresh_issue_target_options(self) -> None:
+        if not hasattr(self, "_issue_target_combo"):
+            return
+        cur_data = self._issue_target_combo.currentData()
+        port_repo = (self._port.repo if self._port and self._port.repo else GITHUB_REPO)
+        if hasattr(self, "_issue_target_lbl"):
+            self._issue_target_lbl.setText(i18n_t("issue_target_label"))
+        self._issue_target_combo.setItemText(0, i18n_t("issue_target_port", repo=port_repo))
+        self._issue_target_combo.setItemText(1, i18n_t("issue_target_hub", repo=GITHUB_REPO))
+        self._issue_target_combo.setCurrentIndex(1 if cur_data == "hub" else 0)
+
+    def _selected_issue_target_repo(self) -> str | None:
+        if hasattr(self, "_issue_target_combo") and self._issue_target_combo.currentData() == "hub":
+            return GITHUB_REPO
+        return None
+
     def apply_language(self) -> None:
         """Apply active EN/ES language labels to primary workspace controls."""
         self._refresh_contract_defaults_label()
         self._refresh_origin_chip()
+        self._refresh_issue_target_options()
         self.refresh_mirror_badge()
         if hasattr(self, "_build_btn"):
             self._build_btn.setText(i18n_t("build_ps5"))
@@ -2411,6 +2455,9 @@ class GameWorkspaceWidget(QWidget):
             self._whats_new_btn.setText(i18n_t("whats_new_btn"))
         if hasattr(self, "_open_backups_dir_btn"):
             self._open_backups_dir_btn.setText(i18n_t("backup_open_btn"))
+        if hasattr(self, "_change_engine_drive_btn"):
+            self._change_engine_drive_btn.setText(i18n_t("change_engine_drive_btn"))
+            self._change_engine_drive_btn.setToolTip(i18n_t("change_engine_drive_tip"))
         if hasattr(self, "_emu_detect_lbl"):
             self._emu_detect_lbl.setText(i18n_t("emu_detect_label"))
             self._emu_rescan_btn.setText(i18n_t("emu_rescan_btn"))
@@ -3337,6 +3384,7 @@ class GameWorkspaceWidget(QWidget):
             if open_github and res.issue_url:
                 QDesktopServices.openUrl(QUrl(res.issue_url))
 
+        target_repo = self._selected_issue_target_repo()
         self._run_task(
             lambda cb: create_bug_report_bundle(
                 port,
@@ -3348,6 +3396,7 @@ class GameWorkspaceWidget(QWidget):
                 screenshots=shots,
                 progress_cb=cb,
                 ftp_factory=self._ftp_factory,
+                target_repo=target_repo,
             ),
             on_ok=_on_ok,
             on_err=lambda e: self._issue_status_lbl.setText(f"Bug report failed: {e}"),

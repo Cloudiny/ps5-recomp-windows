@@ -152,3 +152,65 @@ def test_run_wsl_move_with_progress_emits_live_percentage_and_speed(
     assert len(updates) >= 2
     assert any(pct > 10 for pct, _ in updates)
     assert any("MB/s" in msg for _, msg in updates)
+
+
+def test_preinstall_wsl_storage_dir_preference_and_dialog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app()
+    from hub import wsl_runtime as wrt
+    from hub.engine_location import EngineLocationDialog
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("PS5_RECOMP_HUB_WSL_HOME", raising=False)
+
+    # Default falls back to data_home() / "wsl"
+    assert wrt.wsl_storage_dir() == tmp_path / "data" / "PS5RecompHub" / "wsl"
+
+    chosen_dir = tmp_path / "D_drive" / "PS5RecompHub-Engine"
+    moves: list[Any] = []
+    dlg = EngineLocationDialog(
+        location_fn=lambda: None,
+        size_fn=lambda: None,
+        drives_fn=lambda: [{"root": "D:\\", "type": "Fixed", "free": 200 * GIB, "total": 500 * GIB}],
+        drive_info_fn=lambda _p: {"root": "D:\\", "type": "Fixed", "free": 200 * GIB, "total": 500 * GIB},
+        move_fn=lambda *a, **kw: moves.append(a),
+        storage_dir_fn=wrt.wsl_storage_dir,
+        set_storage_dir_fn=wrt.set_configured_wsl_storage_dir,
+    )
+    try:
+        assert "not installed yet" in dlg._cur_path.text()
+        assert dlg._move_btn.text() == "Set Install Location"
+        assert not dlg._move_btn.isEnabled()
+
+        dlg.set_target(chosen_dir)
+        assert dlg._move_btn.isEnabled()
+        dlg._start_move()
+
+        # Must save preference without calling move_fn and update wsl_storage_dir()
+        assert moves == []
+        assert wrt.wsl_storage_dir() == chosen_dir
+        assert str(chosen_dir) in dlg._cur_path.text()
+        assert "Saved!" in dlg._status.text()
+
+        # Environment variable still overrides saved preference if explicitly set
+        env_override = tmp_path / "env_wsl"
+        monkeypatch.setenv("PS5_RECOMP_HUB_WSL_HOME", str(env_override))
+        assert wrt.wsl_storage_dir() == env_override
+    finally:
+        dlg.close()
+
+
+def test_workspace_change_engine_drive_button_emits_signal() -> None:
+    _app()
+    from hub.game_workspace import GameWorkspaceWidget
+
+    ws = GameWorkspaceWidget(offline_preview=True)
+    try:
+        fired: list[bool] = []
+        ws.engine_location_requested.connect(lambda: fired.append(True))
+        ws._change_engine_drive_btn.click()
+        assert fired == [True]
+    finally:
+        ws.close()

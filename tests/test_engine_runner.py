@@ -1292,3 +1292,102 @@ def test_orbitals_family_b_forwards_eboot_only_and_varkw_bridge(tmp_path, monkey
     assert "eboot_only" not in captured[-1]
     assert "storage_root" not in captured[-1]
     assert "out_ffpkg" not in captured[-1]
+
+
+def test_find_decrypted_dump_dirs_case_insensitive_nested_and_updates(tmp_path: Path) -> None:
+    """Case-insensitive ExeFS/RomFS, nested title dirs, updates/ overlay, and direct ExeFS/ pointer."""
+    # 1. Windows/NxDumpTool casing: ExeFS + RomFS
+    d1 = tmp_path / "case_dump"
+    (d1 / "ExeFS").mkdir(parents=True)
+    (d1 / "ExeFS" / "main").write_bytes(b"NSO0")
+    (d1 / "RomFS").mkdir(parents=True)
+    ex1, rm1 = wsl_entry_bridge.find_decrypted_dump_dirs(d1)
+    assert ex1 == d1 / "ExeFS"
+    assert rm1 == d1 / "RomFS"
+
+    # 2. Nested 1 level: <root>/<title_id>/ExeFS + RomFS
+    d2 = tmp_path / "nested_dump"
+    (d2 / "0100F2C0115B6000" / "ExeFS").mkdir(parents=True)
+    (d2 / "0100F2C0115B6000" / "ExeFS" / "main").write_bytes(b"NSO0")
+    (d2 / "0100F2C0115B6000" / "RomFS").mkdir(parents=True)
+    ex2, rm2 = wsl_entry_bridge.find_decrypted_dump_dirs(d2)
+    assert ex2 == d2 / "0100F2C0115B6000" / "ExeFS"
+    assert rm2 == d2 / "0100F2C0115B6000" / "RomFS"
+
+    # 3. Nested 2 levels with updates/ overlay: prefers updates/<ver>/ExeFS and falls back to base/romfs
+    d3 = tmp_path / "split_update_dump"
+    (d3 / "base" / "exefs").mkdir(parents=True)
+    (d3 / "base" / "exefs" / "main").write_bytes(b"NSO0-base")
+    (d3 / "base" / "romfs").mkdir(parents=True)
+    (d3 / "updates" / "v1.2.1" / "ExeFS").mkdir(parents=True)
+    (d3 / "updates" / "v1.2.1" / "ExeFS" / "main").write_bytes(b"NSO0-upd")
+    ex3, rm3 = wsl_entry_bridge.find_decrypted_dump_dirs(d3)
+    assert ex3 == d3 / "updates" / "v1.2.1" / "ExeFS"
+    assert rm3 == d3 / "base" / "romfs"
+
+    # 4. Direct pointer to ExeFS/ finds sibling RomFS/
+    ex4, rm4 = wsl_entry_bridge.find_decrypted_dump_dirs(d1 / "ExeFS")
+    assert ex4 == d1 / "ExeFS"
+    assert rm4 == d1 / "RomFS"
+
+    # 5. Empty folder returns (None, None)
+    empty = tmp_path / "empty_dump"
+    empty.mkdir()
+    assert wsl_entry_bridge.find_decrypted_dump_dirs(empty) == (None, None)
+
+
+def test_family_c_cli_args_and_diagnostics_handle_mixed_case_and_missing_exefs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TOTK #17/#20: ExeFS/RomFS mixed case passes --exefs/--romfs; missing exefs fails clearly."""
+    from hub.diagnostics import validate_dump_dir
+
+    _isolated_env(tmp_path, monkeypatch)
+    dump = tmp_path / "totk_dump"
+    (dump / "ExeFS").mkdir(parents=True)
+    (dump / "ExeFS" / "main").write_bytes(b"NSO0")
+    (dump / "RomFS").mkdir(parents=True)
+
+    # _derive_family_c_cli_args (inside WSL2 bridge)
+    args = wsl_entry_bridge._derive_family_c_cli_args(
+        "build",
+        {"game_dir": str(dump), "title_dir": str(tmp_path / "out" / "PPSA99199")},
+    )
+    assert "--exefs" in args and args[args.index("--exefs") + 1] == str(dump / "ExeFS")
+    assert "--romfs" in args and args[args.index("--romfs") + 1] == str(dump / "RomFS")
+
+    # normalize_port_options (host engine_runner)
+    totk = _make_port("totk", "PPSA99199", "Tears of the Kingdom")
+    opt = normalize_port_options(
+        BuildRequest(port=totk, action="build", game_path=dump, out_root=tmp_path / "out")
+    )
+    cli = opt["cli_args"]
+    assert "--exefs" in cli and cli[cli.index("--exefs") + 1] == str(dump / "ExeFS")
+    assert "--romfs" in cli and cli[cli.index("--romfs") + 1] == str(dump / "RomFS")
+
+    # Missing exefs raises actionable RuntimeError instead of letting cli.py exit 2 silently
+    bad_dump = tmp_path / "bad_dump"
+    bad_dump.mkdir()
+    (bad_dump / "game.nsp").write_bytes(b"fake")
+    with pytest.raises(RuntimeError, match="Could not find a decrypted 'exefs/' folder"):
+        wsl_entry_bridge._derive_family_c_cli_args(
+            "build",
+            {"game_dir": str(bad_dump), "title_dir": str(tmp_path / "out" / "PPSA99199")},
+        )
+
+    # deploy_only does not require exefs/
+    deploy_args = wsl_entry_bridge._derive_family_c_cli_args(
+        "build",
+        {"game_dir": str(bad_dump), "title_dir": str(tmp_path / "out" / "PPSA99199"), "deploy_only": True},
+    )
+    assert "--exefs" not in deploy_args
+
+    # diagnostics.validate_dump_dir passes mixed-case, nested, and direct ExeFS/ without error
+    chk_mixed = validate_dump_dir(dump)
+    assert chk_mixed.status == "ok"
+    assert "ExeFS" in chk_mixed.detail and "RomFS" in chk_mixed.detail
+
+    chk_direct = validate_dump_dir(dump / "ExeFS")
+    assert chk_direct.status == "ok"
+    assert "ExeFS" in chk_direct.detail and "RomFS" in chk_direct.detail
+

@@ -93,17 +93,26 @@ def validate_dump_dir(dump_path: Path | None) -> CheckItem:
             size_gib = p.stat().st_size / float(1024 ** 3)
             return CheckItem("dump", "Game Dump", "ok", f"Single archive/file ({ext}, {size_gib:.2f} GiB).")
         return CheckItem("dump", "Game Dump", "warn", f"Unexpected file type ({ext or 'no extension'}).", "Use a decrypted dump folder (exefs/romfs) or supported package.")
-    # Directory checks: look shallowly so huge dumps stay instant.
-    has_exefs = (p / "exefs").is_dir()
-    has_romfs = (p / "romfs").is_dir()
-    has_program = (p / "program").is_dir()
+    # Directory checks: case-insensitive & up to 2 levels deep so ExeFS/RomFS or nested dumps pass cleanly.
+    from hub.wsl_entry_bridge import find_decrypted_dump_dirs
+
+    exefs_dir, romfs_dir = find_decrypted_dump_dirs(p)
+    has_exefs = exefs_dir is not None
+    has_romfs = romfs_dir is not None
+    has_program = (p / "program").is_dir() or any(c.is_dir() and c.name.lower() == "program" for c in p.iterdir())
     has_nup = any(p.glob("*.nup"))
     if (has_exefs and has_romfs) or has_program or has_nup:
         found = []
-        if has_exefs:
-            found.append("exefs")
-        if has_romfs:
-            found.append("romfs")
+        if has_exefs and exefs_dir is not None:
+            try:
+                found.append(str(exefs_dir.relative_to(p)) if exefs_dir != p else exefs_dir.name)
+            except ValueError:
+                found.append(exefs_dir.name)
+        if has_romfs and romfs_dir is not None:
+            try:
+                found.append(str(romfs_dir.relative_to(p)) if romfs_dir != p else romfs_dir.name)
+            except ValueError:
+                found.append(romfs_dir.name)
         if has_program:
             found.append("program/")
         if has_nup:

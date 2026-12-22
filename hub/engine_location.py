@@ -22,16 +22,19 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import APP_NAME
+from hub import APP_NAME, DISTRO
 from hub.wsl_runtime import (
     describe_drive,
     list_candidate_drives,
     move_wsl_distro,
+    set_configured_wsl_storage_dir,
     wsl_disk_usage,
     wsl_distro_location,
+    wsl_storage_dir,
 )
 
 ENGINE_FOLDER_NAME = "PS5RecompHub-Engine"
+_PREINSTALL_MIN_FREE = 15 * 1024**3
 
 
 def _fmt_bytes(n: int | None) -> str:
@@ -96,6 +99,8 @@ class EngineLocationDialog(QDialog):
         drives_fn: Callable[[], list[dict[str, Any]]] = list_candidate_drives,
         drive_info_fn: Callable[[Path], dict[str, Any]] = describe_drive,
         move_fn: Callable[..., Path] = move_wsl_distro,
+        storage_dir_fn: Callable[[], Path] = wsl_storage_dir,
+        set_storage_dir_fn: Callable[[Path], Path | None] = set_configured_wsl_storage_dir,
     ) -> None:
         super().__init__(parent)
         self._is_build_running = is_build_running
@@ -104,6 +109,9 @@ class EngineLocationDialog(QDialog):
         self._drives_fn = drives_fn
         self._drive_info_fn = drive_info_fn
         self._move_fn = move_fn
+        self._storage_dir_fn = storage_dir_fn
+        self._set_storage_dir_fn = set_storage_dir_fn
+        self._installed: bool = True
         self._target: Path | None = None
         self._worker: MoveEngineWorker | None = None
 
@@ -206,16 +214,23 @@ class EngineLocationDialog(QDialog):
     def refresh(self) -> None:
         loc = self._location_fn()
         size = self._size_fn()
-        self._cur_path.setText(f"Folder: {loc}" if loc is not None else "Folder: not installed yet")
-        self._cur_size.setText(f"Engine disk size: {_fmt_bytes(size)}")
+        self._installed = loc is not None
         if loc is not None:
-            try:
-                info = self._drive_info_fn(loc)
-                self._cur_free.setText(f"Free space on {info['root']}: {_fmt_bytes(info['free'])} ({info['type']})")
-            except OSError:
-                self._cur_free.setText("Free space: unknown")
+            self._cur_path.setText(f"Folder: {loc}")
+            self._cur_size.setText(f"Engine disk size: {_fmt_bytes(size)}")
+            self._move_btn.setText("Move Engine")
+            probe_path = loc
         else:
-            self._cur_free.setText("")
+            planned = self._storage_dir_fn() / DISTRO
+            self._cur_path.setText(f"Folder: not installed yet (will install to: {planned})")
+            self._cur_size.setText("Engine disk size: not created yet (~3-4 GB initial, grows during builds)")
+            self._move_btn.setText("Set Install Location")
+            probe_path = planned
+        try:
+            info = self._drive_info_fn(probe_path)
+            self._cur_free.setText(f"Free space on {info['root']}: {_fmt_bytes(info['free'])} ({info['type']})")
+        except OSError:
+            self._cur_free.setText("Free space: unknown")
 
         while self._drives_lay.count():
             item = self._drives_lay.takeAt(0)
@@ -243,13 +258,13 @@ class EngineLocationDialog(QDialog):
             self._target_info.setText(f"Cannot read this drive: {exc}")
             self._move_btn.setEnabled(False)
             return
-        needed = size + 10 * 1024**3
-        fallback_needed = 2 * size + 10 * 1024**3
+        needed = (size + 10 * 1024**3) if self._installed else _PREINSTALL_MIN_FREE
+        fallback_needed = (2 * size + 10 * 1024**3) if self._installed else _PREINSTALL_MIN_FREE
         free = int(info["free"])
         enough = free >= needed
         if not enough:
             note = " — not enough free space"
-        elif free < fallback_needed:
+        elif self._installed and free < fallback_needed:
             note = f" — older WSL versions need {_fmt_bytes(fallback_needed)} (run wsl --update first)"
         else:
             note = ""
@@ -264,12 +279,24 @@ class EngineLocationDialog(QDialog):
         if chosen:
             self.set_target(Path(chosen))
 
-    # ------------------------------------------------------------------ move
+    # ------------------------------------------------------------------ move / configure
     def _start_move(self) -> None:
         if self._target is None or self._worker is not None:
             return
         if self._is_build_running():
-            QMessageBox.warning(self, APP_NAME, "Wait for the current build to finish before moving the build engine.")
+            QMessageBox.warning(self, APP_NAME, "Wait for the current build to finish before changing the build engine location.")
+            return
+        if not self._installed:
+            try:
+                saved = self._set_storage_dir_fn(self._target)
+            except OSError as exc:
+                QMessageBox.warning(self, APP_NAME, f"Could not use {self._target}: {exc}")
+                return
+            dest = (saved or self._target) / DISTRO
+            self._status.setText(
+                f"Saved! The build engine will install to {dest} on your first build (keeping C:\\ untouched)."
+            )
+            self.refresh()
             return
         reply = QMessageBox.question(
             self,

@@ -31,6 +31,7 @@ from hub import (
     SHARED_SDK_LINUX_DIR,
     WSL_USER,
     __version__,
+    config_home,
     data_home,
     hub_root,
     mark_mirror_source,
@@ -155,10 +156,54 @@ def _checked(*args: Any, timeout: int = 120, timeout_msg: str | None = None) -> 
     return decode_wsl(proc.stdout)
 
 
+def _prefs_file() -> Path:
+    return config_home() / "prefs.json"
+
+
+def get_configured_wsl_storage_dir() -> Path | None:
+    """Return the user-configured WSL2 engine storage root saved in prefs.json, if any."""
+    p = _prefs_file()
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        val = str(raw.get("wsl_storage_dir") or "").strip() if isinstance(raw, dict) else ""
+        return Path(val) if val else None
+    except Exception:
+        return None
+
+
+def set_configured_wsl_storage_dir(path: Path | str | None) -> Path | None:
+    """Persist or clear the user-configured WSL2 engine storage root in prefs.json."""
+    target: Path | None = None
+    if path is not None and str(path).strip():
+        target = Path(str(path).strip())
+        target.mkdir(parents=True, exist_ok=True)
+    p = _prefs_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    if target is None:
+        data.pop("wsl_storage_dir", None)
+    else:
+        data["wsl_storage_dir"] = str(target)
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
 def wsl_storage_dir() -> Path:
     env_home = os.environ.get("PS5_RECOMP_HUB_WSL_HOME", "").strip()
     if env_home:
         return Path(env_home)
+    configured = get_configured_wsl_storage_dir()
+    if configured is not None:
+        return configured
     return data_home() / "wsl"
 
 
@@ -807,6 +852,10 @@ def move_wsl_distro(
         report(90, "Verifying the build engine at its new location...")
         if not _verify_engine(distro):
             raise RuntimeError("The build engine was moved but did not start correctly. Run Build again to repair it.")
+        try:
+            set_configured_wsl_storage_dir(target.parent)
+        except Exception:
+            pass
         report(100, f"Build engine moved to {target}.")
         return target
 

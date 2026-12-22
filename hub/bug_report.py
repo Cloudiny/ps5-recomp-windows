@@ -180,8 +180,10 @@ def build_github_issue_url(
     body: str,
     *,
     labels: tuple[str, ...] = ("bug",),
+    fallback_repo: str | None = None,
+    is_community: bool = False,
 ) -> str:
-    """Build a pre-filled GitHub New Issue URL (no token/login required in-app)."""
+    """Build a pre-filled Issue URL targeting the port's repo (or Codeberg mirror when available)."""
     target_repo = (repo or "").strip() or GITHUB_REPO
     clipped = body
     if len(clipped) > MAX_GITHUB_BODY_CHARS:
@@ -192,8 +194,14 @@ def build_github_issue_url(
     ]
     if labels:
         params.append(("labels", ",".join(labels)))
-    base = CODEBERG_BASE_URL if get_fallback_mirror() == "Codeberg" else "https://github.com"
-    return f"{base}/{target_repo}/issues/new?{urllib.parse.urlencode(params)}"
+    if get_fallback_mirror() == "Codeberg":
+        if is_community:
+            cb_slug = (fallback_repo or "").strip()
+            if cb_slug:
+                return f"{CODEBERG_BASE_URL}/{cb_slug}/issues/new?{urllib.parse.urlencode(params)}"
+        else:
+            return f"{CODEBERG_BASE_URL}/{target_repo}/issues/new?{urllib.parse.urlencode(params)}"
+    return f"https://github.com/{target_repo}/issues/new?{urllib.parse.urlencode(params)}"
 
 
 def create_bug_report_bundle(
@@ -209,6 +217,7 @@ def create_bug_report_bundle(
     out_dir: Path | None = None,
     progress_cb: Callable[[str], None] | None = None,
     ftp_factory: Any = None,
+    target_repo: str | None = None,
 ) -> BugReportResult:
     """Pull sanitized PS5 logs (100% read-only, saves excluded), bundle diagnostic .zip, and build GitHub Issue URL."""
     dest_root = Path(out_dir) if out_dir is not None else (data_home() / "bug_reports" / port.id)
@@ -279,7 +288,21 @@ def create_bug_report_bundle(
             body_parts.extend(["", excerpt])
 
         issue_body = "\n".join(body_parts).strip() + "\n"
-        issue_url = build_github_issue_url(port.repo, clean_title, issue_body)
+        if target_repo and target_repo.strip():
+            issue_url = build_github_issue_url(
+                target_repo.strip(),
+                clean_title,
+                issue_body,
+                is_community=False,
+            )
+        else:
+            issue_url = build_github_issue_url(
+                port.repo,
+                clean_title,
+                issue_body,
+                fallback_repo=(port.fallback_repo or None),
+                is_community=bool(getattr(port, "is_community", False)),
+            )
 
         collected_names: list[str] = []
         attached_names: list[str] = []

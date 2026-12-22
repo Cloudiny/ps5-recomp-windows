@@ -90,6 +90,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "hub_update_now": "Update Now",
         "hub_update_open_rel": "Open Release ↗",
         "hub_update_later": "Later",
+        "issue_target_label": "Report Destination:",
+        "issue_target_port": "Game / Port Bug -> {repo}",
+        "issue_target_hub": "PS5RecompHub App Bug -> {repo}",
+        "change_engine_drive_btn": "Change Drive...",
+        "change_engine_drive_tip": "Choose or move the Windows WSL2 build engine (ext4.vhdx) to another SSD/NVMe drive.",
     },
     "es": {
         "eyebrow": "RECOMPILACIONES ESTÁTICAS PARA PLAYSTATION 5",
@@ -167,6 +172,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "hub_update_now": "Actualizar Ahora",
         "hub_update_open_rel": "Abrir Release ↗",
         "hub_update_later": "Más Tarde",
+        "issue_target_label": "Destino del Reporte:",
+        "issue_target_port": "Error del Juego / Port -> {repo}",
+        "issue_target_hub": "Error de la App PS5RecompHub -> {repo}",
+        "change_engine_drive_btn": "Cambiar Disco...",
+        "change_engine_drive_tip": "Elige o mueve el motor WSL2 de compilación (ext4.vhdx) a otro SSD/NVMe.",
     },
 }
 

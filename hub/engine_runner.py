@@ -45,6 +45,7 @@ from hub.ps5_ftp import (
     load_ps5_config,
     resolve_data_slug,
 )
+from hub.wsl_entry_bridge import find_decrypted_dump_dirs
 from hub.wsl_runtime import (
     DumpStreamCancelled,
     ExtractedAppImage,
@@ -433,14 +434,15 @@ def normalize_port_options(
         else:
             cli_args = ["--out", str(out_root)]
             gp = Path(request.game_path) if request.game_path is not None else None
+            found_exefs, found_romfs = (find_decrypted_dump_dirs(gp) if gp is not None else (None, None))
             if request.exefs_dir is not None:
                 cli_args.extend(["--exefs", str(request.exefs_dir)])
-            elif gp is not None and (gp / "exefs").is_dir():
-                cli_args.extend(["--exefs", str(gp / "exefs")])
+            elif found_exefs is not None:
+                cli_args.extend(["--exefs", str(found_exefs)])
             if request.romfs_dir is not None:
                 cli_args.extend(["--romfs", str(request.romfs_dir)])
-            elif gp is not None and (gp / "romfs").is_dir():
-                cli_args.extend(["--romfs", str(gp / "romfs")])
+            elif found_romfs is not None:
+                cli_args.extend(["--romfs", str(found_romfs)])
             cli_args.extend(
                 [
                     "--res",

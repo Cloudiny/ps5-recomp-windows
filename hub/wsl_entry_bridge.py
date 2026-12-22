@@ -499,6 +499,91 @@ class _HubLineTranslator:
             self._target.flush()
 
 
+def _has_main_binary(exefs_dir: Path) -> bool:
+    try:
+        for child in exefs_dir.iterdir():
+            if child.is_file() and child.name.lower() == "main":
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _find_child_ci(parent: Path, name_lower: str) -> Path | None:
+    try:
+        for child in sorted(parent.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and child.name.lower() == name_lower:
+                return child
+    except OSError:
+        return None
+    return None
+
+
+def find_decrypted_dump_dirs(root: Path, *, max_depth: int = 2) -> tuple[Path | None, Path | None]:
+    """Locate decrypted ``exefs`` and ``romfs`` folders case-insensitively up to *max_depth* levels.
+
+    Handles common Windows/NxDumpTool/Ryujinx casings (``ExeFS`` / ``RomFS``) on case-sensitive
+    Linux/WSL2 ext4 filesystems, nested ``<title_id>/ExeFS`` folders, ``updates/<ver>/exefs``
+    overlays, and users accidentally pointing directly at ``exefs/``.
+    """
+    if not root.exists() or not root.is_dir():
+        return None, None
+
+    # User pointed directly at exefs/ (e.g. .../ExeFS)
+    if root.name.lower() == "exefs" and _has_main_binary(root):
+        return root, _find_child_ci(root.parent, "romfs")
+
+    # Depth 0 (direct children of root)
+    direct_exefs = _find_child_ci(root, "exefs")
+    direct_romfs = _find_child_ci(root, "romfs")
+    if direct_exefs is not None and (_has_main_binary(direct_exefs) or direct_romfs is not None):
+        return direct_exefs, direct_romfs
+
+    # BFS up to max_depth intermediate folder levels below root (e.g. <title_id>/ExeFS or updates/<ver>/ExeFS)
+    exefs_candidates: list[tuple[int, int, int, Path]] = []
+    romfs_candidates: list[tuple[int, str, Path]] = []
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            children = sorted(cur.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            low = child.name.lower()
+            if low == "exefs":
+                has_main = 1 if _has_main_binary(child) else 0
+                in_updates = 1 if any(p.lower() == "updates" for p in child.relative_to(root).parts[:-1]) else 0
+                # Prefer: has_main (desc), updates/ (desc), shallow depth (asc), highest version path (desc via sort)
+                exefs_candidates.append((has_main, in_updates, -depth, child))
+            elif low == "romfs":
+                romfs_candidates.append((depth, str(child), child))
+            elif depth < max_depth:
+                _walk(child, depth + 1)
+
+    _walk(root, 0)
+
+    chosen_exefs: Path | None = direct_exefs
+    if exefs_candidates:
+        # Sort by: has_main desc, in_updates desc, -depth desc (shallower wins), name desc (higher update ver wins)
+        exefs_candidates.sort(key=lambda t: (t[0], t[1], t[2], str(t[3]).lower()), reverse=True)
+        chosen_exefs = exefs_candidates[0][3]
+
+    chosen_romfs: Path | None = direct_romfs
+    if chosen_romfs is None and chosen_exefs is not None:
+        sib = _find_child_ci(chosen_exefs.parent, "romfs")
+        if sib is not None:
+            chosen_romfs = sib
+    if chosen_romfs is None and romfs_candidates:
+        romfs_candidates.sort(key=lambda t: (t[0], t[1].lower()))
+        chosen_romfs = romfs_candidates[0][2]
+
+    return chosen_exefs, chosen_romfs
+
+
 def _derive_family_c_cli_args(action: str, options: dict[str, Any]) -> list[str]:
     if action == "check":
         return ["--check"]
@@ -508,14 +593,19 @@ def _derive_family_c_cli_args(action: str, options: dict[str, Any]) -> list[str]
         args.extend(["--out", str(Path(str(title_dir)).parent)])
     gp_raw = options.get("game_dir") or options.get("game_input")
     gp = Path(str(gp_raw)) if gp_raw else None
-    if options.get("exefs_dir"):
-        args.extend(["--exefs", str(options["exefs_dir"])])
-    elif gp is not None and (gp / "exefs").is_dir():
-        args.extend(["--exefs", str(gp / "exefs")])
-    if options.get("romfs_dir"):
-        args.extend(["--romfs", str(options["romfs_dir"])])
-    elif gp is not None and (gp / "romfs").is_dir():
-        args.extend(["--romfs", str(gp / "romfs")])
+    found_exefs, found_romfs = (find_decrypted_dump_dirs(gp) if gp is not None else (None, None))
+    exefs_val = options.get("exefs_dir") or (str(found_exefs) if found_exefs is not None else None)
+    romfs_val = options.get("romfs_dir") or (str(found_romfs) if found_romfs is not None else None)
+    if exefs_val:
+        args.extend(["--exefs", str(exefs_val)])
+    elif gp is not None and gp.exists() and not options.get("deploy_only"):
+        raise RuntimeError(
+            f"Could not find a decrypted 'exefs/' folder inside '{gp}'. "
+            "Select the decrypted game dump folder containing 'exefs/' (with 'main') and 'romfs/' "
+            "(case-insensitive, e.g. ExeFS/ + RomFS/). Encrypted .nsp/.xci/.nsz files must be unpacked first."
+        )
+    if romfs_val:
+        args.extend(["--romfs", str(romfs_val)])
     if options.get("res"):
         args.extend(["--res", str(options["res"])])
     if options.get("hz"):

@@ -300,3 +300,67 @@ def test_minimalist_status_badges_and_hub_whats_new_dialog(
         assert any("Update" in b or "Actualizar" in b for b in captured["buttons"])
     finally:
         win.close()
+
+
+def test_bug_report_routes_community_issues_to_author_or_hub_and_safe_codeberg_fallback(
+    tmp_path: Path,
+) -> None:
+    from PyQt6.QtWidgets import QApplication
+
+    _app = QApplication.instance() or QApplication([])
+    from hub import bug_report, game_workspace
+    from hub.ps5_ftp import PS5ConnectionConfig
+
+    com_no_cb = catalog.PortEntry.from_dict(
+        {**_sample_community()[0], "tier": "community", "fallback_repo": ""}
+    )
+    com_with_cb = catalog.PortEntry.from_dict(
+        {**_sample_community()[0], "tier": "community", "fallback_repo": "NikoruDev/mtf-cb"}
+    )
+
+    # Default target routes to the community author's repo
+    res_port = bug_report.create_bug_report_bundle(
+        com_no_cb,
+        PS5ConnectionConfig(host=""),
+        data_slug="mtf-ps5",
+        issue_title="Crash in tournament",
+        out_dir=tmp_path / "r1",
+    )
+    assert res_port.issue_url.startswith("https://github.com/NikoruDev/mtf-ps5-recomp/issues/new?")
+
+    # Explicit Hub target routes to Cloudiny/ps5-recomp-windows
+    res_hub = bug_report.create_bug_report_bundle(
+        com_no_cb,
+        PS5ConnectionConfig(host=""),
+        data_slug="mtf-ps5",
+        issue_title="FTP dialog freeze",
+        out_dir=tmp_path / "r2",
+        target_repo=hub.GITHUB_REPO,
+    )
+    assert res_hub.issue_url.startswith(f"https://github.com/{hub.GITHUB_REPO}/issues/new?")
+
+    # Under Codeberg fallback, community port WITHOUT fallback_repo stays on author's GitHub;
+    # WITH fallback_repo routes to author's Codeberg mirror; Hub target routes to Cloudiny Codeberg.
+    hub.mark_mirror_source("catalog", "Codeberg")
+    url_no_cb = bug_report.build_github_issue_url(
+        com_no_cb.repo, "Bug", "Body", is_community=True, fallback_repo=None
+    )
+    assert url_no_cb.startswith("https://github.com/NikoruDev/mtf-ps5-recomp/issues/new?")
+    url_with_cb = bug_report.build_github_issue_url(
+        com_with_cb.repo, "Bug", "Body", is_community=True, fallback_repo=com_with_cb.fallback_repo
+    )
+    assert url_with_cb.startswith("https://codeberg.org/NikoruDev/mtf-cb/issues/new?")
+    url_hub_cb = bug_report.build_github_issue_url(hub.GITHUB_REPO, "Bug", "Body", is_community=False)
+    assert url_hub_cb.startswith(f"https://codeberg.org/{hub.GITHUB_REPO}/issues/new?")
+
+    # Workspace selector defaults to port author repo and can switch to Hub repo
+    ws = game_workspace.GameWorkspaceWidget(offline_preview=True)
+    try:
+        ws.set_port(com_no_cb)
+        assert "NikoruDev/mtf-ps5-recomp" in ws._issue_target_combo.itemText(0)
+        assert hub.GITHUB_REPO in ws._issue_target_combo.itemText(1)
+        assert ws._selected_issue_target_repo() is None
+        ws._issue_target_combo.setCurrentIndex(1)
+        assert ws._selected_issue_target_repo() == hub.GITHUB_REPO
+    finally:
+        ws.close()
