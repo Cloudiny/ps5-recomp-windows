@@ -45,7 +45,11 @@ from hub.ps5_ftp import (
     load_ps5_config,
     resolve_data_slug,
 )
-from hub.wsl_entry_bridge import find_decrypted_dump_dirs
+from hub.wsl_entry_bridge import (
+    DECRYPTED_CONTAINER_EXTS,
+    find_decrypted_dump_dirs,
+    find_decrypted_nup_file,
+)
 from hub.wsl_runtime import (
     DumpStreamCancelled,
     ExtractedAppImage,
@@ -434,15 +438,39 @@ def normalize_port_options(
         else:
             cli_args = ["--out", str(out_root)]
             gp = Path(request.game_path) if request.game_path is not None else None
-            found_exefs, found_romfs = (find_decrypted_dump_dirs(gp) if gp is not None else (None, None))
             if request.exefs_dir is not None:
                 cli_args.extend(["--exefs", str(request.exefs_dir)])
-            elif found_exefs is not None:
-                cli_args.extend(["--exefs", str(found_exefs)])
-            if request.romfs_dir is not None:
+                if request.romfs_dir is not None:
+                    cli_args.extend(["--romfs", str(request.romfs_dir)])
+            elif gp is not None:
+                if gp.suffix.lower() in DECRYPTED_CONTAINER_EXTS and not gp.is_dir():
+                    cli_args.extend(["--nup", str(gp)])
+                elif gp.is_file():
+                    raise ValueError(
+                        f"Unsupported game dump file '{gp.name}' ({gp.suffix or 'no extension'}). "
+                        "Select your already-decrypted game dump folder (exefs/ + romfs/) or a decrypted .nup / .nx container."
+                    )
+                else:
+                    found_exefs, found_romfs = find_decrypted_dump_dirs(gp)
+                    if found_exefs is not None:
+                        cli_args.extend(["--exefs", str(found_exefs)])
+                        if request.romfs_dir is not None:
+                            cli_args.extend(["--romfs", str(request.romfs_dir)])
+                        elif found_romfs is not None:
+                            cli_args.extend(["--romfs", str(found_romfs)])
+                    else:
+                        found_nup = find_decrypted_nup_file(gp)
+                        if found_nup is not None:
+                            cli_args.extend(["--nup", str(found_nup)])
+                        elif gp.exists():
+                            raise ValueError(
+                                f"Could not find a decrypted 'exefs/' folder or single .nup/.nx container inside '{gp}'. "
+                                "Select your already-decrypted game dump folder (exefs/ + romfs/) or a decrypted .nup / .nx container."
+                            )
+                        elif request.romfs_dir is not None:
+                            cli_args.extend(["--romfs", str(request.romfs_dir)])
+            elif request.romfs_dir is not None:
                 cli_args.extend(["--romfs", str(request.romfs_dir)])
-            elif found_romfs is not None:
-                cli_args.extend(["--romfs", str(found_romfs)])
             cli_args.extend(
                 [
                     "--res",

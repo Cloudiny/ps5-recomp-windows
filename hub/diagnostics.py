@@ -89,18 +89,33 @@ def validate_dump_dir(dump_path: Path | None) -> CheckItem:
         return CheckItem("dump", "Game Dump", "fail", f"Path does not exist: {p.name}", "Choose a valid dump folder or file.")
     if p.is_file():
         ext = p.suffix.lower()
-        if ext in (".nup", ".ffpkg", ".zip", ".7z"):
+        if ext in (".nup", ".nx", ".ffpkg"):
             size_gib = p.stat().st_size / float(1024 ** 3)
-            return CheckItem("dump", "Game Dump", "ok", f"Single archive/file ({ext}, {size_gib:.2f} GiB).")
-        return CheckItem("dump", "Game Dump", "warn", f"Unexpected file type ({ext or 'no extension'}).", "Use a decrypted dump folder (exefs/romfs) or supported package.")
+            return CheckItem("dump", "Game Dump", "ok", f"Single decrypted package ({ext}, {size_gib:.2f} GiB).")
+        if ext in (".nsp", ".xci", ".nsz", ".xcz"):
+            return CheckItem(
+                "dump",
+                "Game Dump",
+                "fail",
+                f"Encrypted archive ({ext}) is not supported.",
+                "Unpack to a decrypted dump folder (exefs/ + romfs/) or a decrypted .nup / .nx container first.",
+            )
+        return CheckItem(
+            "dump",
+            "Game Dump",
+            "warn",
+            f"Unexpected file type ({ext or 'no extension'}).",
+            "Use a decrypted dump folder (exefs/romfs) or a decrypted .nup / .nx container.",
+        )
     # Directory checks: case-insensitive & up to 2 levels deep so ExeFS/RomFS or nested dumps pass cleanly.
-    from hub.wsl_entry_bridge import find_decrypted_dump_dirs
+    from hub.wsl_entry_bridge import find_decrypted_dump_dirs, find_decrypted_nup_file
 
     exefs_dir, romfs_dir = find_decrypted_dump_dirs(p)
+    nup_file = find_decrypted_nup_file(p)
     has_exefs = exefs_dir is not None
     has_romfs = romfs_dir is not None
     has_program = (p / "program").is_dir() or any(c.is_dir() and c.name.lower() == "program" for c in p.iterdir())
-    has_nup = any(p.glob("*.nup"))
+    has_nup = nup_file is not None
     if (has_exefs and has_romfs) or has_program or has_nup:
         found = []
         if has_exefs and exefs_dir is not None:
@@ -115,15 +130,15 @@ def validate_dump_dir(dump_path: Path | None) -> CheckItem:
                 found.append(romfs_dir.name)
         if has_program:
             found.append("program/")
-        if has_nup:
-            found.append("*.nup")
+        if has_nup and nup_file is not None:
+            found.append(nup_file.name)
         return CheckItem("dump", "Game Dump", "ok", f"Valid layout detected ({', '.join(found)}).")
     return CheckItem(
         "dump",
         "Game Dump",
         "warn",
-        "Could not find exefs/ + romfs/, program/, or *.nup at top level.",
-        "Make sure you selected the decrypted game dump root folder.",
+        "Could not find exefs/ + romfs/, program/, or a decrypted .nup / .nx container.",
+        "Make sure you selected the decrypted game dump root folder or .nup / .nx file.",
     )
 
 

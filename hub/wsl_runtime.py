@@ -1408,6 +1408,13 @@ def _collect_windows_dump_groups(norm: dict[str, Any]) -> tuple[list[tuple[Path,
 
     cli = norm.get("cli_args")
     if isinstance(cli, list) and norm.get("family") == "C":
+        for i, tok in enumerate(cli):
+            if tok == "--nup" and i + 1 < len(cli):
+                raw = cli[i + 1]
+                if raw and not _is_wsl_unc(raw):
+                    p = Path(str(raw))
+                    if p.is_file():
+                        return [(p.parent, [p.name], ".")], True
         groups: list[tuple[Path, list[str], str]] = []
         for flag, sub in (("--exefs", "exefs"), ("--romfs", "romfs")):
             for i, tok in enumerate(cli):
@@ -1519,6 +1526,13 @@ def _remap_norm_to_wsl_dump(
     out = dict(norm)
     if is_single_file and groups:
         target = unc_cache_root.rstrip("\\") + "\\" + groups[0][1][0]
+        cli = out.get("cli_args")
+        if isinstance(cli, list) and out.get("family") == "C":
+            new_cli = list(cli)
+            for i, tok in enumerate(new_cli):
+                if tok == "--nup" and i + 1 < len(new_cli):
+                    new_cli[i + 1] = target
+            out["cli_args"] = new_cli
         if out.get("game_dir"):
             out["game_dir"] = target
         if out.get("game_input"):

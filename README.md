@@ -19,7 +19,11 @@
 
 ---
 
-## What's New & Full Feature Set (`v0.4.4`)
+## What's New & Full Feature Set (`v0.4.5`)
+
+### Decrypted `.nup` / `.nx` Container Support & Pre-Stream Validation
+- **Native `.nup` / `.nx` Decrypted Dump Support:** Select decrypted `.nup` or `.nx` containers directly via **`.nup / .nx File...`** (or select a folder containing a single `.nup` / `.nx` container) across all port families including **Tears of the Kingdom (`v0.1.16+`)** — with Windows WSL2 single-file fast streaming and automatic `--nup` cache path remapping.
+- **Instant Fail-Fast Before WSL2 Copy:** Rejects unsupported file types (`.nsp`, `.xci`, `.nsz`, `.xcz`, `.zip`, etc.) immediately with an actionable message before copying gigabytes into the WSL2 cache, and updates Environment Doctor to validate `.nx` alongside `.nup`.
 
 ### Pre-Install WSL2 Drive Selection, Direct Engine Drive Shortcuts, Smart Issue Routing & Case-Insensitive Dump Discovery
 - **Choose WSL2 Engine Drive Before First Install (Windows):** Open **`Change Drive...`** right beside the **`Engine (C:)`** disk bar inside any port workspace, click **`● Kit`** in the top bar, or use **`⋮ → Build Engine Location...`** to pick a non-`C:` SSD/NVMe **before** the first WSL2 import so `C:` is never touched on fresh setups (and relocate existing `ext4.vhdx` disks seamlessly at any time).
@@ -98,7 +102,7 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
    ```
    *(Reboot if Windows prompts.)*
 2. **Already on `v0.2.x` / `v0.3.x`?** Just open `PS5RecompHub.exe` and click the top-left **`↑ Update`** badge — it applies the tiny `~400 KB` core update automatically while keeping your `PS5RecompHub-v2` engine and caches intact.
-3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.4-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)) and double-click **`PS5RecompHub.exe`**.
+3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.5-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)) and double-click **`PS5RecompHub.exe`**.
 4. Configure your PS5 IP/port/SSD via the top-right **`● PS5`** pill, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
 
 ### Linux (x86_64)
@@ -116,11 +120,11 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
      sudo dnf install -y python3 python3-pyqt6 python3-pillow gcc-c++ clang ninja-build glslang spirv-tools zstd dotnet-sdk-8.0
      ```
    *(GUI minimum: `python` + `PyQt6` + `Pillow`. The compiler/shader tools are used when building ports locally.)*
-2. Download **`PS5RecompHub-v0.4.4-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)).
+2. Download **`PS5RecompHub-v0.4.5-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)).
 3. Make it executable and launch:
    ```bash
-   chmod +x PS5RecompHub-v0.4.4-linux-x64.AppImage
-   ./PS5RecompHub-v0.4.4-linux-x64.AppImage
+   chmod +x PS5RecompHub-v0.4.5-linux-x64.AppImage
+   ./PS5RecompHub-v0.4.5-linux-x64.AppImage
    ```
 4. On first build (or via the top-right **`● Kit`** pill), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit) (with automatic Codeberg fallback).
 5. Future Hub updates open an in-app **What's New** dialog and install in 1 click directly from the top-left version badge.
@@ -173,7 +177,7 @@ python3 scripts/make_windows_hub.py \
   --rootfs-sha256 build/wsl-rootfs.tar.sha256 \
   --package-manifest /path/to/wsl-rootfs-packages.txt \
   --sdk-archive /path/to/ps5-kit-v1.tar.zst \
-  --out out/PS5RecompHub-v0.4.4-windows-x64.zip
+  --out out/PS5RecompHub-v0.4.5-windows-x64.zip
 ```
 
 ---

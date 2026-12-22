@@ -600,12 +600,12 @@ class GameWorkspaceWidget(QWidget):
 
         p_grid.addWidget(QLabel("Decrypted Dump:", paths_box), 0, 0)
         self._dump_edit = QLineEdit(paths_box)
-        self._dump_edit.setPlaceholderText("Decrypted game dump folder (exefs/ + romfs/) or unpacked .nup file...")
+        self._dump_edit.setPlaceholderText("Decrypted game dump folder (exefs/ + romfs/) or decrypted .nup / .nx file...")
         self._dump_edit.textChanged.connect(self._persist_port_paths)
         p_grid.addWidget(self._dump_edit, 0, 1)
         self._dump_dir_btn = QPushButton("Folder...", paths_box)
         self._dump_dir_btn.clicked.connect(self._browse_dump_dir)
-        self._dump_nup_btn = QPushButton(".nup File...", paths_box)
+        self._dump_nup_btn = QPushButton(".nup / .nx File...", paths_box)
         self._dump_nup_btn.clicked.connect(self._browse_nup_file)
         p_grid.addWidget(self._dump_dir_btn, 0, 2)
         p_grid.addWidget(self._dump_nup_btn, 0, 3)
@@ -1556,7 +1556,7 @@ class GameWorkspaceWidget(QWidget):
     def _default_out_for_dump(dump_path: str) -> str:
         """Derive sibling ``out`` folder one level above the selected dump (``F:/Game/Dump`` -> ``F:/Game/out``)."""
         p = Path(dump_path)
-        base = p.parent if p.suffix.lower() == ".nup" else p
+        base = p.parent if p.suffix.lower() in (".nup", ".nx") else p
         parent = base.parent if base.parent != base else base
         return str(parent / "out")
 
@@ -1575,9 +1575,9 @@ class GameWorkspaceWidget(QWidget):
         self.popup_opened.emit()
         chosen, _ = QFileDialog.getOpenFileName(
             self,
-            "Select Decrypted .nup Archive",
+            "Select Decrypted .nup / .nx Archive",
             self._dump_edit.text() or str(Path.home()),
-            "Decrypted .nup Archives (*.nup);;All Files (*)",
+            "Decrypted .nup / .nx Archives (*.nup *.nx);;All Files (*)",
         )
         if chosen:
             self._dump_edit.setText(chosen)

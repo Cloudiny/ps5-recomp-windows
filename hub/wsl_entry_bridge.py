@@ -584,6 +584,29 @@ def find_decrypted_dump_dirs(root: Path, *, max_depth: int = 2) -> tuple[Path | 
     return chosen_exefs, chosen_romfs
 
 
+DECRYPTED_CONTAINER_EXTS: tuple[str, ...] = (".nup", ".nx")
+
+
+def find_decrypted_nup_file(root: Path) -> Path | None:
+    """Return a decrypted ``.nup`` / ``.nx`` container file from *root* (file or single-container dir)."""
+    if not root.is_dir():
+        if root.suffix.lower() in DECRYPTED_CONTAINER_EXTS:
+            return root
+        return None
+    try:
+        matches = sorted(
+            (
+                child
+                for child in root.iterdir()
+                if child.is_file() and child.suffix.lower() in DECRYPTED_CONTAINER_EXTS
+            ),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
 def _derive_family_c_cli_args(action: str, options: dict[str, Any]) -> list[str]:
     if action == "check":
         return ["--check"]
@@ -593,19 +616,47 @@ def _derive_family_c_cli_args(action: str, options: dict[str, Any]) -> list[str]
         args.extend(["--out", str(Path(str(title_dir)).parent)])
     gp_raw = options.get("game_dir") or options.get("game_input")
     gp = Path(str(gp_raw)) if gp_raw else None
-    found_exefs, found_romfs = (find_decrypted_dump_dirs(gp) if gp is not None else (None, None))
-    exefs_val = options.get("exefs_dir") or (str(found_exefs) if found_exefs is not None else None)
-    romfs_val = options.get("romfs_dir") or (str(found_romfs) if found_romfs is not None else None)
-    if exefs_val:
-        args.extend(["--exefs", str(exefs_val)])
-    elif gp is not None and gp.exists() and not options.get("deploy_only"):
-        raise RuntimeError(
-            f"Could not find a decrypted 'exefs/' folder inside '{gp}'. "
-            "Select the decrypted game dump folder containing 'exefs/' (with 'main') and 'romfs/' "
-            "(case-insensitive, e.g. ExeFS/ + RomFS/). Encrypted .nsp/.xci/.nsz files must be unpacked first."
-        )
-    if romfs_val:
-        args.extend(["--romfs", str(romfs_val)])
+    exefs_opt = options.get("exefs_dir")
+    romfs_opt = options.get("romfs_dir")
+
+    if exefs_opt:
+        args.extend(["--exefs", str(exefs_opt)])
+        if romfs_opt:
+            args.extend(["--romfs", str(romfs_opt)])
+    elif gp is not None:
+        if gp.suffix.lower() in DECRYPTED_CONTAINER_EXTS and not gp.is_dir():
+            args.extend(["--nup", str(gp)])
+        elif gp.is_file():
+            if not options.get("deploy_only"):
+                raise RuntimeError(
+                    f"Unsupported game dump file '{gp.name}' ({gp.suffix or 'no extension'}). "
+                    "Select a decrypted game dump folder containing 'exefs/' + 'romfs/' "
+                    "(case-insensitive, e.g. ExeFS/ + RomFS/) or a decrypted .nup / .nx container. "
+                    "Encrypted .nsp/.xci/.nsz files and .zip archives must be unpacked first."
+                )
+        else:
+            found_exefs, found_romfs = find_decrypted_dump_dirs(gp)
+            exefs_val = str(found_exefs) if found_exefs is not None else None
+            romfs_val = romfs_opt or (str(found_romfs) if found_romfs is not None else None)
+            if exefs_val:
+                args.extend(["--exefs", str(exefs_val)])
+                if romfs_val:
+                    args.extend(["--romfs", str(romfs_val)])
+            else:
+                found_nup = find_decrypted_nup_file(gp)
+                if found_nup is not None:
+                    args.extend(["--nup", str(found_nup)])
+                elif gp.exists() and not options.get("deploy_only"):
+                    raise RuntimeError(
+                        f"Could not find a decrypted 'exefs/' folder or single .nup/.nx container inside '{gp}'. "
+                        "Select the decrypted game dump folder containing 'exefs/' (with 'main') and 'romfs/' "
+                        "(case-insensitive, e.g. ExeFS/ + RomFS/), or a decrypted .nup / .nx file. "
+                        "Encrypted .nsp/.xci/.nsz files must be unpacked first."
+                    )
+                elif romfs_val:
+                    args.extend(["--romfs", str(romfs_val)])
+    elif romfs_opt:
+        args.extend(["--romfs", str(romfs_opt)])
     if options.get("res"):
         args.extend(["--res", str(options["res"])])
     if options.get("hz"):

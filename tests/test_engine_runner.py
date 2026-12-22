@@ -1391,3 +1391,90 @@ def test_family_c_cli_args_and_diagnostics_handle_mixed_case_and_missing_exefs(
     assert chk_direct.status == "ok"
     assert "ExeFS" in chk_direct.detail and "RomFS" in chk_direct.detail
 
+
+def test_family_c_nup_and_nx_containers_wsl_remapping_and_fast_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TOTK #20: decrypted .nup/.nx files and single-container dirs emit --nup; bad files fail fast."""
+    from hub.diagnostics import validate_dump_dir
+    from hub.wsl_runtime import _collect_windows_dump_groups, _remap_norm_to_wsl_dump
+
+    _isolated_env(tmp_path, monkeypatch)
+    totk = _make_port("totk", "PPSA99199", "Tears of the Kingdom")
+
+    # 1. Direct .nup and .nx files (mixed case)
+    for fname in ("totk.nup", "totk_v121.NX"):
+        f = tmp_path / fname
+        f.write_bytes(b"NUP0-dummy")
+
+        args = wsl_entry_bridge._derive_family_c_cli_args(
+            "build",
+            {"game_dir": str(f), "title_dir": str(tmp_path / "out" / "PPSA99199")},
+        )
+        assert "--nup" in args and args[args.index("--nup") + 1] == str(f)
+        assert "--exefs" not in args
+
+        opt = normalize_port_options(
+            BuildRequest(port=totk, action="build", game_path=f, out_root=tmp_path / "out")
+        )
+        cli = opt["cli_args"]
+        assert "--nup" in cli and cli[cli.index("--nup") + 1] == str(f)
+        assert "--exefs" not in cli
+
+        # Windows WSL2 streaming groups + UNC remapping rewrite --nup too
+        groups, is_single = _collect_windows_dump_groups(opt)
+        assert is_single is True
+        assert groups == [(f.parent, [f.name], ".")]
+        remapped = _remap_norm_to_wsl_dump(
+            opt,
+            unc_cache_root=r"\\wsl.localhost\PS5RecompHub-v2\home\ps5builder\.cache\ps5recomp-hub\dumps\totk",
+            groups=groups,
+            is_single_file=is_single,
+        )
+        expected_unc = rf"\\wsl.localhost\PS5RecompHub-v2\home\ps5builder\.cache\ps5recomp-hub\dumps\totk\{f.name}"
+        assert remapped["game_dir"] == expected_unc
+        assert remapped["cli_args"][remapped["cli_args"].index("--nup") + 1] == expected_unc
+
+    # 2. Folder containing a single .nx file (no exefs/)
+    nup_dir = tmp_path / "nx_folder"
+    nup_dir.mkdir()
+    single_nx = nup_dir / "game_decrypted.nx"
+    single_nx.write_bytes(b"NX-dummy")
+    (nup_dir / "readme.txt").write_text("notes", encoding="utf-8")
+
+    opt_dir = normalize_port_options(
+        BuildRequest(port=totk, action="build", game_path=nup_dir, out_root=tmp_path / "out")
+    )
+    assert opt_dir["cli_args"][opt_dir["cli_args"].index("--nup") + 1] == str(single_nx)
+    # Streaming only picks the single .nx file, not unrelated folder clutter
+    g_dir, is_single_dir = _collect_windows_dump_groups(opt_dir)
+    assert is_single_dir is True
+    assert g_dir == [(nup_dir, ["game_decrypted.nx"], ".")]
+
+    args_dir = wsl_entry_bridge._derive_family_c_cli_args(
+        "build",
+        {"game_dir": str(nup_dir), "title_dir": str(tmp_path / "out" / "PPSA99199")},
+    )
+    assert args_dir[args_dir.index("--nup") + 1] == str(single_nx)
+
+    # 3. Unsupported single files fail fast BEFORE WSL2 streaming
+    zip_file = tmp_path / "dump.zip"
+    zip_file.write_bytes(b"PK\x03\x04")
+    with pytest.raises(ValueError, match="Unsupported game dump file"):
+        normalize_port_options(
+            BuildRequest(port=totk, action="build", game_path=zip_file, out_root=tmp_path / "out")
+        )
+    with pytest.raises(RuntimeError, match="Unsupported game dump file"):
+        wsl_entry_bridge._derive_family_c_cli_args(
+            "build",
+            {"game_dir": str(zip_file), "title_dir": str(tmp_path / "out" / "PPSA99199")},
+        )
+
+    # 4. diagnostics.validate_dump_dir accepts .nx (file and folder) and rejects encrypted .xci
+    assert validate_dump_dir(single_nx).status == "ok"
+    assert validate_dump_dir(nup_dir).status == "ok"
+    xci = tmp_path / "game.xci"
+    xci.write_bytes(b"HEAD")
+    assert validate_dump_dir(xci).status == "fail"
+
+
