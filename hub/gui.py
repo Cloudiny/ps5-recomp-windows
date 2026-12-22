@@ -64,12 +64,30 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import APP_NAME, APP_TITLE, DISTRO, GITHUB_PROFILE_URL, HUB_URL, SUPPORT_URL, __version__, data_home, hub_root
+from hub import (
+    APP_NAME,
+    APP_TITLE,
+    CODEBERG_API_BASE,
+    CODEBERG_BASE_URL,
+    CODEBERG_PROFILE_URL,
+    DISTRO,
+    GITHUB_PROFILE_URL,
+    HUB_URL,
+    SUPPORT_URL,
+    __version__,
+    active_profile_url,
+    active_repo_url,
+    data_home,
+    get_fallback_mirror,
+    hub_root,
+    mark_mirror_source,
+)
 from hub.ambient_audio import HubAudioController
 from hub.diagnostics import run_environment_doctor
 from hub.i18n import get_language, set_language, t
 from hub.catalog import (
     PortEntry,
+    acknowledge_community_port,
     cached_appimage_for,
     cached_repo_stars,
     download_appimage,
@@ -78,6 +96,7 @@ from hub.catalog import (
     filter_ports,
     get_custom_cover,
     get_start_fullscreen,
+    is_community_port_acknowledged,
     load_catalog,
     load_prefs,
     resolve_latest_appimage,
@@ -321,6 +340,9 @@ class PortUpdatesProbeThread(QThread):
 
         results: dict[str, dict[str, str]] = {}
         api_rate_limited = False
+        github_unreachable = False
+        used_codeberg = False
+        used_github = False
         for port in self._ports:
             repo = (port.repo or "").strip()
             if not repo or port.release_soon:
@@ -328,7 +350,8 @@ class PortUpdatesProbeThread(QThread):
             latest_tag = ""
             notes = ""
             html_url = ""
-            if not api_rate_limited:
+            from_cb = False
+            if not github_unreachable and not api_rate_limited:
                 try:
                     url = f"https://api.github.com/repos/{repo}/releases/latest"
                     req = _ureq.Request(url, headers={"User-Agent": f"{APP_NAME}/{__version__}", "Accept": "application/json"})
@@ -340,15 +363,39 @@ class PortUpdatesProbeThread(QThread):
                 except Exception as exc:
                     if "403" in str(exc) or "429" in str(exc):
                         api_rate_limited = True
-            if not latest_tag:
+            if not latest_tag and not github_unreachable:
                 try:
                     atom_res = _fetch_latest_release_via_atom(repo, timeout=5.0)
                     if atom_res is not None:
                         latest_tag, notes, html_url = atom_res
                 except Exception:
+                    github_unreachable = True
+            if not latest_tag:
+                cb_repo = (
+                    (port.fallback_repo or "").strip()
+                    if port.is_community
+                    else repo
+                )
+                if not cb_repo:
+                    continue
+                try:
+                    cb_url = f"{CODEBERG_API_BASE}/repos/{cb_repo}/releases/latest"
+                    cb_req = _ureq.Request(cb_url, headers={"User-Agent": f"{APP_NAME}/{__version__}", "Accept": "application/json"})
+                    with urlopen_tls(cb_req, timeout=5.0) as resp:
+                        cb_data = _json.loads(resp.read().decode("utf-8"))
+                    latest_tag = str(cb_data.get("tag_name") or "").strip()
+                    notes = str(cb_data.get("body") or "")
+                    html_url = str(cb_data.get("html_url") or f"{CODEBERG_BASE_URL}/{cb_repo}/releases/tag/{latest_tag}")
+                    if latest_tag:
+                        from_cb = True
+                except Exception:
                     continue
             if not latest_tag:
                 continue
+            if from_cb:
+                used_codeberg = True
+            else:
+                used_github = True
             cached = cached_appimage_for(port.id)
             cached_tag = cached[0] if cached else None
             cached_ver = extract_tag_from_appimage_name(cached_tag or "") or cached_tag
@@ -361,6 +408,10 @@ class PortUpdatesProbeThread(QThread):
                 "url": html_url,
                 "is_newer": "1" if is_new else "0",
             }
+        if used_codeberg:
+            mark_mirror_source("port_updates", "Codeberg")
+        elif used_github:
+            mark_mirror_source("port_updates", None)
         if results:
             try:
                 save_prefs(port_updates_cache=results, port_updates_cache_ts=now)
@@ -498,7 +549,11 @@ class LaunchPortWorker(QThread):
                 cached = cached_appimage_for(self.port.id)
                 self.progress.emit(6, f"Checking latest release for {self.port.repo}...")
                 try:
-                    asset = resolve_latest_appimage(self.port.repo, timeout=10.0)
+                    asset = resolve_latest_appimage(
+                        self.port.repo,
+                        fallback_repo=(self.port.fallback_repo or None),
+                        timeout=10.0,
+                    )
                     tag_label = asset.tag
                     appimage_path = download_appimage(
                         self.port.id,
@@ -511,7 +566,7 @@ class LaunchPortWorker(QThread):
                         self.progress.emit(50, f"Offline fallback: using cached {appimage_path.name} ({tag_label})")
                     else:
                         raise RuntimeError(
-                            f"Could not fetch latest .AppImage from github.com/{self.port.repo}: {net_exc}"
+                            f"Could not fetch latest .AppImage from GitHub or Codeberg for {self.port.repo}: {net_exc}"
                         ) from net_exc
 
             assert appimage_path is not None
@@ -1349,6 +1404,32 @@ class TiltCardWidget(QWidget):
             sub_fm.elidedText(line2, Qt.TextElideMode.ElideRight, int(text_w)),
         )
 
+        # Attribution pill directly above the footer tray (Official by Cloudiny vs Community by @author)
+        if not self.compact:
+            if self.port.is_community:
+                orig_txt = f"◆ Community · @{self.port.author}"
+                orig_bg = QColor(13, 148, 136, 215)
+                orig_bd = QColor(45, 212, 191, 220)
+                orig_fg = QColor("#ccfbf1")
+            else:
+                orig_txt = "★ Official · Cloudiny"
+                orig_bg = QColor(12, 18, 32, 200)
+                orig_bd = QColor(245, 197, 66, 125)
+                orig_fg = QColor("#fde68a")
+            orig_font = QFont("DejaVu Sans", 7, QFont.Weight.Bold)
+            p.setFont(orig_font)
+            ofm = QFontMetrics(orig_font)
+            max_ow = max(60.0, tray.width() - 12.0)
+            elided_orig = ofm.elidedText(orig_txt, Qt.TextElideMode.ElideRight, int(max_ow - 14.0))
+            ow = min(max_ow, ofm.horizontalAdvance(elided_orig) + 14.0)
+            oh = 17.0
+            orect = QRectF(tray.left() + 2.0, tray.top() - oh - 5.0, ow, oh)
+            p.setPen(QPen(orig_bd, 0.9))
+            p.setBrush(orig_bg)
+            p.drawRoundedRect(orect, 8.5, 8.5)
+            p.setPen(orig_fg)
+            p.drawText(orect, Qt.AlignmentFlag.AlignCenter, elided_orig)
+
         # CTA pill button on right
         if self.port.release_soon or not self.port.repo:
             p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
@@ -2126,6 +2207,7 @@ class PS5RecompHubWindow(QMainWindow):
         self._prefs = load_prefs()
         self.lang = "en"
         self._view_mode = str(self._prefs.get("view_mode", "carousel"))
+        self._tier_filter: str = "all"
         self._all_ports: list[PortEntry] = []
         self._filtered_ports: list[PortEntry] = []
         self._grid_cards: list[TiltCardWidget] = []
@@ -2242,19 +2324,54 @@ class PS5RecompHubWindow(QMainWindow):
 
         top.addStretch(1)
 
+        # Centered tier filter pills: All · Official · Community
+        tier_wrap = QWidget()
+        tier_lay = QHBoxLayout(tier_wrap)
+        tier_lay.setContentsMargins(0, 0, 0, 0)
+        tier_lay.setSpacing(5)
+        self._tier_btns: dict[str, QPushButton] = {}
+        for tier_key, i18n_key in (("all", "filter_all"), ("official", "filter_official"), ("community", "filter_community")):
+            tb = QPushButton(t(i18n_key))
+            tb.setProperty("_hub_no_click_sfx", True)
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.setObjectName(f"tierFilter_{tier_key}")
+            tb.clicked.connect(lambda _chk=False, k=tier_key: self._set_tier_filter(k))
+            tier_lay.addWidget(tb)
+            self._tier_btns[tier_key] = tb
+        top.addWidget(tier_wrap)
+
+        top.addStretch(1)
+
+        self._mirror_btn = QPushButton("")
+        self._mirror_btn.setObjectName("fallbackMirrorBadge")
+        self._mirror_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mirror_btn.setStyleSheet(
+            "QPushButton {"
+            "  background: rgba(245, 158, 11, 34); color: #fde68a;"
+            "  border: 1px solid rgba(251, 191, 36, 180); border-radius: 15px;"
+            "  padding: 5px 11px; font-size: 11px; font-weight: 700;"
+            "}"
+            "QPushButton:hover {"
+            "  background: rgba(245, 158, 11, 64); color: #ffffff; border-color: #fbbf24;"
+            "}"
+        )
+        self._mirror_btn.clicked.connect(lambda: webbrowser.open(CODEBERG_PROFILE_URL))
+        self._mirror_btn.setVisible(False)
+        top.addWidget(self._mirror_btn)
+
         self._view_btn = QPushButton()
         self._view_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._view_btn.setStyleSheet(self._pill_btn_css())
         self._view_btn.clicked.connect(self._toggle_view_mode)
         top.addWidget(self._view_btn)
 
-        self._wsl_btn = QPushButton("● ...")
+        self._wsl_btn = QPushButton("● Kit")
         self._wsl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._wsl_btn.setStyleSheet(self._pill_btn_css())
         self._wsl_btn.clicked.connect(self._on_wsl_badge_clicked)
         top.addWidget(self._wsl_btn)
 
-        self._ps5_btn = QPushButton("● Connect PS5")
+        self._ps5_btn = QPushButton("● PS5")
         self._ps5_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ps5_btn.clicked.connect(self._on_ps5_btn_clicked)
         top.addWidget(self._ps5_btn)
@@ -2433,6 +2550,10 @@ class PS5RecompHubWindow(QMainWindow):
         )
         self._strip_stars_lbl.hide()
         title_row.addWidget(self._strip_stars_lbl)
+
+        self._strip_origin_lbl = QLabel()
+        self._strip_origin_lbl.setObjectName("stripOriginBadge")
+        title_row.addWidget(self._strip_origin_lbl)
         title_row.addStretch(1)
         center_col.addLayout(title_row)
 
@@ -2565,7 +2686,7 @@ class PS5RecompHubWindow(QMainWindow):
             "QPushButton { background: transparent; color: #f5c542; border: none; font-size: 11.5px; font-weight: 700; }"
             "QPushButton:hover { color: #ffe082; text-decoration: underline; }"
         )
-        self._site_btn.clicked.connect(lambda: webbrowser.open(GITHUB_PROFILE_URL))
+        self._site_btn.clicked.connect(lambda: webbrowser.open(active_profile_url()))
         bottom.addWidget(self._site_btn)
 
         self._coffee_btn = QPushButton("Buy Me a Coffee ↗")
@@ -2755,8 +2876,63 @@ class PS5RecompHubWindow(QMainWindow):
         self._update_active_summary()
         if self._runtime_status is not None:
             self._render_wsl_badge(self._runtime_status)
+        self._refresh_mirror_badge()
+        self._update_tier_buttons()
         if hasattr(self, "_workspace") and hasattr(self._workspace, "apply_language"):
             self._workspace.apply_language()
+
+    def _set_tier_filter(self, tier: str) -> None:
+        norm = tier if tier in ("all", "official", "community") else "all"
+        if self._tier_filter == norm:
+            return
+        self._tier_filter = norm
+        self._audio.play_step()
+        self._apply_filter()
+
+    def _update_tier_buttons(self) -> None:
+        if not hasattr(self, "_tier_btns"):
+            return
+        off_cnt = sum(1 for p in self._all_ports if not p.is_community)
+        com_cnt = sum(1 for p in self._all_ports if p.is_community)
+        labels = {
+            "all": f"{t('filter_all')} ({len(self._all_ports)})" if self._all_ports else t("filter_all"),
+            "official": f"{t('filter_official')} ({off_cnt})" if off_cnt else t("filter_official"),
+            "community": f"{t('filter_community')} ({com_cnt})",
+        }
+        for key, btn in self._tier_btns.items():
+            btn.setText(labels[key])
+            active = key == self._tier_filter
+            if active:
+                accent_bd = "#2dd4bf" if key == "community" else "#f5c542"
+                accent_fg = "#ccfbf1" if key == "community" else "#fde68a"
+                accent_bg = "rgba(20, 184, 166, 48)" if key == "community" else "rgba(245, 197, 66, 36)"
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {accent_bg}; color: {accent_fg}; "
+                    f"border: 1px solid {accent_bd}; border-radius: 13px; "
+                    f"padding: 5px 10px; font-size: 11px; font-weight: 800; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(15, 22, 38, 190); color: #9fb3d4; "
+                    "border: 1px solid rgba(255,255,255,28); border-radius: 13px; "
+                    "padding: 5px 10px; font-size: 11px; font-weight: 700; }"
+                    "QPushButton:hover { color: #ffffff; border-color: rgba(255,255,255,75); }"
+                )
+
+    def _refresh_mirror_badge(self) -> None:
+        mirror = get_fallback_mirror()
+        if mirror:
+            self._mirror_btn.setText(t("fallback_mirror_badge", mirror=mirror))
+            self._mirror_btn.setToolTip(t("fallback_mirror_tip", mirror=mirror))
+            self._mirror_btn.setVisible(True)
+            self._site_btn.setText(f"{mirror} ↗")
+            self._site_btn.setToolTip(CODEBERG_PROFILE_URL)
+        else:
+            self._mirror_btn.setVisible(False)
+            self._site_btn.setText("GitHub ↗")
+            self._site_btn.setToolTip(GITHUB_PROFILE_URL)
+        if hasattr(self, "_workspace") and hasattr(self._workspace, "refresh_mirror_badge"):
+            self._workspace.refresh_mirror_badge()
 
     def _prompt_ps5_first_run(self) -> None:
         if self._ps5_cfg.host or self._offline_preview:
@@ -2851,6 +3027,7 @@ class PS5RecompHubWindow(QMainWindow):
         return merged
 
     def _on_port_updates_loaded(self, updates: dict) -> None:
+        self._refresh_mirror_badge()
         if not updates:
             return
         self._port_updates.update(updates)
@@ -2870,6 +3047,7 @@ class PS5RecompHubWindow(QMainWindow):
             self._sync_card_metadata(card)
 
     def _on_stars_loaded(self, stars: dict[str, int]) -> None:
+        self._refresh_mirror_badge()
         if not stars:
             return
         self._stars_by_repo.update({str(k).lower(): int(v) for k, v in stars.items()})
@@ -2891,6 +3069,7 @@ class PS5RecompHubWindow(QMainWindow):
             self._update_active_summary()
 
     def _on_live_catalog(self, entries: list[PortEntry], is_live: bool) -> None:
+        self._refresh_mirror_badge()
         if entries and is_live:
             active = self._carousel.active_port()
             self._set_catalog(entries, keep_id=active.id if active else None)
@@ -2909,7 +3088,8 @@ class PS5RecompHubWindow(QMainWindow):
             self._thumbs_loader.start()
 
     def _apply_filter(self, _text: str = "", *, keep_id: str | None = None) -> None:
-        self._filtered_ports = filter_ports(self._all_ports, self._search.text())
+        self._filtered_ports = filter_ports(self._all_ports, self._search.text(), tier=self._tier_filter)
+        self._update_tier_buttons()
         self._carousel.set_ports(self._filtered_ports, keep_id=keep_id)
         self._rebuild_grid()
         self._sync_all_cards_metadata()
@@ -2989,8 +3169,11 @@ class PS5RecompHubWindow(QMainWindow):
         port = self._carousel.active_port()
         if port is None:
             self._video_preview.setVisible(False)
-            self._strip_title.setText(STRINGS["no_matches"])
+            self._strip_title.setText(
+                t("community_empty") if self._tier_filter == "community" and not self._search.text().strip() else STRINGS["no_matches"]
+            )
             self._strip_stars_lbl.setVisible(False)
+            self._strip_origin_lbl.setVisible(False)
             self._strip_res_pill.setVisible(False)
             self._strip_fps_pill.setVisible(False)
             self._strip_pkg_pill.setVisible(False)
@@ -3020,6 +3203,22 @@ class PS5RecompHubWindow(QMainWindow):
         else:
             self._strip_stars_lbl.setVisible(False)
 
+        if port.is_community:
+            self._strip_origin_lbl.setText(f"◆ {t('origin_community', author=port.author)}")
+            self._strip_origin_lbl.setStyleSheet(
+                "background: rgba(20, 184, 166, 38); color: #5eead4;"
+                "border: 1px solid rgba(45, 212, 191, 165); border-radius: 9px;"
+                "padding: 2px 9px; font-size: 11px; font-weight: 700;"
+            )
+        else:
+            self._strip_origin_lbl.setText(f"★ {t('origin_official')}")
+            self._strip_origin_lbl.setStyleSheet(
+                "background: rgba(245, 197, 66, 24); color: #fde68a;"
+                "border: 1px solid rgba(245, 197, 66, 120); border-radius: 9px;"
+                "padding: 2px 9px; font-size: 11px; font-weight: 700;"
+            )
+        self._strip_origin_lbl.setVisible(True)
+
         self._strip_res_pill.setText(port.resolution)
         self._strip_res_pill.setVisible(bool(port.resolution))
         self._strip_fps_pill.setText(port.fps)
@@ -3044,7 +3243,13 @@ class PS5RecompHubWindow(QMainWindow):
     def _open_active_repo(self) -> None:
         port = self._carousel.active_port()
         if port is not None and port.repo:
-            webbrowser.open(f"https://github.com/{port.repo}")
+            if port.is_community:
+                if get_fallback_mirror() == "Codeberg" and port.fallback_repo:
+                    webbrowser.open(f"{CODEBERG_BASE_URL}/{port.fallback_repo}")
+                else:
+                    webbrowser.open(f"https://github.com/{port.repo}")
+            else:
+                webbrowser.open(active_repo_url(port.repo))
 
     def _open_gameplay_video(self, port: PortEntry) -> None:
         yt_id = (port.youtube_id or "").strip()
@@ -3145,27 +3350,26 @@ class PS5RecompHubWindow(QMainWindow):
         self._workspace.set_runtime_status(status)
 
     def _render_wsl_badge(self, status: RuntimeStatus) -> None:
-        tr = STRINGS
         if not status.is_windows:
             if status.sdk_ready:
-                dot, text = "#38d39f", tr["linux_ready"]
+                dot, bg, bd = "#38d39f", "rgba(56, 211, 159, 26)", "rgba(56, 211, 159, 145)"
             else:
-                dot, text = "#f5c542", tr["linux_install_sdk"]
+                dot, bg, bd = "#f5c542", "rgba(245, 197, 66, 22)", "rgba(245, 197, 66, 135)"
         elif status.distro_ready and status.sdk_ready:
-            dot, text = "#38d39f", tr["wsl_ready"]
+            dot, bg, bd = "#38d39f", "rgba(56, 211, 159, 26)", "rgba(56, 211, 159, 145)"
         elif status.wsl_installed:
-            dot, text = "#f5c542", tr["wsl_pending"]
+            dot, bg, bd = "#f5c542", "rgba(245, 197, 66, 22)", "rgba(245, 197, 66, 135)"
         else:
-            dot, text = "#ff6b6b", tr["wsl_missing"]
-        self._wsl_btn.setText(f"● {text}")
+            dot, bg, bd = "#ff6b6b", "rgba(255, 107, 107, 22)", "rgba(255, 107, 107, 135)"
+        self._wsl_btn.setText("● Kit")
         self._wsl_btn.setToolTip(status.detail)
         self._wsl_btn.setStyleSheet(
             f"QPushButton {{"
-            f"  background: rgba(13, 20, 34, 220); color: {dot};"
-            f"  border: 1px solid {dot}; border-radius: 16px;"
-            f"  padding: 7px 13px; font-size: 11.5px; font-weight: 700;"
+            f"  background: {bg}; color: {dot};"
+            f"  border: 1px solid {bd}; border-radius: 14px;"
+            f"  padding: 5px 10px; font-size: 11px; font-weight: 800;"
             f"}}"
-            f"QPushButton:hover {{ background: rgba(24, 34, 56, 235); }}"
+            f"QPushButton:hover {{ background: rgba(24, 34, 56, 235); border-color: {dot}; }}"
         )
 
     def _on_wsl_badge_clicked(self) -> None:
@@ -3408,12 +3612,83 @@ class PS5RecompHubWindow(QMainWindow):
             return
         dlg.exec()
 
+    def _confirm_community_port_dialog(self, port: PortEntry) -> bool:
+        """Show a one-time third-party disclaimer before opening a Community Port."""
+        if is_community_port_acknowledged(port.id):
+            return True
+        self._audio.play_popup()
+        from PyQt6.QtWidgets import QDialog
+
+        dlg = QDialog(self)
+        dlg.setObjectName("communityNoticeDialog")
+        dlg.setWindowTitle(f"{port.name} — {t('community_notice_title')}")
+        dlg.setModal(True)
+        dlg.setFixedWidth(480)
+        dlg.setStyleSheet(
+            "QDialog { background: #0c1220; color: #f5f8ff; border: 1px solid rgba(45, 212, 191, 140); border-radius: 14px; }"
+            "QLabel { color: #d6e2f5; background: transparent; }"
+        )
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(12)
+
+        badge = QLabel(f"◆  {t('origin_community', author=port.author).upper()}")
+        badge.setStyleSheet(
+            "background: rgba(20, 184, 166, 44); color: #5eead4;"
+            "border: 1px solid rgba(45, 212, 191, 180); border-radius: 10px;"
+            "padding: 4px 10px; font-size: 11px; font-weight: 800; letter-spacing: 0.7px;"
+        )
+        badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        lay.addWidget(badge)
+
+        body = QLabel(
+            t(
+                "community_notice_body",
+                name=port.name,
+                title_id=port.title_id or "PS5",
+                author=port.author,
+                repo=port.repo or "",
+            )
+        )
+        body.setWordWrap(True)
+        body.setStyleSheet("color: #cbd5e1; font-size: 12.5px; line-height: 1.45;")
+        lay.addWidget(body)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "QPushButton { background: rgba(30, 41, 59, 220); color: #cbd5e1; border: 1px solid rgba(255,255,255,40); "
+            "border-radius: 9px; padding: 8px 16px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(51, 65, 85, 240); color: #ffffff; }"
+        )
+        cancel_btn.clicked.connect(dlg.reject)
+        accept_btn = QPushButton(t("community_notice_accept"))
+        accept_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        accept_btn.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #0d9488, stop:1 #2dd4bf); "
+            "color: #041214; border: none; border-radius: 9px; padding: 8px 18px; font-size: 12px; font-weight: 800; }"
+            "QPushButton:hover { border: 1px solid #ffffff; }"
+        )
+        accept_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(accept_btn)
+        lay.addLayout(btn_row)
+
+        accepted = dlg.exec() == int(QDialog.DialogCode.Accepted)
+        if accepted:
+            acknowledge_community_port(port.id)
+        return accepted
+
     def open_port_workspace(self, port: PortEntry) -> None:
         """Transition into the unified GameWorkspaceWidget for the selected port."""
         if port is None:
             return
         if port.release_soon or not port.repo:
             self._show_wip_port_dialog(port)
+            return
+        if port.is_community and not self._confirm_community_port_dialog(port):
             return
         if self._workspace.is_write_busy():
             msg = "Workspace build or transfer in progress — please wait or cancel before switching ports."
@@ -3428,6 +3703,7 @@ class PS5RecompHubWindow(QMainWindow):
             install_mode=self._ps5_installed_modes.get(port.title_id),
         )
         self._workspace.set_port_update_info(self._effective_update_info(port))
+        self._refresh_mirror_badge()
         self._audio.play_open()
         self._root_stack.setCurrentIndex(1)
         self._workspace.setFocus()
@@ -3446,6 +3722,7 @@ class PS5RecompHubWindow(QMainWindow):
         if self._root_stack.currentIndex() != 0:
             self._audio.play_back()
         self._root_stack.setCurrentIndex(0)
+        self._refresh_mirror_badge()
         self._update_active_summary()
         self.setFocus()
 
@@ -3478,30 +3755,29 @@ class PS5RecompHubWindow(QMainWindow):
         roots: list[str] | None = None,
         error: str = "",
     ) -> None:
-        storage_short = "M.2" if cfg.storage_root == "/mnt/ext1" else "SSD"
         storage_desc = "M.2 Expansion SSD (/mnt/ext1)" if cfg.storage_root == "/mnt/ext1" else "Internal SSD (/data)"
         if not cfg.host:
-            dot, text = "#7cb8ff", f"Connect PS5 ({storage_short})"
-            tip = f"Configure PlayStation 5 FTP connection · Target storage: {storage_desc}"
+            dot, bg, bd = "#8ea4c8", "rgba(15, 22, 38, 200)", "rgba(255, 255, 255, 42)"
+            tip = f"Connect PS5 — click to configure PlayStation 5 FTP · Target storage: {storage_desc}"
         elif connected is True:
-            dot, text = "#38d39f", f"PS5 {cfg.host} · {storage_short}"
+            dot, bg, bd = "#38d39f", "rgba(56, 211, 159, 26)", "rgba(56, 211, 159, 145)"
             extra = f" · detected: {', '.join(roots)}" if roots else ""
             tip = f"PS5 FTP connected at {cfg.host}:{cfg.port} · Target: {storage_desc}{extra}"
         elif connected is False:
-            dot, text = "#f5c542", f"PS5 {cfg.host} · {storage_short}"
+            dot, bg, bd = "#f5c542", "rgba(245, 197, 66, 22)", "rgba(245, 197, 66, 135)"
             tip = f"PS5 FTP unreachable at {cfg.host}:{cfg.port} · Target: {storage_desc} · {error}"
         else:
-            dot, text = "#7cb8ff", f"PS5 {cfg.host} · {storage_short}"
+            dot, bg, bd = "#38d39f", "rgba(56, 211, 159, 18)", "rgba(56, 211, 159, 115)"
             tip = f"Configured PS5 FTP: {cfg.host}:{cfg.port} · Target: {storage_desc} (click to configure or test)"
-        self._ps5_btn.setText(f"● {text}")
+        self._ps5_btn.setText("● PS5")
         self._ps5_btn.setToolTip(tip)
         self._ps5_btn.setStyleSheet(
             f"QPushButton {{"
-            f"  background: rgba(13, 20, 34, 220); color: {dot};"
-            f"  border: 1px solid {dot}; border-radius: 16px;"
-            f"  padding: 7px 13px; font-size: 11.5px; font-weight: 700;"
+            f"  background: {bg}; color: {dot};"
+            f"  border: 1px solid {bd}; border-radius: 14px;"
+            f"  padding: 5px 10px; font-size: 11px; font-weight: 800;"
             f"}}"
-            f"QPushButton:hover {{ background: rgba(24, 34, 56, 235); }}"
+            f"QPushButton:hover {{ background: rgba(24, 34, 56, 235); border-color: {dot}; }}"
         )
 
     def _start_ps5_probe(self, cfg: PS5ConnectionConfig) -> None:
@@ -3770,7 +4046,112 @@ class PS5RecompHubWindow(QMainWindow):
         self._status_label.setText(f"Error: {err}")
         QMessageBox.critical(self, STRINGS["error_title"], err)
 
+    def _show_hub_update_dialog(self, info: HubUpdateInfo) -> str:
+        """Show a styled What's New dialog for a Hub release and return 'update' | 'open' | 'later'."""
+        from PyQt6.QtWidgets import QDialog, QTextBrowser
+
+        self._audio.play_popup()
+        dlg = QDialog(self)
+        dlg.setObjectName("hubWhatsNewDialog")
+        dlg.setWindowTitle(t("hub_whats_new_title", tag=info.tag))
+        dlg.setModal(True)
+        dlg.resize(560, 440)
+        dlg.setStyleSheet(
+            "QDialog { background: #0b1120; color: #f5f8ff; border: 1px solid rgba(245, 197, 66, 150); border-radius: 14px; }"
+            "QLabel { color: #d6e2f5; background: transparent; }"
+            "QTextBrowser { background: #0f172a; color: #e2e8f0; border: 1px solid rgba(255,255,255,26); "
+            "border-radius: 10px; padding: 12px; font-size: 12.5px; }"
+        )
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        ver_badge = QLabel(f"↑ {info.tag}")
+        ver_badge.setStyleSheet(
+            "background: rgba(245, 197, 66, 36); color: #fde68a; "
+            "border: 1px solid rgba(245, 197, 66, 180); border-radius: 9px; "
+            "padding: 3px 10px; font-size: 11.5px; font-weight: 800;"
+        )
+        hdr.addWidget(ver_badge)
+        sub_lbl = QLabel(t("hub_whats_new_sub", cur=f"v{info.current_version}", new=f"v{info.latest_version}"))
+        sub_lbl.setStyleSheet("color: #f8fafc; font-size: 13px; font-weight: 700;")
+        hdr.addWidget(sub_lbl, 1)
+        lay.addLayout(hdr)
+
+        if info.mirror == "Codeberg":
+            mir_lbl = QLabel(f"⚠ {t('hub_whats_new_mirror')}")
+            mir_lbl.setStyleSheet("color: #fcd34d; font-size: 11px; font-weight: 700;")
+            lay.addWidget(mir_lbl)
+
+        notes_browser = QTextBrowser(dlg)
+        notes_browser.setOpenExternalLinks(True)
+        cleaned = strip_support_from_notes(info.notes or "")
+        notes_browser.setMarkdown(cleaned if cleaned else t("hub_whats_new_empty"))
+        lay.addWidget(notes_browser, 1)
+
+        can_auto = (
+            info.update_kind != "manual_release"
+            and bool(info.asset_url)
+            and bool(info.sha256_url)
+            and bool(info.asset_name)
+        )
+        choice = ["later"]
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        open_btn = QPushButton(t("hub_update_open_rel"), dlg)
+        open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_btn.setStyleSheet(
+            "QPushButton { background: rgba(30, 41, 59, 220); color: #cbd5e1; border: 1px solid rgba(255,255,255,36); "
+            "border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(51, 65, 85, 240); color: #ffffff; }"
+        )
+        open_btn.clicked.connect(lambda: (choice.__setitem__(0, "open"), dlg.accept()))
+        btn_row.addWidget(open_btn)
+        btn_row.addStretch(1)
+
+        later_btn = QPushButton(t("hub_update_later"), dlg)
+        later_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        later_btn.setStyleSheet(
+            "QPushButton { background: rgba(30, 41, 59, 220); color: #cbd5e1; border: 1px solid rgba(255,255,255,36); "
+            "border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(51, 65, 85, 240); color: #ffffff; }"
+        )
+        later_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(later_btn)
+
+        if can_auto:
+            upd_btn = QPushButton(t("hub_update_now"), dlg)
+            upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            upd_btn.setStyleSheet(
+                "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #1d5cff, stop:1 #f5c542); "
+                "color: #070b14; border: none; border-radius: 9px; padding: 7px 18px; font-size: 12px; font-weight: 800; }"
+                "QPushButton:hover { border: 1px solid #ffffff; }"
+            )
+            upd_btn.clicked.connect(lambda: (choice.__setitem__(0, "update"), dlg.accept()))
+            btn_row.addWidget(upd_btn)
+
+        lay.addLayout(btn_row)
+        dlg.exec()
+        return choice[0]
+
+    def _start_hub_update(self, info: HubUpdateInfo) -> None:
+        if info.update_kind == "manual_release" or not info.asset_url or not info.sha256_url or not info.asset_name:
+            webbrowser.open(info.release_url)
+            return
+        self._version_btn.setEnabled(False)
+        self._version_btn.setText("Updating...")
+        worker = HubUpdateWorker(info, self)
+        worker.progress.connect(lambda pct, msg: self._status_label.setText(f"[{pct}%] {msg}"))
+        worker.finished_ok.connect(self._on_hub_update_finished)
+        worker.failed.connect(self._on_hub_update_failed)
+        self._active_worker = worker
+        worker.start()
+
     def _on_update_found(self, info: HubUpdateInfo | None) -> None:
+        self._refresh_mirror_badge()
         was_manual = self._manual_update_check
         self._manual_update_check = False
         if info is None:
@@ -3780,7 +4161,17 @@ class PS5RecompHubWindow(QMainWindow):
         self._update_info = info
         self._version_btn.setText(f"↑ Update v{info.latest_version}")
         self._version_btn.setStyleSheet(self._version_pill_css(available=True))
-        self._version_btn.setToolTip(f"Update available: v{info.latest_version} — click to update")
+        self._version_btn.setToolTip(f"Update available: v{info.latest_version} — click to see What's New & update")
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        seen_tag = str(load_prefs().get("seen_hub_update_tag") or "").strip()
+        if was_manual or seen_tag != info.tag:
+            save_prefs(seen_hub_update_tag=info.tag)
+            action = self._show_hub_update_dialog(info)
+            if action == "update":
+                self._start_hub_update(info)
+            elif action == "open":
+                webbrowser.open(info.release_url)
 
     def _on_version_btn_clicked(self) -> None:
         if self._active_worker is not None and self._active_worker.isRunning():
@@ -3797,17 +4188,14 @@ class PS5RecompHubWindow(QMainWindow):
                 self._update_check.found.connect(self._on_update_found)
                 self._update_check.start()
             return
-        if info.update_kind == "manual_release" or not info.asset_url or not info.sha256_url or not info.asset_name:
-            webbrowser.open(info.release_url)
+        if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("PS5_HUB_TEST_WHATS_NEW"):
+            self._start_hub_update(info)
             return
-        self._version_btn.setEnabled(False)
-        self._version_btn.setText("Updating...")
-        worker = HubUpdateWorker(info, self)
-        worker.progress.connect(lambda pct, msg: self._status_label.setText(f"[{pct}%] {msg}"))
-        worker.finished_ok.connect(self._on_hub_update_finished)
-        worker.failed.connect(self._on_hub_update_failed)
-        self._active_worker = worker
-        worker.start()
+        action = self._show_hub_update_dialog(info)
+        if action == "update":
+            self._start_hub_update(info)
+        elif action == "open":
+            webbrowser.open(info.release_url)
 
     def _on_hub_update_finished(self, info: HubUpdateInfo) -> None:
         self._status_label.setText(f"Updated to v{info.latest_version}. Restarting...")

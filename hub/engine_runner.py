@@ -21,7 +21,7 @@ from typing import Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from hub import DISTRO, MARKER, MARKER_PATH, SHARED_SDK_LINUX_DIR, WSL_USER, data_home, default_output_root, hub_root
+from hub import CODEBERG_BASE_URL, DISTRO, MARKER, MARKER_PATH, SHARED_SDK_LINUX_DIR, WSL_USER, data_home, default_output_root, hub_root
 from hub.artwork import source_cover_path, staged_artwork_dir
 from hub.catalog import (
     PortEntry,
@@ -733,7 +733,16 @@ class EngineBuildWorker(QThread):
             if port.repo:
                 self.progress.emit(3, f"[Engine] Checking latest release for {port.repo}...")
                 try:
-                    asset = resolve_latest_appimage(port.repo, timeout=6.0)
+                    asset = resolve_latest_appimage(
+                        port.repo,
+                        fallback_repo=(port.fallback_repo or None),
+                        timeout=6.0,
+                    )
+                    if asset.url.startswith(CODEBERG_BASE_URL):
+                        self.progress.emit(
+                            3,
+                            f"[Engine] GitHub unreachable — using Codeberg fallback mirror for {port.repo} ({asset.tag}).",
+                        )
                     if cached is not None and cached[0] != asset.tag:
                         self.progress.emit(
                             3,
@@ -753,7 +762,7 @@ class EngineBuildWorker(QThread):
                         appimage = cached[1]
                     else:
                         raise RuntimeError(
-                            f"Could not fetch latest .AppImage from github.com/{port.repo}: {net_exc}"
+                            f"Could not fetch latest .AppImage from GitHub or Codeberg for {port.repo}: {net_exc}"
                         ) from net_exc
             elif cached is not None:
                 appimage = cached[1]

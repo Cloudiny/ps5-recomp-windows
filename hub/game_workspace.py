@@ -45,7 +45,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hub import GITHUB_PROFILE_URL, SUPPORT_URL, data_home, default_output_root, hub_root, is_ephemeral_mount_path
+from hub import (
+    CODEBERG_PROFILE_URL,
+    GITHUB_PROFILE_URL,
+    SUPPORT_URL,
+    active_profile_url,
+    data_home,
+    default_output_root,
+    get_fallback_mirror,
+    hub_root,
+    is_ephemeral_mount_path,
+)
 from hub.artwork import (
     CoverFrameOptions,
     apply_port_cover,
@@ -301,6 +311,22 @@ class GameWorkspaceWidget(QWidget):
         footer_row = QHBoxLayout()
         footer_row.setContentsMargins(2, 0, 2, 0)
         footer_row.setSpacing(10)
+        self._ws_mirror_btn = QPushButton("", self)
+        self._ws_mirror_btn.setObjectName("workspaceFallbackMirrorBadge")
+        self._ws_mirror_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ws_mirror_btn.setStyleSheet(
+            "QPushButton {"
+            "  background: rgba(245, 158, 11, 34); color: #fde68a;"
+            "  border: 1px solid rgba(251, 191, 36, 170); border-radius: 10px;"
+            "  padding: 2px 10px; font-size: 11px; font-weight: 700;"
+            "}"
+            "QPushButton:hover {"
+            "  background: rgba(245, 158, 11, 64); color: #ffffff; border-color: #fbbf24;"
+            "}"
+        )
+        self._ws_mirror_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(CODEBERG_PROFILE_URL)))
+        self._ws_mirror_btn.setVisible(False)
+        footer_row.addWidget(self._ws_mirror_btn)
         footer_row.addStretch(1)
         self._ws_credit_lbl = QLabel("Developed by Cloudiny", self)
         self._ws_credit_lbl.setStyleSheet("color: #889ab8; font-size: 11.5px; font-weight: 600;")
@@ -312,7 +338,7 @@ class GameWorkspaceWidget(QWidget):
             "QPushButton { background: transparent; color: #f5c542; border: none; font-size: 11.5px; font-weight: 700; padding: 0; }"
             "QPushButton:hover { color: #ffe082; text-decoration: underline; }"
         )
-        self._ws_github_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GITHUB_PROFILE_URL)))
+        self._ws_github_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(active_profile_url())))
         footer_row.addWidget(self._ws_github_btn)
         self._ws_coffee_btn = QPushButton("Buy Me a Coffee ↗", self)
         self._ws_coffee_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -480,6 +506,11 @@ class GameWorkspaceWidget(QWidget):
         )
         self._version_chip_lbl.setVisible(False)
         lay.addWidget(self._version_chip_lbl)
+
+        self._origin_chip_lbl = QLabel("", bar)
+        self._origin_chip_lbl.setObjectName("workspaceOriginChip")
+        self._origin_chip_lbl.setVisible(False)
+        lay.addWidget(self._origin_chip_lbl)
 
         self._tab_bar = ConsoleTabBar(parent=bar)
         lay.addWidget(self._tab_bar, 1)
@@ -1203,6 +1234,7 @@ class GameWorkspaceWidget(QWidget):
 
         self._title_badge.setText(port.title_id)
         self._game_title_lbl.setText(port.name)
+        self._refresh_origin_chip()
         self._apply_port_theme(port)
 
         supports_mods = port_supports_mods(port, self._port_config)
@@ -2309,9 +2341,52 @@ class GameWorkspaceWidget(QWidget):
             i18n_t("contract_defaults_note", summary=" · ".join(parts))
         )
 
+    def _refresh_origin_chip(self) -> None:
+        if not hasattr(self, "_origin_chip_lbl"):
+            return
+        port = self._port
+        if port is None:
+            self._origin_chip_lbl.setVisible(False)
+            return
+        if port.is_community:
+            self._origin_chip_lbl.setText(f"◆ {i18n_t('origin_community', author=port.author)}")
+            self._origin_chip_lbl.setStyleSheet(
+                "background: rgba(20, 184, 166, 38); color: #5eead4; "
+                "border: 1px solid rgba(45, 212, 191, 165); border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 700;"
+            )
+        else:
+            self._origin_chip_lbl.setText(f"★ {i18n_t('origin_official')}")
+            self._origin_chip_lbl.setStyleSheet(
+                "background: rgba(245, 197, 66, 22); color: #fde68a; "
+                "border: 1px solid rgba(245, 197, 66, 115); border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 700;"
+            )
+        self._origin_chip_lbl.setVisible(True)
+
+    def refresh_mirror_badge(self) -> None:
+        """Show or hide the workspace Codeberg fallback indicator and update profile link."""
+        mirror = get_fallback_mirror()
+        if hasattr(self, "_ws_mirror_btn"):
+            if mirror:
+                self._ws_mirror_btn.setText(i18n_t("fallback_mirror_badge", mirror=mirror))
+                self._ws_mirror_btn.setToolTip(i18n_t("fallback_mirror_tip", mirror=mirror))
+                self._ws_mirror_btn.setVisible(True)
+            else:
+                self._ws_mirror_btn.setVisible(False)
+        if hasattr(self, "_ws_github_btn"):
+            if mirror:
+                self._ws_github_btn.setText(f"{mirror} ↗")
+                self._ws_github_btn.setToolTip(CODEBERG_PROFILE_URL)
+            else:
+                self._ws_github_btn.setText("GitHub ↗")
+                self._ws_github_btn.setToolTip(GITHUB_PROFILE_URL)
+
     def apply_language(self) -> None:
         """Apply active EN/ES language labels to primary workspace controls."""
         self._refresh_contract_defaults_label()
+        self._refresh_origin_chip()
+        self.refresh_mirror_badge()
         if hasattr(self, "_build_btn"):
             self._build_btn.setText(i18n_t("build_ps5"))
         if hasattr(self, "_deploy_btn"):

@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import os
+import re
 import ssl
+import threading
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 RUNTIME_ABI_VERSION = 2
 
 APP_NAME = "PS5RecompHub"
@@ -17,8 +19,16 @@ APP_TITLE = "PS5 Recomp Hub"
 GITHUB_OWNER = "Cloudiny"
 GITHUB_REPO = "Cloudiny/ps5-recomp-windows"
 GITHUB_PROFILE_URL = "https://github.com/Cloudiny"
+CODEBERG_BASE_URL = "https://codeberg.org"
+CODEBERG_API_BASE = "https://codeberg.org/api/v1"
+CODEBERG_PROFILE_URL = f"{CODEBERG_BASE_URL}/{GITHUB_OWNER}"
 SUPPORT_URL = "https://buymeacoffee.com/Cloudiny"
 CATALOG_URL = "https://cloudiny.github.io/data/ports.json"
+CATALOG_FALLBACK_URL = f"{CODEBERG_BASE_URL}/{GITHUB_OWNER}/{GITHUB_OWNER}.github.io/raw/branch/main/data/ports.json"
+COMMUNITY_CATALOG_URL = "https://cloudiny.github.io/data/community_ports.json"
+COMMUNITY_CATALOG_FALLBACK_URL = (
+    f"{CODEBERG_BASE_URL}/{GITHUB_OWNER}/{GITHUB_OWNER}.github.io/raw/branch/main/data/community_ports.json"
+)
 HUB_URL = "https://cloudiny.github.io"
 
 DISTRO = "PS5RecompHub-v2"
@@ -31,6 +41,7 @@ SDK_ARCHIVE = SDK_ARCHIVE_NAME
 SDK_ARCHIVE_SHA256 = "57f1c2a98b915eae28435387452bb91979a6b14847ffc9cc42a94903a4596081"
 SDK_DIGEST = SDK_ARCHIVE_SHA256
 SDK_SHARED_URL = "https://github.com/Cloudiny/ps5-kit/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst"
+SDK_SHARED_FALLBACK_URL = f"{CODEBERG_BASE_URL}/{GITHUB_OWNER}/ps5-kit/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst"
 SHARED_SDK_LINUX_DIR = f"/home/{WSL_USER}/.cache/ps5-kit-v1"
 
 HUB_ROOT = Path(__file__).resolve().parent.parent
@@ -128,3 +139,60 @@ def urlopen_tls(req: Any, *, timeout: float = 15.0) -> Any:
         return urllib.request.urlopen(req, timeout=timeout, context=ctx)
     except TypeError:
         return urllib.request.urlopen(req, timeout=timeout)
+
+
+_MIRROR_LOCK = threading.Lock()
+_FALLBACK_CHANNELS: dict[str, str] = {}
+_GH_RELEASE_DL_RE = re.compile(
+    r"^https?://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/(.+)$",
+    re.IGNORECASE,
+)
+
+
+def mark_mirror_source(channel: str, mirror: str | None) -> None:
+    """Track whether *channel* served data from primary GitHub (None) or a fallback mirror (e.g. 'Codeberg')."""
+    key = str(channel or "default").strip() or "default"
+    val = (mirror or "").strip() or None
+    with _MIRROR_LOCK:
+        if val is None:
+            _FALLBACK_CHANNELS.pop(key, None)
+        else:
+            _FALLBACK_CHANNELS[key] = val
+
+
+def get_fallback_mirror() -> str | None:
+    """Return active fallback mirror name (e.g. 'Codeberg') if any channel fell back, else None."""
+    with _MIRROR_LOCK:
+        for val in _FALLBACK_CHANNELS.values():
+            if val:
+                return val
+        return None
+
+
+def reset_fallback_mirror() -> None:
+    """Clear tracked fallback mirror channels (used on fresh retry or in tests)."""
+    with _MIRROR_LOCK:
+        _FALLBACK_CHANNELS.clear()
+
+
+def codeberg_release_asset_url(url: str | None) -> str | None:
+    """Rewrite a GitHub release asset URL to its equivalent Codeberg mirror URL, or return None."""
+    if not url:
+        return None
+    m = _GH_RELEASE_DL_RE.match(url.strip())
+    if not m:
+        return None
+    repo, tag, filename = m.group(1), m.group(2), m.group(3)
+    return f"{CODEBERG_BASE_URL}/{repo}/releases/download/{tag}/{filename}"
+
+
+def active_repo_url(repo: str) -> str:
+    """Return the browser URL for *repo* using Codeberg if fallback is active, else GitHub."""
+    clean = (repo or "").strip().strip("/")
+    base = CODEBERG_BASE_URL if get_fallback_mirror() == "Codeberg" else "https://github.com"
+    return f"{base}/{clean}"
+
+
+def active_profile_url() -> str:
+    """Return the active Cloudiny profile URL (Codeberg when fallback is active, else GitHub)."""
+    return CODEBERG_PROFILE_URL if get_fallback_mirror() == "Codeberg" else GITHUB_PROFILE_URL

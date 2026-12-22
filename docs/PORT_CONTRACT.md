@@ -135,7 +135,40 @@ The Hub synchronizes its official catalog from `https://cloudiny.github.io/data/
 
 ---
 
-## 6. Local Development Override (`local_ports.json`)
+## 6. Community Ports (`community_ports.json`) & Strict Anti-DMCA PR Policy
+
+Third-party maintainers can register open-source headless PS5 ports in `PS5RecompHub` and on `cloudiny.github.io` by opening a Pull Request modifying **only** `data/community_ports.json` in `Cloudiny/Cloudiny.github.io`.
+
+### Mandatory Submission Requirements
+1. **PR Scope:** External PRs may modify `data/community_ports.json` only (never `data/ports.json`, HTML/JS, or workflows).
+2. **Zero Copyrighted Assets or Keys:** Repository trees, release notes, and release assets must contain zero `.nsp`/`.xci`/`.nsz`/`.xcz`/`.nup`/`.nca`, `exefs/`/`romfs/`, `prod.keys`/`title.keys`, `eboot.bin`/`ent_table.bin`/`.ffpkg`, or precompiled `.spv`/`shader-cache.pack` binaries.
+3. **OSI Open-Source License:** Repository must be public and include an OSI-approved license (`GPL-3.0`, `MIT`, `BSD`, `Apache-2.0`, etc.).
+4. **Headless Release Contract:** `"has_gui": false`, all 5 mandatory graphics/HUD defaults, unique `id`/`title_id`/`repo`/`data_slug`, and a GitHub `/releases/latest` containing both `*-linux-x64.AppImage` and a valid matching `.AppImage.sha256` sidecar.
+5. **Attribution & User Notice:** Community ports display a distinct **`Community · by @author`** badge in both `PS5RecompHub` and the web catalog, and require a one-time third-party disclaimer acknowledgement before opening.
+
+### Additional Community Fields
+| Field | Required | Example | Description |
+|---|---|---|---|
+| `author` | Yes | `"YourHandle"` | Maintainer handle shown in `Community · by @author` (cannot spoof `Cloudiny`) |
+| `author_url` | Optional | `"https://github.com/YourHandle"` | GitHub or Codeberg profile URL |
+| `fallback_repo` | Optional | `"YourHandle/example-ps5-recomp"` | Optional Codeberg fallback mirror `owner/repo` |
+
+---
+
+### Bundled Hub Runtime Stack & New-Dependency Policy
+
+`PS5RecompHub` provides a standard shared build environment on Windows (`PS5RecompHub-v2` Ubuntu 24.04 WSL2 distro) and Linux:
+- **Compilers & Build:** `clang-20` / `lld-20`, `gcc-13` / `g++-13`, `make`, `ninja-build`, `pkg-config`, shared `ps5-kit-v1` (`x86_64-sie-ps5`).
+- **Shaders & Headers:** `glslang-tools`, `libvulkan-dev`, plus auto-provisioned `libopus-dev`, `glslang-dev`, `libshaderc-dev`, `libvulkan-memory-allocator-dev` (`/usr/include/vma/vk_mem_alloc.h`).
+- **Packaging & Archives:** `.NET 10.0` (`dotnet-sdk-10.0` / `dotnet-runtime-10.0` for `UFS2Tool.dll`), `zstd`, `tar`, `git`, `curl`, plus auto-provisioned `p7zip-full` (`7z`).
+- **Python `3.12` (WSL2):** `capstone`, `lz4`, `numpy`, `Pillow`, `cryptography`, `packaging`, `pytest`.
+- **Host GUI (Windows embedded):** Python `3.14.10`, `PyQt6` `6.12.1`, `Pillow` `13.0.0`, Mozilla CA bundle (`cacert.pem`).
+
+> **Mandatory Notification Rule:** Port engines must stay within this bundled stack (or ship self-contained x64 binaries inside their own `.AppImage`). If a port requires **any new system package, library, header, or Python dependency** not listed above, the maintainer **MUST notify the Hub maintainers first** (open an issue on `Cloudiny/ps5-recomp-windows`) before releasing or submitting a Community Port PR so the shared runtime and Linux prerequisites can be updated cleanly.
+
+---
+
+## 7. Local Development Override (`local_ports.json`)
 
 For testing an unreleased or locally modified port engine without publishing a GitHub release, place a JSON array at:
 

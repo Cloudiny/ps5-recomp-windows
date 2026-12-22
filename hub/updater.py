@@ -20,7 +20,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from hub import APP_NAME, GITHUB_REPO, RUNTIME_ABI_VERSION, __version__, hub_root, urlopen_tls
+from hub import (
+    APP_NAME,
+    CODEBERG_API_BASE,
+    CODEBERG_BASE_URL,
+    GITHUB_REPO,
+    RUNTIME_ABI_VERSION,
+    __version__,
+    codeberg_release_asset_url,
+    hub_root,
+    mark_mirror_source,
+    urlopen_tls,
+)
 
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
 
@@ -55,6 +66,7 @@ class HubUpdateInfo:
     sha256_url: str | None = None
     size: int = 0
     notes: str = ""
+    mirror: str | None = None
 
 
 def parse_semver(version: str) -> tuple[int, int, int, tuple[int | str, ...]]:
@@ -220,11 +232,33 @@ def check_for_hub_update(
     appimage_path: str | Path | None = None,
     hub_install_root: Path | None = None,
     api_base: str = "https://api.github.com",
+    fallback_api_base: str | None = None,
     timeout: float = 10.0,
 ) -> HubUpdateInfo | None:
-    """Query GitHub Releases for a newer Hub version and select the safe update strategy."""
-    url = f"{api_base.rstrip('/')}/repos/{repo}/releases/latest"
-    data = _http_get_json(url, timeout=timeout)
+    """Query GitHub Releases (with automatic Codeberg fallback) for a newer Hub version."""
+    primary_base = api_base.rstrip("/")
+    url = f"{primary_base}/repos/{repo}/releases/latest"
+    mirror_used: str | None = None
+    effective_fallback = (
+        fallback_api_base.rstrip("/")
+        if fallback_api_base
+        else (CODEBERG_API_BASE if primary_base == "https://api.github.com" else None)
+    )
+    try:
+        data = _http_get_json(url, timeout=timeout)
+        if primary_base == "https://api.github.com":
+            mark_mirror_source("hub_update", None)
+    except Exception as primary_exc:
+        if not effective_fallback:
+            raise
+        cb_url = f"{effective_fallback}/repos/{repo}/releases/latest"
+        try:
+            data = _http_get_json(cb_url, timeout=timeout)
+            mirror_used = "Codeberg"
+            mark_mirror_source("hub_update", "Codeberg")
+            url = cb_url
+        except Exception:
+            raise primary_exc
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object from {url}, got {type(data).__name__}")
     tag = str(data.get("tag_name", "")).strip()
@@ -235,7 +269,8 @@ def check_for_hub_update(
     latest_version = f"{maj}.{min_v}.{pat}" + (
         f"-{'.'.join(str(x) for x in pre)}" if pre else ""
     )
-    fallback_release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+    release_host = CODEBERG_BASE_URL if mirror_used == "Codeberg" else "https://github.com"
+    fallback_release_url = f"{release_host}/{repo}/releases/tag/{tag}"
     raw_release_url = str(data.get("html_url") or "").strip()
     try:
         release_url = (
@@ -294,20 +329,11 @@ def check_for_hub_update(
         sha256_url=sha256_url,
         size=size,
         notes=body,
+        mirror=mirror_used,
     )
 
 
-def download_verified_asset(
-    asset_url: str,
-    sha256_url: str,
-    dest: Path,
-    *,
-    progress_cb: ProgressCb | None = None,
-    timeout: float = 60.0,
-) -> Path:
-    """Download *asset_url* to *dest* via a `.part` temp file and verify its `.sha256`."""
-    _validate_http_url(asset_url)
-    _validate_http_url(sha256_url)
+def _fetch_verified_sha256_text(sha256_url: str, *, timeout: float) -> str:
     sha_req = urllib.request.Request(sha256_url, headers={"User-Agent": USER_AGENT})
     with urlopen_tls(sha_req, timeout=min(timeout, 20.0)) as resp:
         raw_bytes = resp.read(4096)
@@ -318,37 +344,89 @@ def download_verified_asset(
     expected_sha = raw_sha.split()[0].lower() if raw_sha else ""
     if len(expected_sha) != 64 or not all(c in "0123456789abcdef" for c in expected_sha):
         raise RuntimeError(f"Invalid SHA-256 digest payload from {sha256_url}")
+    return expected_sha
+
+
+def download_verified_asset(
+    asset_url: str,
+    sha256_url: str,
+    dest: Path,
+    *,
+    progress_cb: ProgressCb | None = None,
+    timeout: float = 60.0,
+    fallback_asset_url: str | None = None,
+    fallback_sha256_url: str | None = None,
+) -> Path:
+    """Download *asset_url* to *dest* via a `.part` temp file and verify its `.sha256` (with Codeberg fallback)."""
+    _validate_http_url(asset_url)
+    _validate_http_url(sha256_url)
+
+    fb_asset = fallback_asset_url or codeberg_release_asset_url(asset_url)
+    fb_sha = fallback_sha256_url or codeberg_release_asset_url(sha256_url)
+    if fb_asset:
+        _validate_http_url(fb_asset)
+    if fb_sha:
+        _validate_http_url(fb_sha)
+
+    try:
+        expected_sha = _fetch_verified_sha256_text(sha256_url, timeout=timeout)
+    except RuntimeError:
+        raise
+    except Exception:
+        if not fb_sha or fb_sha == sha256_url:
+            raise
+        expected_sha = _fetch_verified_sha256_text(fb_sha, timeout=timeout)
+        mark_mirror_source("hub_update", "Codeberg")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    part.unlink(missing_ok=True)
+    candidate_urls = [asset_url]
+    if fb_asset and fb_asset not in candidate_urls:
+        candidate_urls.append(fb_asset)
 
-    req = urllib.request.Request(asset_url, headers={"User-Agent": USER_AGENT})
-    hasher = hashlib.sha256()
-    downloaded = 0
-    try:
-        with urlopen_tls(req, timeout=timeout) as resp, part.open("wb") as out:
-            cl = resp.headers.get("Content-Length")
-            total = int(cl) if cl and cl.isdigit() else 0
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                hasher.update(chunk)
-                downloaded += len(chunk)
-                if progress_cb and total > 0:
-                    pct = min(98, int(downloaded * 98 / total))
-                    progress_cb(pct, f"Downloading {dest.name} ({pct}%)...")
-        got_sha = hasher.hexdigest()
-        if got_sha != expected_sha:
-            raise RuntimeError(
-                f"SHA-256 mismatch for {dest.name}: expected {expected_sha[:12]}..., got {got_sha[:12]}..."
-            )
-        os.replace(part, dest)
-    except Exception:
+    last_exc: Exception | None = None
+    for idx, dl_url in enumerate(candidate_urls):
+        using_cb = idx > 0 or dl_url.startswith(CODEBERG_BASE_URL)
         part.unlink(missing_ok=True)
-        raise
+        req = urllib.request.Request(dl_url, headers={"User-Agent": USER_AGENT})
+        hasher = hashlib.sha256()
+        downloaded = 0
+        try:
+            with urlopen_tls(req, timeout=timeout) as resp, part.open("wb") as out:
+                cl = resp.headers.get("Content-Length")
+                total = int(cl) if cl and cl.isdigit() else 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb and total > 0:
+                        pct = min(98, int(downloaded * 98 / total))
+                        suffix = " [Codeberg]" if using_cb else ""
+                        progress_cb(pct, f"Downloading {dest.name}{suffix} ({pct}%)...")
+            got_sha = hasher.hexdigest()
+            if got_sha != expected_sha:
+                part.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {dest.name}: expected {expected_sha[:12]}..., got {got_sha[:12]}..."
+                )
+            os.replace(part, dest)
+            if using_cb:
+                mark_mirror_source("hub_update", "Codeberg")
+            last_exc = None
+            break
+        except RuntimeError:
+            part.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            last_exc = exc
+            continue
+
+    if last_exc is not None:
+        raise last_exc
 
     if progress_cb:
         progress_cb(100, f"Verified {dest.name}")

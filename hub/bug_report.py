@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from hub import GITHUB_REPO, __version__, data_home
+from hub import CODEBERG_BASE_URL, GITHUB_REPO, __version__, data_home, get_fallback_mirror
 from hub.catalog import PortEntry
 from hub.ps5_ftp import PS5ConnectionConfig, RemoteLogFile, pull_ps5_logs
 
@@ -192,7 +192,8 @@ def build_github_issue_url(
     ]
     if labels:
         params.append(("labels", ",".join(labels)))
-    return f"https://github.com/{target_repo}/issues/new?{urllib.parse.urlencode(params)}"
+    base = CODEBERG_BASE_URL if get_fallback_mirror() == "Codeberg" else "https://github.com"
+    return f"{base}/{target_repo}/issues/new?{urllib.parse.urlencode(params)}"
 
 
 def create_bug_report_bundle(

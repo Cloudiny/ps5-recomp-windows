@@ -17,7 +17,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from hub import APP_NAME, CATALOG_URL, GITHUB_OWNER, HUB_ROOT, __version__, config_home, data_home, urlopen_tls
+from hub import (
+    APP_NAME,
+    CATALOG_FALLBACK_URL,
+    CATALOG_URL,
+    CODEBERG_API_BASE,
+    CODEBERG_BASE_URL,
+    COMMUNITY_CATALOG_FALLBACK_URL,
+    COMMUNITY_CATALOG_URL,
+    GITHUB_OWNER,
+    HUB_ROOT,
+    __version__,
+    codeberg_release_asset_url,
+    config_home,
+    data_home,
+    mark_mirror_source,
+    urlopen_tls,
+)
 
 FALLBACK_CATALOG_PATH = HUB_ROOT / "hub" / "data" / "ports_fallback.json"
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Cloudiny/ps5-recomp-windows)"
@@ -57,6 +73,14 @@ class PortEntry:
     has_gui: bool | None = None
     local_appimage: str = ""
     local_project_root: str = ""
+    tier: str = "official"
+    author: str = GITHUB_OWNER
+    author_url: str = ""
+    fallback_repo: str = ""
+
+    @property
+    def is_community(self) -> bool:
+        return self.tier == "community"
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> PortEntry:
@@ -117,6 +141,12 @@ class PortEntry:
             has_gui: bool | None = False
         else:
             has_gui = None if raw_gui is None else bool(raw_gui)
+        raw_tier = str(raw.get("tier") or "").strip().lower()
+        tier = "community" if raw_tier == "community" else "official"
+        raw_author = str(raw.get("author") or "").strip().lstrip("@")
+        author = raw_author or (GITHUB_OWNER if tier == "official" else "Community")
+        author_url = str(raw.get("author_url") or "").strip()
+        fallback_repo = str(raw.get("fallback_repo") or "").strip()
         return cls(
             id=port_id,
             title_id=str(raw.get("title_id", "")).strip(),
@@ -149,6 +179,10 @@ class PortEntry:
             has_gui=has_gui,
             local_appimage=str(raw.get("local_appimage") or "").strip(),
             local_project_root=str(raw.get("local_project_root") or "").strip(),
+            tier=tier,
+            author=author,
+            author_url=author_url,
+            fallback_repo=fallback_repo,
         )
 
 
@@ -597,7 +631,7 @@ def cached_repo_stars() -> dict[str, int]:
 
 
 def fetch_repo_stars(owner: str = GITHUB_OWNER, *, timeout: float = 6.0) -> dict[str, int]:
-    """Fetch public repository star counts for *owner*, falling back to cached values on error."""
+    """Fetch public repository star counts for *owner* (GitHub primary -> Codeberg fallback -> cache)."""
     safe_owner = urllib.parse.quote(owner, safe="")
     url = f"https://api.github.com/users/{safe_owner}/repos?per_page=100"
     try:
@@ -608,12 +642,32 @@ def fetch_repo_stars(owner: str = GITHUB_OWNER, *, timeout: float = 6.0) -> dict
         for r in raw:
             if isinstance(r, dict) and r.get("full_name"):
                 stars[str(r["full_name"]).lower()] = int(r.get("stargazers_count") or 0)
+        mark_mirror_source("stars", None)
         if stars:
             save_prefs(repo_stars=stars)
             return stars
         return cached_repo_stars()
     except Exception:
-        return cached_repo_stars()
+        pass
+
+    # Fallback: query Codeberg mirror API so star probe detects Codeberg fallback cleanly.
+    cb_url = f"{CODEBERG_API_BASE}/users/{safe_owner}/repos?limit=50"
+    cached = cached_repo_stars()
+    try:
+        raw_cb = _http_get_json(cb_url, timeout=timeout)
+        if isinstance(raw_cb, list):
+            mark_mirror_source("stars", "Codeberg")
+            merged = dict(cached)
+            for r in raw_cb:
+                if isinstance(r, dict) and r.get("full_name"):
+                    key = str(r["full_name"]).lower()
+                    cb_count = int(r.get("stars_count") or 0)
+                    # Preserve higher cached GitHub count if mirror count is lower/zero.
+                    merged[key] = max(merged.get(key, 0), cb_count)
+            return merged
+    except Exception:
+        pass
+    return cached
 
 
 def youtube_thumb_cache_dir() -> Path:
@@ -701,46 +755,156 @@ def _merge_local_ports(base: list[PortEntry], local_entries: list[PortEntry]) ->
     return merged
 
 
+def _merge_community_ports(
+    official: list[PortEntry], community: list[PortEntry]
+) -> list[PortEntry]:
+    """Append verified community ports without ever allowing collision/override of official ports."""
+    if not community:
+        return list(official)
+    off_ids = {e.id.lower() for e in official if e.id}
+    off_tids = {e.title_id.upper() for e in official if e.title_id}
+    off_repos = {e.repo.lower() for e in official if e.repo}
+    seen_ids: set[str] = set()
+    seen_tids: set[str] = set()
+    merged = list(official)
+    for item in community:
+        pid = item.id.lower()
+        tid = item.title_id.upper()
+        repo = (item.repo or "").lower()
+        if not pid or pid in off_ids or pid in seen_ids:
+            continue
+        if tid and (tid in off_tids or tid in seen_tids):
+            continue
+        if repo and repo in off_repos:
+            continue
+        item.tier = "community"
+        if not item.author or item.author.lower() == GITHUB_OWNER.lower():
+            item.author = (item.repo.split("/", 1)[0] if item.repo and "/" in item.repo else "Community")
+        seen_ids.add(pid)
+        if tid:
+            seen_tids.add(tid)
+        merged.append(item)
+    return merged
+
+
+def is_community_port_acknowledged(port_id: str) -> bool:
+    """Return True if the user already acknowledged the third-party notice for *port_id*."""
+    raw = load_prefs().get("acknowledged_community_ports", [])
+    if not isinstance(raw, list):
+        return False
+    return str(port_id or "").strip().lower() in {str(x).strip().lower() for x in raw}
+
+
+def acknowledge_community_port(port_id: str) -> None:
+    """Persist user acknowledgement of the third-party disclaimer for *port_id*."""
+    key = str(port_id or "").strip().lower()
+    if not key:
+        return
+    raw = load_prefs().get("acknowledged_community_ports", [])
+    acked = {str(x).strip().lower() for x in raw} if isinstance(raw, list) else set()
+    acked.add(key)
+    save_prefs(acknowledged_community_ports=sorted(acked))
+
+
+def _load_community_entries(*, timeout: float = 6.0, skip_primary: bool = False) -> list[PortEntry]:
+    raw_list: Any = None
+    if not skip_primary:
+        try:
+            cand = _http_get_json(COMMUNITY_CATALOG_URL, timeout=timeout)
+            if isinstance(cand, list):
+                raw_list = cand
+                mark_mirror_source("community_catalog", None)
+        except Exception:
+            pass
+    if raw_list is None:
+        try:
+            cand_cb = _http_get_json(COMMUNITY_CATALOG_FALLBACK_URL, timeout=timeout)
+            if isinstance(cand_cb, list):
+                raw_list = cand_cb
+                mark_mirror_source("community_catalog", "Codeberg")
+        except Exception:
+            pass
+    if not isinstance(raw_list, list):
+        return []
+    out: list[PortEntry] = []
+    for item in raw_list:
+        if isinstance(item, dict) and str(item.get("id", "")).strip():
+            d = dict(item)
+            d["tier"] = "community"
+            out.append(PortEntry.from_dict(d))
+    return out
+
+
 def load_catalog(*, prefer_live: bool = True, timeout: float = 6.0) -> tuple[list[PortEntry], bool]:
-    """Load catalog entries from cloudiny.github.io (falling back to bundled offline JSON)
+    """Load official & community catalog entries (GitHub primary -> Codeberg fallback -> bundled JSON)
     and overlay any private developer ports from ``local_ports.json``.
 
     Returns ``(entries, is_live)``.
     """
     entries: list[PortEntry] = []
     is_live = False
+    used_cb = False
     if prefer_live:
         try:
             raw = _http_get_json(CATALOG_URL, timeout=timeout)
             if isinstance(raw, list) and raw:
-                entries = [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)]
+                entries = [
+                    PortEntry.from_dict({**item, "tier": "official", "author": GITHUB_OWNER})
+                    for item in raw
+                    if isinstance(item, dict)
+                ]
                 is_live = True
+                mark_mirror_source("catalog", None)
         except Exception:
             pass
+        if not entries:
+            try:
+                raw_cb = _http_get_json(CATALOG_FALLBACK_URL, timeout=timeout)
+                if isinstance(raw_cb, list) and raw_cb:
+                    entries = [
+                        PortEntry.from_dict({**item, "tier": "official", "author": GITHUB_OWNER})
+                        for item in raw_cb
+                        if isinstance(item, dict)
+                    ]
+                    is_live = True
+                    used_cb = True
+                    mark_mirror_source("catalog", "Codeberg")
+            except Exception:
+                pass
     if not entries and FALLBACK_CATALOG_PATH.is_file():
         raw = json.loads(FALLBACK_CATALOG_PATH.read_text(encoding="utf-8"))
         if isinstance(raw, list):
-            entries = [PortEntry.from_dict(item) for item in raw if isinstance(item, dict)]
+            entries = [
+                PortEntry.from_dict({**item, "tier": "official", "author": GITHUB_OWNER})
+                for item in raw
+                if isinstance(item, dict)
+            ]
+    if prefer_live:
+        community = _load_community_entries(timeout=timeout, skip_primary=used_cb)
+        entries = _merge_community_ports(entries, community)
     return _merge_local_ports(entries, load_local_ports()), is_live
 
 
-def filter_ports(entries: list[PortEntry], query: str) -> list[PortEntry]:
-    """Case-insensitive filter matching Title ID, game name, series, or slug."""
+def filter_ports(entries: list[PortEntry], query: str, *, tier: str = "all") -> list[PortEntry]:
+    """Case-insensitive filter matching Title ID, game name, series, author, or slug + tier ('all'|'official'|'community')."""
+    t_norm = (tier or "all").strip().lower()
     q = query.strip().lower()
-    if not q:
-        return list(entries)
     out: list[PortEntry] = []
     for e in entries:
-        hay = f"{e.title_id} {e.name} {e.series} {e.id}".lower()
+        if t_norm == "official" and e.is_community:
+            continue
+        if t_norm == "community" and not e.is_community:
+            continue
+        if not q:
+            out.append(e)
+            continue
+        hay = f"{e.title_id} {e.name} {e.series} {e.id} {e.author}".lower()
         if q in hay:
             out.append(e)
     return out
 
 
-def resolve_latest_appimage(repo: str, *, timeout: float = 10.0) -> ReleaseAsset:
-    """Resolve the latest Linux x64 `.AppImage` asset (and optional `.sha256`) from GitHub Releases."""
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    data = _http_get_json(url, timeout=timeout)
+def _parse_release_appimage(data: dict[str, Any], repo_url: str) -> ReleaseAsset:
     tag = str(data.get("tag_name", "")).strip() or "latest"
     assets = data.get("assets", [])
     appimage_asset: dict[str, Any] | None = None
@@ -751,7 +915,7 @@ def resolve_latest_appimage(repo: str, *, timeout: float = 10.0) -> ReleaseAsset
             break
     if appimage_asset is None:
         raise FileNotFoundError(
-            f"No Linux .AppImage asset found in latest release ({tag}) of https://github.com/{repo}"
+            f"No Linux .AppImage asset found in latest release ({tag}) of {repo_url}"
         )
     name = str(appimage_asset["name"])
     sha_name = f"{name}.sha256"
@@ -769,12 +933,49 @@ def resolve_latest_appimage(repo: str, *, timeout: float = 10.0) -> ReleaseAsset
     )
 
 
+def resolve_latest_appimage(
+    repo: str, *, fallback_repo: str | None = None, timeout: float = 10.0
+) -> ReleaseAsset:
+    """Resolve the latest Linux x64 `.AppImage` asset (and optional `.sha256`), with Codeberg fallback."""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    try:
+        data = _http_get_json(url, timeout=timeout)
+        asset = _parse_release_appimage(data, f"https://github.com/{repo}")
+        mark_mirror_source(f"release:{repo}", None)
+        return asset
+    except FileNotFoundError:
+        raise
+    except Exception as primary_exc:
+        owner = repo.split("/", 1)[0].lower() if "/" in repo else ""
+        cb_target = (fallback_repo or "").strip() or (repo if owner == GITHUB_OWNER.lower() else "")
+        if not cb_target:
+            raise primary_exc
+        cb_url = f"{CODEBERG_API_BASE}/repos/{cb_target}/releases/latest"
+        try:
+            cb_data = _http_get_json(cb_url, timeout=timeout)
+            asset = _parse_release_appimage(cb_data, f"{CODEBERG_BASE_URL}/{cb_target}")
+            mark_mirror_source(f"release:{repo}", "Codeberg")
+            return asset
+        except Exception:
+            raise primary_exc
+
+
 def file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fp:
         for chunk in iter(lambda: fp.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _fetch_sha256_hex(url: str, *, timeout: float = 15.0) -> str | None:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urlopen_tls(req, timeout=timeout) as r:
+        raw_sha = r.read().decode("ascii", errors="ignore").strip()
+        tok = raw_sha.split()[0].lower() if raw_sha else ""
+        if len(tok) == 64 and all(c in "0123456789abcdef" for c in tok):
+            return tok
+    return None
 
 
 def download_appimage(
@@ -784,22 +985,26 @@ def download_appimage(
     progress_cb: Callable[[int, str], None] | None = None,
     dest_dir: Path | None = None,
 ) -> Path:
-    """Download a port's Linux `.AppImage` with SHA-256 verification and atomic publish."""
+    """Download a port's Linux `.AppImage` with SHA-256 verification, Codeberg fallback, and atomic publish."""
     target_dir = dest_dir or (appimage_cache_dir() / port_id)
     target_dir.mkdir(parents=True, exist_ok=True)
     dest = target_dir / asset.name
 
     expected_sha: str | None = None
     if asset.sha256_url:
-        try:
-            req = urllib.request.Request(asset.sha256_url, headers={"User-Agent": USER_AGENT})
-            with urlopen_tls(req, timeout=15) as r:
-                raw_sha = r.read().decode("ascii", errors="ignore").strip()
-                tok = raw_sha.split()[0].lower() if raw_sha else ""
-                if len(tok) == 64:
-                    expected_sha = tok
-        except Exception:
-            expected_sha = None
+        sha_urls = [asset.sha256_url]
+        fb_sha = codeberg_release_asset_url(asset.sha256_url)
+        if fb_sha and fb_sha not in sha_urls:
+            sha_urls.append(fb_sha)
+        for idx, sha_u in enumerate(sha_urls):
+            try:
+                expected_sha = _fetch_sha256_hex(sha_u, timeout=15.0)
+                if expected_sha is not None:
+                    if idx > 0 or sha_u.startswith(CODEBERG_BASE_URL):
+                        mark_mirror_source(f"download:{port_id}", "Codeberg")
+                    break
+            except Exception:
+                continue
 
     if dest.is_file() and (expected_sha is None or file_sha256(dest) == expected_sha):
         if progress_cb:
@@ -807,27 +1012,54 @@ def download_appimage(
         record_cached_appimage(port_id, asset.tag, dest)
         return dest
 
+    candidate_urls = [asset.url]
+    fb_url = codeberg_release_asset_url(asset.url)
+    if fb_url and fb_url not in candidate_urls:
+        candidate_urls.append(fb_url)
+
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(asset.url, headers={"User-Agent": USER_AGENT})
-    downloaded = 0
-    total = asset.size
-    with urlopen_tls(req, timeout=60) as resp, tmp.open("wb") as out:
-        if total <= 0:
-            cl = resp.headers.get("Content-Length")
-            if cl and cl.isdigit():
-                total = int(cl)
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            downloaded += len(chunk)
-            if progress_cb and total > 0:
-                pct = min(98, int(downloaded * 98 / total))
-                progress_cb(
-                    pct,
-                    f"Downloading {asset.name} ({downloaded / (1024**2):.1f}/{total / (1024**2):.1f} MB)...",
-                )
+    last_exc: Exception | None = None
+    for idx, dl_url in enumerate(candidate_urls):
+        using_cb = idx > 0 or dl_url.startswith(CODEBERG_BASE_URL)
+        if idx > 0 and progress_cb:
+            progress_cb(5, f"[mirror] GitHub unreachable — downloading {asset.name} from Codeberg fallback...")
+        tmp.unlink(missing_ok=True)
+        try:
+            req = urllib.request.Request(dl_url, headers={"User-Agent": USER_AGENT})
+            downloaded = 0
+            total = asset.size
+            with urlopen_tls(req, timeout=60) as resp, tmp.open("wb") as out:
+                if total <= 0:
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        total = int(cl)
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb and total > 0:
+                        pct = min(98, int(downloaded * 98 / total))
+                        suffix = " [Codeberg]" if using_cb else ""
+                        progress_cb(
+                            pct,
+                            f"Downloading {asset.name}{suffix} ({downloaded / (1024**2):.1f}/{total / (1024**2):.1f} MB)...",
+                        )
+            if using_cb:
+                mark_mirror_source(f"download:{port_id}", "Codeberg")
+            else:
+                mark_mirror_source(f"download:{port_id}", None)
+            last_exc = None
+            break
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            last_exc = exc
+            continue
+
+    if last_exc is not None:
+        raise last_exc
+
     if expected_sha is not None:
         got = file_sha256(tmp)
         if got != expected_sha:

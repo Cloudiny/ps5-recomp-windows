@@ -6,7 +6,7 @@
 
 `PS5RecompHub` is a single desktop application for **Windows 10/11** and **Linux** that auto-syncs with **[cloudiny.github.io](https://cloudiny.github.io)**, downloads each port's lightweight `~15–26 MB` Linux `.AppImage` engine, builds PS5 packages from your **already-decrypted game dump**, and deploys/updates directly to your PS5 over FTP — all from one unified interface.
 
-> Developed by **Cloudiny** · GitHub: **https://github.com/Cloudiny** · Shared SDK: **https://github.com/Cloudiny/ps5-kit**
+> Developed by **Cloudiny** · GitHub: **https://github.com/Cloudiny** · Fallback Mirror: **https://codeberg.org/Cloudiny** · Web Mirror: **https://cloudiny.codeberg.page** · Shared SDK: **https://github.com/Cloudiny/ps5-kit**
 
 ---
 
@@ -19,7 +19,13 @@
 
 ---
 
-## What's New & Full Feature Set (`v0.4.2`)
+## What's New & Full Feature Set (`v0.4.3`)
+
+### Automatic Codeberg Fallback, Community Ports & Polished Minimalist Bar
+- **Automatic GitHub → Codeberg Fallback Mirror:** If GitHub is ever unreachable, `PS5RecompHub` transparently fails over to the official **Codeberg** mirror (`codeberg.org/Cloudiny`) for the port catalog (`ports.json` + `community_ports.json`), port update checks, `.AppImage` + `.sha256` downloads, shared `ps5-kit-v1.tar.zst`, and Hub self-updates — displaying a clear amber **`⚠ Using Fallback Repositories (Codeberg)`** pill while keeping strict SHA-256 verification active.
+- **Community Ports Support (`All` · `Official` · `Community`):** Centered filter pills in the top bar let you browse official Cloudiny ports and community-maintained ports (`data/community_ports.json`). Every card, showcase strip, and workspace clearly shows **`★ Official · by Cloudiny`** vs **`◆ Community · by @author`**, and opening a third-party Community Port for the first time shows a one-time disclaimer notice.
+- **Hub Update "What's New" Changelog Popup:** Whenever a new `PS5RecompHub` release is available, a styled in-app **What's New** dialog displays the Markdown release notes (with **`Update Now`**, **`Open Release ↗`**, and **`Later`**) — matching the port release experience.
+- **Minimalist Green Status Indicators:** Compact **`● Kit`** and **`● PS5`** pills keep the top bar clean while showing full runtime/IP/SSD details in tooltips and click dialogs.
 
 ### Frameless Console UI, 5-Card 3D Carousel & Responsive Grid View
 - **Frameless Fullscreen by Default:** Launches in clean fullscreen (`F11` to toggle, with built-in Minimize / Fullscreen / Close controls and native header dragging across Windows 11, X11, and KDE/GNOME Wayland).
@@ -87,8 +93,8 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
    ```
    *(Reboot if Windows prompts.)*
 2. **Already on `v0.2.x` / `v0.3.x`?** Just open `PS5RecompHub.exe` and click the top-left **`↑ Update`** badge — it applies the tiny `~400 KB` core update automatically while keeping your `PS5RecompHub-v2` engine and caches intact.
-3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.2-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) and double-click **`PS5RecompHub.exe`**.
-4. Configure your PS5 IP/port/SSD via the top-right **`PS5`** badge, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
+3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.3-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)) and double-click **`PS5RecompHub.exe`**.
+4. Configure your PS5 IP/port/SSD via the top-right **`● PS5`** pill, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
 
 ### Linux (x86_64)
 1. Install the host prerequisites for your distro (the lightweight `~1.3 MB` AppImage uses your system Python 3 + PyQt6 + Pillow, plus native build tools for compiling ports):
@@ -105,14 +111,33 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
      sudo dnf install -y python3 python3-pyqt6 python3-pillow gcc-c++ clang ninja-build glslang spirv-tools zstd dotnet-sdk-8.0
      ```
    *(GUI minimum: `python` + `PyQt6` + `Pillow`. The compiler/shader tools are used when building ports locally.)*
-2. Download **`PS5RecompHub-v0.4.2-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases).
+2. Download **`PS5RecompHub-v0.4.3-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)).
 3. Make it executable and launch:
    ```bash
-   chmod +x PS5RecompHub-v0.4.2-linux-x64.AppImage
-   ./PS5RecompHub-v0.4.2-linux-x64.AppImage
+   chmod +x PS5RecompHub-v0.4.3-linux-x64.AppImage
+   ./PS5RecompHub-v0.4.3-linux-x64.AppImage
    ```
-4. On first build (or via the top-right **`Linux · Install ps5-kit`** badge), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit).
-5. Future Hub updates install in 1 click directly from the top-left version badge.
+4. On first build (or via the top-right **`● Kit`** pill), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit) (with automatic Codeberg fallback).
+5. Future Hub updates open an in-app **What's New** dialog and install in 1 click directly from the top-left version badge.
+
+---
+
+## Bundled Software & Runtime Stack
+
+`PS5RecompHub` ships a unified, version-pinned software environment so ports do not duplicate toolchains or require manual setup on Windows:
+
+| Layer | Bundled Software & Versions |
+|---|---|
+| **Windows Host GUI Runtime** *(embedded in full `.zip`)* | Python `3.14.10` (embeddable x64), `PyQt6` `6.12.1` + `Qt6` `6.12.1` + `PyQt6-sip` `13.13.1`, `Pillow` `13.0.0`, `distlib` `0.4.4`, bundled Mozilla CA roots (`cacert.pem`) |
+| **Shared WSL2 Distro (`PS5RecompHub-v2`, Ubuntu 24.04)** | `clang-20` + `lld-20` (`20.1.2`), `gcc-13` / `g++-13` (`13.3.0`), `make` (`4.3`), `ninja-build` (`1.11.1`), `pkg-config` (`1.8.1`), `git` (`2.43.0`), `curl` (`8.5.0`), `tar`, `zstd`, `ca-certificates` |
+| **Shared PS5 SDK (`ps5-kit-v1`)** | `x86_64-sie-ps5` cross-compiler toolchain, sysroot, linker scripts, and FSELF signer (bundled on Windows; auto-downloaded + SHA-256 verified on Linux) |
+| **Shaders, Vulkan & Media Headers** | `glslang-tools` (`15.1.0`), `libvulkan-dev` (`1.3.275`), plus auto-provisioned C/C++ headers on first launch: `libopus-dev`, `glslang-dev`, `libshaderc-dev`, `libvulkan-memory-allocator-dev` (`/usr/include/vma/vk_mem_alloc.h`) |
+| **`.ffpkg` UFS2 & Archive Tools** | `.NET 10.0` (`dotnet-sdk-10.0` / `dotnet-runtime-10.0` `10.0.15` for `UFS2Tool.dll`), plus auto-provisioned `p7zip-full` (`7z`) |
+| **WSL2 Python `3.12.3` Packages** | `capstone` (`4.0.2`), `lz4` (`4.0.2`), `numpy` (`1.26.4`), `Pillow` (`10.2.0`), `cryptography`, `packaging`, `pytest` |
+
+> [!IMPORTANT]
+> **Notice for Port Maintainers (Official & Community Ports):**
+> Port engines must target the bundled runtime stack above (plus any self-contained prebuilt x64 tools shipped inside the port's own `.AppImage`). **If a new port requires any additional system library, compiler, header, CLI tool, or Python package not listed above, you MUST notify the Hub maintainers first** (open an issue on [`Cloudiny/ps5-recomp-windows`](https://github.com/Cloudiny/ps5-recomp-windows/issues) before submitting a release or Community Port PR) so it can be evaluated and added cleanly to the shared Hub runtime and Linux prerequisites.
 
 ---
 
@@ -143,7 +168,7 @@ python3 scripts/make_windows_hub.py \
   --rootfs-sha256 build/wsl-rootfs.tar.sha256 \
   --package-manifest /path/to/wsl-rootfs-packages.txt \
   --sdk-archive /path/to/ps5-kit-v1.tar.zst \
-  --out out/PS5RecompHub-v0.4.2-windows-x64.zip
+  --out out/PS5RecompHub-v0.4.3-windows-x64.zip
 ```
 
 ---

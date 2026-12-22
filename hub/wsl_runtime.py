@@ -26,12 +26,14 @@ from hub import (
     ROOTFS_NAME,
     SDK_ARCHIVE,
     SDK_DIGEST,
+    SDK_SHARED_FALLBACK_URL,
     SDK_SHARED_URL,
     SHARED_SDK_LINUX_DIR,
     WSL_USER,
     __version__,
     data_home,
     hub_root,
+    mark_mirror_source,
     urlopen_tls,
 )
 
@@ -234,28 +236,49 @@ def ensure_linux_ps5_kit(progress: ProgressCb | None = None) -> Path:
 
     if not (archive.is_file() and file_sha256(archive) == SDK_DIGEST):
         tmp = archive.with_suffix(archive.suffix + ".part")
-        if progress:
-            progress(5, f"[SDK] Downloading {SDK_ARCHIVE} from Cloudiny/ps5-kit...")
-        req = urllib.request.Request(
-            SDK_SHARED_URL,
-            headers={"User-Agent": USER_AGENT},
-        )
-        downloaded = 0
-        with urlopen_tls(req, timeout=120) as resp, tmp.open("wb") as out:
-            cl = resp.headers.get("Content-Length")
-            total = int(cl) if cl and cl.isdigit() else 0
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                downloaded += len(chunk)
-                if progress and total > 0:
-                    pct = min(78, 5 + int(downloaded * 73 / total))
-                    progress(
-                        pct,
-                        f"[SDK] Downloading ps5-kit-v1 ({downloaded / (1024**2):.1f}/{total / (1024**2):.1f} MB)...",
-                    )
+        sdk_urls = [SDK_SHARED_URL]
+        if SDK_SHARED_FALLBACK_URL and SDK_SHARED_FALLBACK_URL not in sdk_urls:
+            sdk_urls.append(SDK_SHARED_FALLBACK_URL)
+        last_exc: Exception | None = None
+        for idx, sdk_url in enumerate(sdk_urls):
+            using_cb = idx > 0
+            tmp.unlink(missing_ok=True)
+            if progress:
+                if using_cb:
+                    progress(5, f"[SDK] GitHub unreachable — downloading {SDK_ARCHIVE} from Codeberg fallback...")
+                else:
+                    progress(5, f"[SDK] Downloading {SDK_ARCHIVE} from Cloudiny/ps5-kit...")
+            try:
+                req = urllib.request.Request(
+                    sdk_url,
+                    headers={"User-Agent": USER_AGENT},
+                )
+                downloaded = 0
+                with urlopen_tls(req, timeout=120) as resp, tmp.open("wb") as out:
+                    cl = resp.headers.get("Content-Length")
+                    total = int(cl) if cl and cl.isdigit() else 0
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        if progress and total > 0:
+                            pct = min(78, 5 + int(downloaded * 73 / total))
+                            suffix = " [Codeberg]" if using_cb else ""
+                            progress(
+                                pct,
+                                f"[SDK] Downloading ps5-kit-v1{suffix} ({downloaded / (1024**2):.1f}/{total / (1024**2):.1f} MB)...",
+                            )
+                mark_mirror_source("sdk", "Codeberg" if using_cb else None)
+                last_exc = None
+                break
+            except Exception as exc:
+                tmp.unlink(missing_ok=True)
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
         if progress:
             progress(80, "[SDK] Verifying ps5-kit-v1 SHA-256...")
         got = file_sha256(tmp)

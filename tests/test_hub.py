@@ -1112,7 +1112,8 @@ def test_ps5_status_pill_and_fullscreen_cli_flags(
     app = QApplication.instance() or QApplication(["ps5-recomp-hub-test"])
     win = gui.PS5RecompHubWindow(offline_preview=True)
     try:
-        assert "Connect PS5" in win._ps5_btn.text()
+        assert win._ps5_btn.text() == "● PS5"
+        assert "Connect PS5" in win._ps5_btn.toolTip()
 
         # Simulate saving PS5 config via PS5ConnectionDialog
         class _FakePS5Dialog:
@@ -1130,7 +1131,8 @@ def test_ps5_status_pill_and_fullscreen_cli_flags(
         monkeypatch.setattr(gui, "PS5ConnectionDialog", _FakePS5Dialog)
         win._ps5_btn.click()
         app.processEvents()
-        assert "10.0.0.195" in win._ps5_btn.text()
+        assert win._ps5_btn.text() == "● PS5"
+        assert "10.0.0.195" in win._ps5_btn.toolTip()
         assert win._workspace.ps5_config().host == "10.0.0.195"
 
         # Fullscreen toggle via F11 and _fullscreen_btn
