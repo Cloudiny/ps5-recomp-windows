@@ -208,13 +208,13 @@ BUILTIN_DEFAULT_HUD_POS: dict[str, str] = {
     "dkb": "top_center",
 }
 BUILTIN_DEFAULT_RES: dict[str, str] = {
-    "hwai": "1920x1080",
+    "hwai": "3840x2160",
 }
 BUILTIN_DEFAULT_FPS_CAP: dict[str, int] = {
     "orbitals": 30,
     "dkb": 30,
 }
-_DEFAULT_FRAMEGEN_ON_PORTS: frozenset[str] = frozenset({"orbitals", "hwai", "dkb", "totk"})
+_DEFAULT_FRAMEGEN_ON_PORTS: frozenset[str] = frozenset({"orbitals", "dkb", "totk"})
 
 _RES_ALIASES: dict[str, str] = {
     "3840x2160": "3840x2160",

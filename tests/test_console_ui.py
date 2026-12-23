@@ -935,7 +935,7 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
             "fefw": ("2560x1440", "60", "off", True, "top_right"),
             "xc3n2": ("2560x1440", "60", "off", True, "bottom_left"),
             "eow": ("2560x1440", "60", "off", True, "bottom_left"),
-            "hwai": ("1920x1080", "60", "fsr3", True, "top_left"),
+            "hwai": ("3840x2160", "60", "off", True, "top_left"),
             "orbitals": ("2560x1440", "30", "fsr3", False, "top_left"),
             "dkb": ("2560x1440", "30", "fsr3", True, "top_center"),
             "totk": ("2560x1440", "60", "fsr3", True, "top_right"),
@@ -1010,12 +1010,12 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
         assert "fps_hud_pos" not in orb_opts
         assert "frame_gen" not in orb_opts
 
-        # 4) hwai with use_contract_defaults=True gets 1080p + 60Hz + FSR3 + top_left HUD
+        # 4) hwai with use_contract_defaults=True gets 4K FSR (3840x2160) + 60Hz + FG off + top_left HUD
         hwai = _catalog_port("hwai")
         hwai_opts = normalize_port_options(BuildRequest(port=hwai, use_contract_defaults=True))
-        assert hwai_opts["res"] == "1920x1080"
+        assert hwai_opts["res"] == "3840x2160"
         assert hwai_opts["hz"] == 60
-        assert hwai_opts["frame_gen"] == "fsr3"
+        assert hwai_opts["frame_gen"] == "off"
         assert hwai_opts["fps_hud"] is True
         assert hwai_opts["fps_hud_pos"] == "top_left"
     finally:
