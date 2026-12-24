@@ -764,6 +764,13 @@ class GameWorkspaceWidget(QWidget):
         self._change_engine_drive_btn.clicked.connect(self.engine_location_requested.emit)
         self._disk_bars_row.addWidget(self._change_engine_drive_btn)
         pf_lay.addLayout(self._disk_bars_row)
+        self._hw_workers_note_lbl = QLabel(i18n_t("hw_workers_note"), self._preflight_wrap)
+        self._hw_workers_note_lbl.setObjectName("hwWorkersNoteLabel")
+        self._hw_workers_note_lbl.setWordWrap(True)
+        self._hw_workers_note_lbl.setStyleSheet(
+            "color: #94a3b8; font-size: 10.5px; font-weight: 500; border: none; background: transparent;"
+        )
+        pf_lay.addWidget(self._hw_workers_note_lbl)
         o_lay.addWidget(self._preflight_wrap)
 
         lay.addWidget(opts_box)
@@ -2463,6 +2470,8 @@ class GameWorkspaceWidget(QWidget):
         if hasattr(self, "_change_engine_drive_btn"):
             self._change_engine_drive_btn.setText(i18n_t("change_engine_drive_btn"))
             self._change_engine_drive_btn.setToolTip(i18n_t("change_engine_drive_tip"))
+        if hasattr(self, "_hw_workers_note_lbl"):
+            self._hw_workers_note_lbl.setText(i18n_t("hw_workers_note"))
         if hasattr(self, "_emu_detect_lbl"):
             self._emu_detect_lbl.setText(i18n_t("emu_detect_label"))
             self._emu_rescan_btn.setText(i18n_t("emu_rescan_btn"))

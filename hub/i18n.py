@@ -95,6 +95,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "issue_target_hub": "PS5RecompHub App Bug -> {repo}",
         "change_engine_drive_btn": "Change Drive...",
         "change_engine_drive_tip": "Choose or move the Windows WSL2 build engine (ext4.vhdx) to another SSD/NVMe drive.",
+        "hw_workers_note": "Note: Build & shader workers automatically scale down based on your PC's available RAM/CPU (and WSL2 memory on Windows) to prevent out-of-memory crashes — PCs with less RAM (e.g. 16 GB or less) use fewer workers and builds may take longer.",
     },
     "es": {
         "eyebrow": "RECOMPILACIONES ESTÁTICAS PARA PLAYSTATION 5",
@@ -177,6 +178,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "issue_target_hub": "Error de la App PS5RecompHub -> {repo}",
         "change_engine_drive_btn": "Cambiar Disco...",
         "change_engine_drive_tip": "Elige o mueve el motor WSL2 de compilación (ext4.vhdx) a otro SSD/NVMe.",
+        "hw_workers_note": "Nota: Los workers de compilación y shaders se ajustan automáticamente a la RAM/CPU disponible de tu PC (y a la memoria de WSL2 en Windows) para evitar cierres por falta de memoria — equipos con menos RAM (p. ej. 16 GB o menos) usan menos workers y el build puede tardar más.",
     },
 }
 

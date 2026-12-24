@@ -1478,3 +1478,27 @@ def test_family_c_nup_and_nx_containers_wsl_remapping_and_fast_fail(
     assert validate_dump_dir(xci).status == "fail"
 
 
+def test_oom_sigkill_hint_and_safe_shader_worker_capping() -> None:
+    """Issue #11: cap shader workers by WSL2 RAM and surface actionable .wslconfig hint on SIGKILL."""
+    # RAM-aware worker capping (~1.8 GiB/worker)
+    assert wsl_entry_bridge.compute_safe_shader_workers(6.5, cpu_cores=12) == 3
+    assert wsl_entry_bridge.compute_safe_shader_workers(4.0, cpu_cores=12) == 2
+    assert wsl_entry_bridge.compute_safe_shader_workers(1.5, cpu_cores=12) == 1
+    assert wsl_entry_bridge.compute_safe_shader_workers(32.0, cpu_cores=12) == 6
+    assert wsl_entry_bridge.compute_safe_shader_workers(None, cpu_cores=12) == 2
+
+    # SIGKILL error gets Windows .wslconfig hint (idempotent) or Linux hint
+    sigkill_err = "subprocess.CalledProcessError: Command '[...ps5_shader_prep...]' died with <Signals.SIGKILL: 9>."
+    win_msg = wsl_entry_bridge.format_oom_hint(sigkill_err, is_windows=True)
+    assert ".wslconfig" in win_msg and "swap=8GB" in win_msg and "wsl --shutdown" in win_msg
+    assert wsl_entry_bridge.format_oom_hint(win_msg, is_windows=True) == win_msg
+
+    lin_msg = wsl_entry_bridge.format_oom_hint(sigkill_err, is_windows=False)
+    assert "PS5_SHADER_WORKERS=2" in lin_msg
+
+    # Non-OOM errors stay untouched
+    plain = "RuntimeError: missing file"
+    assert wsl_entry_bridge.format_oom_hint(plain, is_windows=True) == plain
+
+
+

@@ -107,7 +107,79 @@ def _prepare_port_env(project_root: Path) -> None:
         if bdir.is_dir() and sdir not in cur_path_parts:
             cur_path_parts.append(sdir)
     os.environ["PATH"] = ":".join(cur_path_parts)
+    if not os.environ.get("PS5_SHADER_WORKERS"):
+        avail_gib = read_linux_mem_available_gib()
+        if avail_gib is not None and avail_gib < 16.0:
+            os.environ["PS5_SHADER_WORKERS"] = str(compute_safe_shader_workers(avail_gib))
     _ensure_backports_zstd_compat()
+
+
+def read_linux_mem_available_gib(meminfo_path: Path = Path("/proc/meminfo")) -> float | None:
+    """Return available (or total fallback) Linux/WSL2 RAM in GiB from ``/proc/meminfo``."""
+    try:
+        raw = meminfo_path.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        return None
+    avail_kb: int | None = None
+    total_kb: int | None = None
+    for line in raw.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                avail_kb = int(parts[1])
+        elif line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                total_kb = int(parts[1])
+    chosen = avail_kb if avail_kb is not None else total_kb
+    if chosen is None or chosen <= 0:
+        return None
+    return chosen / float(1024 * 1024)
+
+
+def compute_safe_shader_workers(avail_gib: float | None, cpu_cores: int | None = None) -> int:
+    """Cap parallel ``ps5_shader_prep`` workers by both CPU cores and available RAM (~1.8 GiB/worker)."""
+    cores = max(1, int(cpu_cores or os.cpu_count() or 4))
+    by_cpu = min(8, max(2, cores // 2))
+    if avail_gib is None or avail_gib <= 0:
+        return min(by_cpu, 2)
+    by_ram = max(1, int(avail_gib // 1.8))
+    return max(1, min(by_cpu, by_ram))
+
+
+def format_oom_hint(detail: str, *, is_windows: bool | None = None) -> str:
+    """Append an actionable OOM/WSL2 ``.wslconfig`` hint when a build dies from ``SIGKILL`` (rc -9 / 137)."""
+    txt = str(detail or "")
+    low = txt.lower()
+    is_oom = any(
+        tok in low
+        for tok in (
+            "sigkill",
+            "signals.sigkill",
+            "returncode -9",
+            "rc=-9",
+            "exit code -9",
+            "exit code 137",
+            "rc=137",
+            "out of memory",
+        )
+    )
+    if not is_oom or ".wslconfig" in low or "out-of-memory (sigkill)" in low:
+        return txt
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    if win:
+        hint = (
+            "\n\n[Hint] Out-of-memory (SIGKILL: 9) inside WSL2 — WSL2 defaults to 50% of Windows RAM. "
+            "Close heavy apps, add to %USERPROFILE%\\.wslconfig:\n"
+            "  [wsl2]\n  memory=10GB\n  swap=8GB\n"
+            "then run 'wsl --shutdown' in PowerShell and retry the build."
+        )
+    else:
+        hint = (
+            "\n\n[Hint] Out-of-memory (SIGKILL: 9) during build — close heavy apps, add swap space, "
+            "or set PS5_SHADER_WORKERS=2 before launching PS5RecompHub."
+        )
+    return txt + hint
 
 
 def _ensure_backports_zstd_compat() -> None:

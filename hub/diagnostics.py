@@ -161,7 +161,12 @@ def run_environment_doctor(
     else:
         avail_txt = f"{avail_gib:.1f} GiB free" if avail_gib is not None else "availability unknown"
         status = "ok" if (avail_gib or total_gib) >= 6.0 else "warn"
-        hint = "" if status == "ok" else "Close heavy apps before building; low-RAM safe mode will cap workers."
+        if status != "ok":
+            hint = "Close heavy apps before building; low-RAM safe mode will cap workers."
+        elif os.name == "nt" and total_gib <= 16.5:
+            hint = "WSL2 defaults to 50% of host RAM; for heavy shader builds, set memory=10GB and swap=8GB in %USERPROFILE%\\.wslconfig."
+        else:
+            hint = ""
         items.append(CheckItem("ram", "Memory (RAM)", status, f"{total_gib:.1f} GiB total ({avail_txt}) · suggested workers: {workers}", hint))
 
     # Disk space: engine/data disk + output disk (if distinct).

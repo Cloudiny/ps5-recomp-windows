@@ -1062,6 +1062,9 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
         )
         assert "1440p Native (2560x1440)" in ws._contract_defaults_lbl.text()
         assert "FrameGen: FSR3" in ws._contract_defaults_lbl.text()
+        assert hasattr(ws, "_hw_workers_note_lbl")
+        assert "workers" in ws._hw_workers_note_lbl.text().lower()
+        assert "ram" in ws._hw_workers_note_lbl.text().lower()
 
         # normalize_port_options() safety:
         fefw = _catalog_port("fefw")

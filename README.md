@@ -21,9 +21,10 @@
 
 ## What's New & Full Feature Set (`v0.4.7`)
 
-### First-Class 4K Native, 4K FSR & 1440p Native Port Contract Support
+### First-Class 4K Native, 4K FSR & 1440p Native Contract Support + Low-RAM OOM Protection
 - **Explicit 4K Native vs. 4K FSR vs. 1440p Native Contract Display:** Supports optional `default_upscaler` (`"native"`, `"fsr3"`, `"fsr1"`, `"taau"`, `"nis"`) and `default_render_res` (including arbitrary `WxH` internal targets such as `2560x1440` or `1707x960`) in `port_config.json` and `ports.json`, clearly displaying **`4K Native (3840x2160)`**, **`4K FSR 3.1 (1440p → 3840x2160)`**, or **`1440p Native (2560x1440)`** in each port workspace and build log.
 - **Forward-Compatible Options Propagation & Updated Built-In Defaults:** Forwards optional `"upscaler"` and `"render_res"` alongside `"res": "3840x2160"` / `"2560x1440"` for Family A engines without breaking older ports, and updates offline built-in fallbacks (`dkb` 4K FSR / 60 Hz / FrameGen OFF, `totk` FrameGen OFF, `smpj` 4K Native).
+- **Low-RAM Shader Worker Capping, OOM (`SIGKILL`) Guidance & Hardware Note:** Automatically exports a RAM-safe `PS5_SHADER_WORKERS` cap inside Linux/WSL2 (`~1.8 GiB`/worker), enriches `SIGKILL: 9` build failures with actionable `%USERPROFILE%\.wslconfig` (`memory=10GB` / `swap=8GB`) instructions, adds a WSL2 memory tip to Environment Doctor on `≤16 GB` Windows PCs, and displays a clear Build & Deploy note explaining that systems with less RAM automatically use fewer workers (so builds may take longer to stay crash-free).
 
 ### Automatic WSL2 Python Lifter Provisioning (`unicorn` / `capstone`) & Updated Offline Catalog
 - **Automatic `unicorn` / `capstone` Provisioning in WSL2 (Windows):** Automatically verifies and installs missing Python lifting dependencies (`unicorn`, `capstone`) inside `PS5RecompHub-v2` on build prep (fixing `ModuleNotFoundError: No module named 'unicorn'` on existing and fresh Windows installs for ports such as **Echoes of Wisdom** and **Hyrule Warriors: Age of Imprisonment** without re-downloading the full WSL2 bundle).

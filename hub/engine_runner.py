@@ -52,6 +52,7 @@ from hub.wsl_entry_bridge import (
     DECRYPTED_CONTAINER_EXTS,
     find_decrypted_dump_dirs,
     find_decrypted_nup_file,
+    format_oom_hint,
 )
 from hub.wsl_runtime import (
     DumpStreamCancelled,
@@ -1031,7 +1032,7 @@ class EngineBuildWorker(QThread):
 
             if proc.returncode != 0 or result_payload is None:
                 detail = "\n".join(tail) or f"Builder failed with exit code {proc.returncode}."
-                self.failed.emit(detail)
+                self.failed.emit(format_oom_hint(detail))
                 return
 
             if self.request.auto_deploy and action in ("build", "ffpkg"):
@@ -1100,7 +1101,7 @@ class EngineBuildWorker(QThread):
             self.progress.emit(100, "Complete")
             self.finished_ok.emit(result_payload)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(format_oom_hint(str(exc)))
         finally:
             if done_evt is not None:
                 done_evt.set()
