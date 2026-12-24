@@ -66,6 +66,8 @@ class PortEntry:
     supports_fps_hud: bool | None = None
     supports_hud_position: bool | None = None
     default_res: str = ""
+    default_render_res: str = ""
+    default_upscaler: str = ""
     default_fps_cap: int = 0
     default_hud_pos: str = ""
     default_framegen: str = ""
@@ -111,6 +113,18 @@ class PortEntry:
             or caps.get("default_resolution")
             or ""
         ).strip()
+        default_render_res = str(
+            raw.get("default_render_res")
+            or raw.get("default_internal_res")
+            or caps.get("default_render_res")
+            or caps.get("default_internal_res")
+            or ""
+        ).strip()
+        default_upscaler = str(
+            raw.get("default_upscaler")
+            or caps.get("default_upscaler")
+            or ""
+        ).strip().lower()
         raw_fps_cap = (
             raw.get("default_fps_cap")
             if raw.get("default_fps_cap") is not None
@@ -172,6 +186,8 @@ class PortEntry:
             supports_fps_hud=supports_fps_hud,
             supports_hud_position=supports_hud_position,
             default_res=default_res,
+            default_render_res=default_render_res,
+            default_upscaler=default_upscaler,
             default_fps_cap=default_fps_cap,
             default_hud_pos=default_hud_pos,
             default_framegen=default_framegen,
@@ -208,13 +224,14 @@ BUILTIN_DEFAULT_HUD_POS: dict[str, str] = {
     "dkb": "top_center",
 }
 BUILTIN_DEFAULT_RES: dict[str, str] = {
+    "dkb": "3840x2160",
     "hwai": "3840x2160",
+    "smpj": "3840x2160",
 }
 BUILTIN_DEFAULT_FPS_CAP: dict[str, int] = {
     "orbitals": 30,
-    "dkb": 30,
 }
-_DEFAULT_FRAMEGEN_ON_PORTS: frozenset[str] = frozenset({"orbitals", "dkb", "totk"})
+_DEFAULT_FRAMEGEN_ON_PORTS: frozenset[str] = frozenset({"orbitals"})
 
 _RES_ALIASES: dict[str, str] = {
     "3840x2160": "3840x2160",
@@ -232,12 +249,41 @@ _RES_ALIASES: dict[str, str] = {
     "720p": "1280x720",
 }
 
+_UPSCALER_ALIASES: dict[str, str] = {
+    "native": "native",
+    "off": "native",
+    "none": "native",
+    "fsr3": "fsr3",
+    "fsr3.1": "fsr3",
+    "fsr31": "fsr3",
+    "fsr 3.1": "fsr3",
+    "fsr1": "fsr1",
+    "fsr": "fsr1",
+    "taau": "taau",
+    "nis": "nis",
+}
+
+_UPSCALER_DISPLAY: dict[str, str] = {
+    "native": "Native",
+    "fsr3": "FSR 3.1",
+    "fsr1": "FSR",
+    "taau": "TAAU",
+    "nis": "NIS",
+}
+
+_RES_SHORT: dict[str, str] = {
+    "3840x2160": "4K",
+    "2560x1440": "1440p",
+    "1920x1080": "1080p",
+    "1280x720": "720p",
+}
+
 
 def resolve_default_resolution(
     port: PortEntry,
     port_config: dict[str, Any] | None = None,
 ) -> str:
-    """Return canonical default PS5 output resolution ('2560x1440', '1920x1080', etc.) for *port*."""
+    """Return canonical default PS5 output resolution ('2560x1440', '3840x2160', etc.) for *port*."""
     caps = (port_config or {}).get("capabilities") if isinstance((port_config or {}).get("capabilities"), dict) else {}
     for cand in (
         (port_config or {}).get("default_res"),
@@ -251,6 +297,81 @@ def resolve_default_resolution(
         if norm:
             return norm
     return "2560x1440"
+
+
+_WH_RE = re.compile(r"^\d{3,4}x\d{3,4}$")
+
+
+def _normalize_render_res(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if s in _RES_ALIASES:
+        return _RES_ALIASES[s]
+    if _WH_RE.fullmatch(s):
+        return s
+    return ""
+
+
+def resolve_default_render_res(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> str:
+    """Return optional canonical internal render resolution (e.g. '2560x1440' or '1707x960'), or '' if omitted."""
+    caps = (port_config or {}).get("capabilities") if isinstance((port_config or {}).get("capabilities"), dict) else {}
+    for cand in (
+        (port_config or {}).get("default_render_res"),
+        (port_config or {}).get("default_internal_res"),
+        caps.get("default_render_res"),
+        caps.get("default_internal_res"),
+        getattr(port, "default_render_res", ""),
+    ):
+        norm = _normalize_render_res(cand)
+        if norm:
+            return norm
+    return ""
+
+
+def resolve_default_upscaler(
+    port: PortEntry,
+    port_config: dict[str, Any] | None = None,
+) -> str:
+    """Return optional canonical default upscaler ('native', 'fsr3', 'fsr1', 'taau', 'nis'), or '' if omitted."""
+    caps = (port_config or {}).get("capabilities") if isinstance((port_config or {}).get("capabilities"), dict) else {}
+    for cand in (
+        (port_config or {}).get("default_upscaler"),
+        caps.get("default_upscaler"),
+        getattr(port, "default_upscaler", ""),
+    ):
+        norm = _UPSCALER_ALIASES.get(str(cand or "").strip().lower())
+        if norm:
+            return norm
+    return ""
+
+
+def format_resolution_summary(res: str, upscaler: str = "", render_res: str = "") -> str:
+    """Format a clear workspace summary distinguishing 4K Native vs 4K/1440p FSR 3.1."""
+    norm_res = _RES_ALIASES.get(str(res or "").strip().lower(), str(res or "2560x1440").strip())
+    norm_up = _UPSCALER_ALIASES.get(str(upscaler or "").strip().lower(), "")
+    norm_rres = _normalize_render_res(render_res)
+
+    if not norm_up and not norm_rres:
+        return norm_res
+
+    short_out = _RES_SHORT.get(norm_res, norm_res)
+    short_in = _RES_SHORT.get(norm_rres, norm_rres) if norm_rres else ""
+
+    if norm_up == "native" or (not norm_up and norm_rres == norm_res):
+        return f"{short_out} Native ({norm_res})"
+
+    up_lbl = _UPSCALER_DISPLAY.get(norm_up, "")
+    if up_lbl and short_in and norm_rres != norm_res:
+        return f"{short_out} {up_lbl} ({short_in} → {norm_res})"
+    if up_lbl:
+        return f"{short_out} {up_lbl} ({norm_res})"
+    if short_in and norm_rres != norm_res:
+        return f"{short_out} ({short_in} → {norm_res})"
+    return norm_res
 
 
 def resolve_default_fps_cap(

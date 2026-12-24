@@ -980,6 +980,89 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
         assert ws._fg_combo.currentText() == "fsr3"
         assert ws._hud_pos_combo.currentData() == "top_left"
 
+        # 4K Native vs 4K FSR 3.1 (1440p -> 3840x2160) contract summary + Family A options propagation
+        dkb = _catalog_port("dkb")
+        ws.set_port(
+            dkb,
+            port_config={
+                "default_res": "3840x2160",
+                "default_render_res": "2560x1440",
+                "default_upscaler": "fsr3",
+                "default_fps_cap": 60,
+                "supports_framegen": False,
+                "default_framegen": "off",
+            },
+        )
+        assert "4K FSR 3.1 (1440p → 3840x2160)" in ws._contract_defaults_lbl.text()
+        dkb_opts = normalize_port_options(
+            BuildRequest(port=dkb, use_contract_defaults=True),
+            {
+                "default_res": "3840x2160",
+                "default_render_res": "2560x1440",
+                "default_upscaler": "fsr3",
+                "default_fps_cap": 60,
+                "supports_framegen": False,
+            },
+        )
+        assert dkb_opts["res"] == "3840x2160"
+        assert dkb_opts["upscaler"] == "fsr3"
+        assert dkb_opts["render_res"] == "2560x1440"
+        assert dkb_opts["frame_gen"] == "off"
+
+        bayo3 = _catalog_port("bayo3")
+        ws.set_port(
+            bayo3,
+            port_config={
+                "default_res": "3840x2160",
+                "default_upscaler": "native",
+                "default_fps_cap": 60,
+                "supports_framegen": False,
+            },
+        )
+        assert "4K Native (3840x2160)" in ws._contract_defaults_lbl.text()
+        bayo3_opts = normalize_port_options(
+            BuildRequest(port=bayo3, use_contract_defaults=True),
+            {"default_res": "3840x2160", "default_upscaler": "native", "default_fps_cap": 60},
+        )
+        assert bayo3_opts["res"] == "3840x2160"
+        assert bayo3_opts["upscaler"] == "native"
+        assert "render_res" not in bayo3_opts
+
+        # Arbitrary FSR Quality WxH internal render resolution (e.g. DKB 1707x960 -> 2560x1440)
+        ws.set_port(
+            dkb,
+            port_config={
+                "default_res": "2560x1440",
+                "default_render_res": "1707x960",
+                "default_upscaler": "fsr3",
+                "default_fps_cap": 60,
+                "supports_framegen": False,
+                "default_framegen": "off",
+            },
+        )
+        assert "1440p FSR 3.1 (1707x960 → 2560x1440)" in ws._contract_defaults_lbl.text()
+        dkb_q_opts = normalize_port_options(
+            BuildRequest(port=dkb, use_contract_defaults=True),
+            {"default_res": "2560x1440", "default_render_res": "1707x960", "default_upscaler": "fsr3", "supports_framegen": False},
+        )
+        assert dkb_q_opts["render_res"] == "1707x960"
+        assert dkb_q_opts["upscaler"] == "fsr3"
+
+        # 1440p Native scenario (e.g. Orbitals / ports keeping validated 1440p default)
+        orb = _catalog_port("orbitals")
+        ws.set_port(
+            orb,
+            port_config={
+                "default_res": "2560x1440",
+                "default_upscaler": "native",
+                "default_fps_cap": 30,
+                "supports_framegen": True,
+                "default_framegen": "fsr3",
+            },
+        )
+        assert "1440p Native (2560x1440)" in ws._contract_defaults_lbl.text()
+        assert "FrameGen: FSR3" in ws._contract_defaults_lbl.text()
+
         # normalize_port_options() safety:
         fefw = _catalog_port("fefw")
         # 1) fefw receives snake_case fps_hud_pos and forced frame_gen="off"

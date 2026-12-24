@@ -66,7 +66,9 @@ squashfs-root/
 | Field | Type | Required | Behavior in `PS5RecompHub` |
 |---|---|---|---|
 | `has_gui` / `headless` | `bool` | Yes | Set `"has_gui": false`, `"headless": true` for headless engine AppImages. |
-| `default_res` | `str` | **Yes** | Recommended initial PS5 output resolution (`"2560x1440"`, `"1920x1080"`, `"3840x2160"`, or `"1280x720"`). Alias: `default_resolution`. |
+| `default_res` | `str` | **Yes** | Recommended initial PS5 output resolution (`"3840x2160"`, `"2560x1440"`, `"1920x1080"`, or `"1280x720"`). Alias: `default_resolution`. |
+| `default_upscaler` | `str` | Optional | Distinguishes **4K Native** (`"native"`) vs upscaled 4K (`"fsr3"`, `"fsr1"`, `"taau"`, `"nis"`). Forwarded as `"upscaler"` when declared. |
+| `default_render_res` | `str` | Optional | Internal render resolution when upscaling (e.g. `"2560x1440"` with `default_res: "3840x2160"` + `default_upscaler: "fsr3"` for **4K FSR 3.1 (1440p → 3840x2160)**). Alias: `default_internal_res`. |
 | `default_fps_cap` | `int` | **Yes** | Recommended initial FPS/Hz target (`60`, `30`, or `120`; e.g., `30` for UE5 titles running 30→60 FG2X). Alias: `default_hz`. |
 | `default_framegen` | `str` | **Yes** | Recommended initial Frame Generation mode (`"off"` or `"fsr3"`). Always `"off"` when `supports_framegen` is `false`. Alias: `default_frame_gen`. |
 | `default_fps_hud` | `bool` | **Yes** | Whether the in-game FPS HUD starts enabled (`true`) or disabled (`false`). |
@@ -123,7 +125,9 @@ The Hub synchronizes its official catalog from `https://cloudiny.github.io/data/
 | `data_slug` | Optional | `"example-ps5"` | PS5 data directory name (defaults to `<id>-ps5`) |
 | `gamebanana_game_id` | Optional | `7617` | Enables GameBanana Mods browser when `> 0` |
 | `supports_mods` | Optional | `true` | Enables or disables the Mods tab |
-| `default_res` | Optional | `"2560x1440"` | Recommended default PS5 output resolution (`2560x1440`, `1920x1080`, `3840x2160`, `1280x720`) |
+| `default_res` | Optional | `"3840x2160"` | Recommended default PS5 output resolution (`3840x2160`, `2560x1440`, `1920x1080`, `1280x720`) |
+| `default_upscaler` | Optional | `"fsr3"` | Optional upscaler label (`"native"`, `"fsr3"`, `"fsr1"`, `"taau"`, `"nis"`) |
+| `default_render_res` | Optional | `"2560x1440"` | Optional internal render resolution when different from `default_res` |
 | `default_fps_cap` | Optional | `60` | Recommended default FPS/Hz cap (`60`, `30`, `120`) |
 | `default_framegen` | Optional | `"off"` | Recommended default FrameGen mode (`"off"` or `"fsr3"`) |
 | `default_fps_hud` | Optional | `true` | Recommended default FPS HUD state (`true` or `false`) |
@@ -161,7 +165,7 @@ Third-party maintainers can register open-source headless PS5 ports in `PS5Recom
 - **Compilers & Build:** `clang-20` / `lld-20`, `gcc-13` / `g++-13`, `make`, `ninja-build`, `pkg-config`, shared `ps5-kit-v1` (`x86_64-sie-ps5`).
 - **Shaders & Headers:** `glslang-tools`, `libvulkan-dev`, plus auto-provisioned `libopus-dev`, `glslang-dev`, `libshaderc-dev`, `libvulkan-memory-allocator-dev` (`/usr/include/vma/vk_mem_alloc.h`).
 - **Packaging & Archives:** `.NET 10.0` (`dotnet-sdk-10.0` / `dotnet-runtime-10.0` for `UFS2Tool.dll`), `zstd`, `tar`, `git`, `curl`, plus auto-provisioned `p7zip-full` (`7z`).
-- **Python `3.12` (WSL2):** `capstone`, `lz4`, `numpy`, `Pillow`, `cryptography`, `packaging`, `pytest`.
+- **Python `3.12` (WSL2):** `capstone`, `lz4`, `numpy`, `Pillow`, `cryptography`, `packaging`, `pytest`, plus auto-provisioned `unicorn`.
 - **Host GUI (Windows embedded):** Python `3.14.10`, `PyQt6` `6.12.1`, `Pillow` `13.0.0`, Mozilla CA bundle (`cacert.pem`).
 
 > **Mandatory Notification Rule:** Port engines must stay within this bundled stack (or ship self-contained x64 binaries inside their own `.AppImage`). If a port requires **any new system package, library, header, or Python dependency** not listed above, the maintainer **MUST notify the Hub maintainers first** (open an issue on `Cloudiny/ps5-recomp-windows`) before releasing or submitting a Community Port PR so the shared runtime and Linux prerequisites can be updated cleanly.

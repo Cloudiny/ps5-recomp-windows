@@ -89,6 +89,7 @@ from hub.updater import extract_tag_from_appimage_name
 from hub.catalog import (
     SUPPORTED_HUD_POSITIONS,
     PortEntry,
+    format_resolution_summary,
     get_custom_cover,
     get_port_paths,
     get_ps5_prefs,
@@ -100,7 +101,9 @@ from hub.catalog import (
     resolve_default_fps_hud,
     resolve_default_framegen,
     resolve_default_hud_pos,
+    resolve_default_render_res,
     resolve_default_resolution,
+    resolve_default_upscaler,
     set_port_paths,
 )
 from hub.console_ui import (
@@ -2355,9 +2358,11 @@ class GameWorkspaceWidget(QWidget):
         if not hasattr(self, "_contract_defaults_lbl") or self._port is None:
             return
         res = resolve_default_resolution(self._port, self._port_config)
+        up = resolve_default_upscaler(self._port, self._port_config)
+        rres = resolve_default_render_res(self._port, self._port_config)
         hz = resolve_default_fps_cap(self._port, self._port_config)
         fg = resolve_default_framegen(self._port, self._port_config)
-        parts = [res, f"{hz} Hz"]
+        parts = [format_resolution_summary(res, up, rres), f"{hz} Hz"]
         if fg != "off":
             parts.append(f"FrameGen: {fg.upper()}")
         if resolve_default_fps_hud(self._port, self._port_config):

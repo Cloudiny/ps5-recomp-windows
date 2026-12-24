@@ -27,6 +27,7 @@ from hub.catalog import (
     PortEntry,
     cached_appimage_for,
     download_appimage,
+    format_resolution_summary,
     get_custom_cover,
     port_supports_fps_hud,
     port_supports_framegen,
@@ -35,7 +36,9 @@ from hub.catalog import (
     resolve_default_fps_hud,
     resolve_default_framegen,
     resolve_default_hud_pos,
+    resolve_default_render_res,
     resolve_default_resolution,
+    resolve_default_upscaler,
     resolve_latest_appimage,
 )
 from hub.ps5_ftp import (
@@ -388,12 +391,16 @@ def normalize_port_options(
 
     if request.use_contract_defaults:
         eff_res = resolve_default_resolution(request.port, port_config)
+        eff_render_res = resolve_default_render_res(request.port, port_config)
+        eff_upscaler = resolve_default_upscaler(request.port, port_config)
         eff_hz = resolve_default_fps_cap(request.port, port_config)
         raw_fg = resolve_default_framegen(request.port, port_config)
         eff_fps_hud = resolve_default_fps_hud(request.port, port_config)
         norm_hud_pos = resolve_default_hud_pos(request.port, port_config)
     else:
         eff_res = str(request.res)
+        eff_render_res = ""
+        eff_upscaler = ""
         eff_hz = int(request.hz)
         raw_fg = str(request.frame_gen or "off").strip().lower()
         eff_fps_hud = bool(request.fps_hud)
@@ -537,6 +544,10 @@ def normalize_port_options(
             opts["fps_hud"] = bool(eff_fps_hud)
         if supports_hud_pos:
             opts["fps_hud_pos"] = norm_hud_pos if eff_fps_hud else "off"
+        if eff_upscaler:
+            opts["upscaler"] = eff_upscaler
+        if eff_render_res:
+            opts["render_res"] = eff_render_res
 
     if cover_str is not None:
         opts["cover_image"] = cover_str
@@ -824,6 +835,9 @@ class EngineBuildWorker(QThread):
             action = str(norm["action"])
             if action in ("build", "ffpkg"):
                 cfg_res = resolve_default_resolution(self.request.port, extracted.port_config) if self.request.use_contract_defaults else self.request.res
+                cfg_up = resolve_default_upscaler(self.request.port, extracted.port_config) if self.request.use_contract_defaults else ""
+                cfg_rres = resolve_default_render_res(self.request.port, extracted.port_config) if self.request.use_contract_defaults else ""
+                cfg_res_lbl = format_resolution_summary(cfg_res, cfg_up, cfg_rres)
                 cfg_hz = resolve_default_fps_cap(self.request.port, extracted.port_config) if self.request.use_contract_defaults else self.request.hz
                 cfg_fg = (
                     resolve_default_framegen(self.request.port, extracted.port_config)
@@ -831,7 +845,7 @@ class EngineBuildWorker(QThread):
                     else self.request.frame_gen
                 )
                 self.log_line.emit(
-                    f"[config] Port defaults: {cfg_res} · {cfg_hz} Hz · FrameGen={cfg_fg} "
+                    f"[config] Port defaults: {cfg_res_lbl} · {cfg_hz} Hz · FrameGen={cfg_fg} "
                     f"(adjustable anytime in the in-game PS5 menu)"
                 )
 

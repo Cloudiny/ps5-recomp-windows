@@ -19,7 +19,11 @@
 
 ---
 
-## What's New & Full Feature Set (`v0.4.6`)
+## What's New & Full Feature Set (`v0.4.7`)
+
+### First-Class 4K Native, 4K FSR & 1440p Native Port Contract Support
+- **Explicit 4K Native vs. 4K FSR vs. 1440p Native Contract Display:** Supports optional `default_upscaler` (`"native"`, `"fsr3"`, `"fsr1"`, `"taau"`, `"nis"`) and `default_render_res` (including arbitrary `WxH` internal targets such as `2560x1440` or `1707x960`) in `port_config.json` and `ports.json`, clearly displaying **`4K Native (3840x2160)`**, **`4K FSR 3.1 (1440p → 3840x2160)`**, or **`1440p Native (2560x1440)`** in each port workspace and build log.
+- **Forward-Compatible Options Propagation & Updated Built-In Defaults:** Forwards optional `"upscaler"` and `"render_res"` alongside `"res": "3840x2160"` / `"2560x1440"` for Family A engines without breaking older ports, and updates offline built-in fallbacks (`dkb` 4K FSR / 60 Hz / FrameGen OFF, `totk` FrameGen OFF, `smpj` 4K Native).
 
 ### Automatic WSL2 Python Lifter Provisioning (`unicorn` / `capstone`) & Updated Offline Catalog
 - **Automatic `unicorn` / `capstone` Provisioning in WSL2 (Windows):** Automatically verifies and installs missing Python lifting dependencies (`unicorn`, `capstone`) inside `PS5RecompHub-v2` on build prep (fixing `ModuleNotFoundError: No module named 'unicorn'` on existing and fresh Windows installs for ports such as **Echoes of Wisdom** and **Hyrule Warriors: Age of Imprisonment** without re-downloading the full WSL2 bundle).
@@ -106,7 +110,7 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
    ```
    *(Reboot if Windows prompts.)*
 2. **Already on `v0.2.x` / `v0.3.x`?** Just open `PS5RecompHub.exe` and click the top-left **`↑ Update`** badge — it applies the tiny `~400 KB` core update automatically while keeping your `PS5RecompHub-v2` engine and caches intact.
-3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.6-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)) and double-click **`PS5RecompHub.exe`**.
+3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.7-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)) and double-click **`PS5RecompHub.exe`**.
 4. Configure your PS5 IP/port/SSD via the top-right **`● PS5`** pill, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
 
 ### Linux (x86_64)
@@ -124,11 +128,11 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
      sudo dnf install -y python3 python3-pyqt6 python3-pillow gcc-c++ clang ninja-build glslang spirv-tools zstd dotnet-sdk-8.0
      ```
    *(GUI minimum: `python` + `PyQt6` + `Pillow`. The compiler/shader tools are used when building ports locally.)*
-2. Download **`PS5RecompHub-v0.4.6-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)).
+2. Download **`PS5RecompHub-v0.4.7-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)).
 3. Make it executable and launch:
    ```bash
-   chmod +x PS5RecompHub-v0.4.6-linux-x64.AppImage
-   ./PS5RecompHub-v0.4.6-linux-x64.AppImage
+   chmod +x PS5RecompHub-v0.4.7-linux-x64.AppImage
+   ./PS5RecompHub-v0.4.7-linux-x64.AppImage
    ```
 4. On first build (or via the top-right **`● Kit`** pill), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit) (with automatic Codeberg fallback).
 5. Future Hub updates open an in-app **What's New** dialog and install in 1 click directly from the top-left version badge.
@@ -181,7 +185,7 @@ python3 scripts/make_windows_hub.py \
   --rootfs-sha256 build/wsl-rootfs.tar.sha256 \
   --package-manifest /path/to/wsl-rootfs-packages.txt \
   --sdk-archive /path/to/ps5-kit-v1.tar.zst \
-  --out out/PS5RecompHub-v0.4.6-windows-x64.zip
+  --out out/PS5RecompHub-v0.4.7-windows-x64.zip
 ```
 
 ---
