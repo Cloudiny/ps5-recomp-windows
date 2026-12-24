@@ -19,7 +19,11 @@
 
 ---
 
-## What's New & Full Feature Set (`v0.4.5`)
+## What's New & Full Feature Set (`v0.4.6`)
+
+### Automatic WSL2 Python Lifter Provisioning (`unicorn` / `capstone`) & Updated Offline Catalog
+- **Automatic `unicorn` / `capstone` Provisioning in WSL2 (Windows):** Automatically verifies and installs missing Python lifting dependencies (`unicorn`, `capstone`) inside `PS5RecompHub-v2` on build prep (fixing `ModuleNotFoundError: No module named 'unicorn'` on existing and fresh Windows installs for ports such as **Echoes of Wisdom** and **Hyrule Warriors: Age of Imprisonment** without re-downloading the full WSL2 bundle).
+- **Linux Environment Doctor Lifter Check & Refreshed Offline Fallback Catalog:** Environment Doctor on Linux now surfaces missing `unicorn` / `capstone` packages with a 1-line `pip` hint, and the bundled offline fallback catalog is synced with the latest port lineup.
 
 ### Decrypted `.nup` / `.nx` Container Support & Pre-Stream Validation
 - **Native `.nup` / `.nx` Decrypted Dump Support:** Select decrypted `.nup` or `.nx` containers directly via **`.nup / .nx File...`** (or select a folder containing a single `.nup` / `.nx` container) across all port families including **Tears of the Kingdom (`v0.1.16+`)** — with Windows WSL2 single-file fast streaming and automatic `--nup` cache path remapping.
@@ -102,7 +106,7 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
    ```
    *(Reboot if Windows prompts.)*
 2. **Already on `v0.2.x` / `v0.3.x`?** Just open `PS5RecompHub.exe` and click the top-left **`↑ Update`** badge — it applies the tiny `~400 KB` core update automatically while keeping your `PS5RecompHub-v2` engine and caches intact.
-3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.5-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)) and double-click **`PS5RecompHub.exe`**.
+3. **Fresh install:** Download and extract **`PS5RecompHub-v0.4.6-windows-x64.zip`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)) and double-click **`PS5RecompHub.exe`**.
 4. Configure your PS5 IP/port/SSD via the top-right **`● PS5`** pill, open any game card, select your **Decrypted Game Dump**, and click **`Build PS5`** (with **Auto-Deploy** enabled).
 
 ### Linux (x86_64)
@@ -120,11 +124,11 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
      sudo dnf install -y python3 python3-pyqt6 python3-pillow gcc-c++ clang ninja-build glslang spirv-tools zstd dotnet-sdk-8.0
      ```
    *(GUI minimum: `python` + `PyQt6` + `Pillow`. The compiler/shader tools are used when building ports locally.)*
-2. Download **`PS5RecompHub-v0.4.5-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)).
+2. Download **`PS5RecompHub-v0.4.6-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/ps5-recomp-windows/releases) (or [Codeberg Mirror](https://codeberg.org/Cloudiny/ps5-recomp-windows/releases)).
 3. Make it executable and launch:
    ```bash
-   chmod +x PS5RecompHub-v0.4.5-linux-x64.AppImage
-   ./PS5RecompHub-v0.4.5-linux-x64.AppImage
+   chmod +x PS5RecompHub-v0.4.6-linux-x64.AppImage
+   ./PS5RecompHub-v0.4.6-linux-x64.AppImage
    ```
 4. On first build (or via the top-right **`● Kit`** pill), the Hub automatically downloads and SHA-256-verifies shared `ps5-kit-v1` into `~/ps5-kit` from [`Cloudiny/ps5-kit`](https://github.com/Cloudiny/ps5-kit) (with automatic Codeberg fallback).
 5. Future Hub updates open an in-app **What's New** dialog and install in 1 click directly from the top-left version badge.
@@ -142,7 +146,7 @@ Click any port in the **3D Carousel** or **Grid View** to enter its dedicated wo
 | **Shared PS5 SDK (`ps5-kit-v1`)** | `x86_64-sie-ps5` cross-compiler toolchain, sysroot, linker scripts, and FSELF signer (bundled on Windows; auto-downloaded + SHA-256 verified on Linux) |
 | **Shaders, Vulkan & Media Headers** | `glslang-tools` (`15.1.0`), `libvulkan-dev` (`1.3.275`), plus auto-provisioned C/C++ headers on first launch: `libopus-dev`, `glslang-dev`, `libshaderc-dev`, `libvulkan-memory-allocator-dev` (`/usr/include/vma/vk_mem_alloc.h`) |
 | **`.ffpkg` UFS2 & Archive Tools** | `.NET 10.0` (`dotnet-sdk-10.0` / `dotnet-runtime-10.0` `10.0.15` for `UFS2Tool.dll`), plus auto-provisioned `p7zip-full` (`7z`) |
-| **WSL2 Python `3.12.3` Packages** | `capstone` (`4.0.2`), `lz4` (`4.0.2`), `numpy` (`1.26.4`), `Pillow` (`10.2.0`), `cryptography`, `packaging`, `pytest` |
+| **WSL2 Python `3.12.3` Packages** | `capstone` (`4.0.2`), `lz4` (`4.0.2`), `numpy` (`1.26.4`), `Pillow` (`10.2.0`), `cryptography`, `packaging`, `pytest`, plus auto-provisioned `unicorn` (for ports using Unicorn-based lifters) |
 
 > [!IMPORTANT]
 > **Notice for Port Maintainers (Official & Community Ports):**
@@ -177,7 +181,7 @@ python3 scripts/make_windows_hub.py \
   --rootfs-sha256 build/wsl-rootfs.tar.sha256 \
   --package-manifest /path/to/wsl-rootfs-packages.txt \
   --sdk-archive /path/to/ps5-kit-v1.tar.zst \
-  --out out/PS5RecompHub-v0.4.5-windows-x64.zip
+  --out out/PS5RecompHub-v0.4.6-windows-x64.zip
 ```
 
 ---

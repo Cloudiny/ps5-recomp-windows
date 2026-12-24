@@ -937,8 +937,8 @@ def test_conditional_framegen_and_hud_position_visibility_and_options(isolated_e
             "eow": ("2560x1440", "60", "off", True, "bottom_left"),
             "hwai": ("3840x2160", "60", "off", True, "top_left"),
             "orbitals": ("2560x1440", "30", "fsr3", False, "top_left"),
-            "dkb": ("2560x1440", "30", "fsr3", True, "top_center"),
-            "totk": ("2560x1440", "60", "fsr3", True, "top_right"),
+            "dkb": ("2560x1440", "60", "off", True, "top_center"),
+            "totk": ("2560x1440", "60", "off", True, "top_right"),
             "bayo2": ("2560x1440", "60", "off", True, "top_right"),
             "bayo3": ("2560x1440", "60", "off", True, "top_right"),
         }

@@ -970,6 +970,49 @@ def test_ensure_wsl_7zip_installs_when_missing_and_tolerates_offline(
     assert wrt.ensure_wsl_7zip("PS5RecompHub-v2") is False
 
 
+def test_ensure_wsl_python_deps_skips_when_present_installs_missing_and_tolerates_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import hub.wsl_runtime as wrt
+
+    # 1. Short-circuit when unicorn + capstone already import cleanly
+    calls: list[tuple] = []
+
+    def fake_wsl_ok(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args=["wsl.exe", *args], returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(wrt, "_wsl", fake_wsl_ok)
+    assert wrt.ensure_wsl_python_deps("PS5RecompHub-v2") is True
+    assert len(calls) == 1
+    assert any("import unicorn, capstone" in str(a) for a in calls[0])
+
+    # 2. Missing unicorn -> runs root pip install --break-system-packages for missing packages only
+    calls.clear()
+
+    def fake_wsl_install(*args, **kwargs):
+        calls.append(args)
+        rc = 1 if len(calls) == 1 else 0
+        return subprocess.CompletedProcess(args=["wsl.exe", *args], returncode=rc, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(wrt, "_wsl", fake_wsl_install)
+    assert wrt.ensure_wsl_python_deps("PS5RecompHub-v2") is True
+    assert len(calls) == 2
+    assert "root" in calls[1]
+    cmd_str = " ".join(str(a) for a in calls[1])
+    assert "--break-system-packages" in cmd_str
+    assert "unicorn" in cmd_str
+    assert "find_spec" in cmd_str
+
+    # 3. Offline / pip unavailable -> returns False without crashing
+    def fake_wsl_offline(*args, **kwargs):
+        return subprocess.CompletedProcess(args=["wsl.exe", *args], returncode=1, stdout=b"", stderr=b"offline")
+
+    monkeypatch.setattr(wrt, "_wsl", fake_wsl_offline)
+    assert wrt.ensure_wsl_python_deps("PS5RecompHub-v2") is False
+
+
 def test_home_workspace_switching_conditional_mods_and_live_cover_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

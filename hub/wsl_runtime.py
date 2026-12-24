@@ -1001,6 +1001,55 @@ def ensure_wsl_build_headers(distro: str = DISTRO, progress: ProgressCb | None =
     return False
 
 
+def ensure_wsl_python_deps(distro: str = DISTRO, progress: ProgressCb | None = None) -> bool:
+    """Ensure Python lifting packages (``unicorn``, ``capstone``) exist inside PS5RecompHub-v2.
+
+    Ubuntu 24.04 ships ``python3-capstone`` via apt, but ``unicorn`` (needed by ports such as
+    Echoes of Wisdom and Hyrule Warriors: Age of Imprisonment) is only distributed via PyPI.
+    Installs ONLY missing packages so apt-managed ``python3-capstone`` is never clobbered.
+    """
+    probe = _wsl(
+        "-d",
+        distro,
+        "-u",
+        WSL_USER,
+        "--cd",
+        "/",
+        "--exec",
+        "/usr/bin/python3",
+        "-c",
+        "import unicorn, capstone",
+        timeout=20,
+    )
+    if probe.returncode == 0:
+        return True
+
+    if progress:
+        progress(39, "[WSL2] Installing required Python lifting dependencies (unicorn / capstone)...")
+    install_cmd = (
+        "missing=$(/usr/bin/python3 -c 'import importlib.util; "
+        "print(\" \".join(p for p in (\"unicorn\", \"capstone\") if importlib.util.find_spec(p) is None))') && "
+        "if [ -n \"$missing\" ]; then "
+        "if ! /usr/bin/python3 -m pip --version >/dev/null 2>&1; then "
+        "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pip; "
+        "fi && "
+        "/usr/bin/python3 -m pip install -q --no-cache-dir --break-system-packages $missing; "
+        "fi && /usr/bin/python3 -c 'import unicorn, capstone'"
+    )
+    try:
+        install = _wsl("-d", distro, "-u", "root", "--cd", "/", "--exec", "/bin/sh", "-c", install_cmd, timeout=240)
+        if install.returncode == 0:
+            if progress:
+                progress(40, "[WSL2] Python lifting dependencies ready (unicorn, capstone).")
+            return True
+    except RuntimeError:
+        pass
+    if progress:
+        progress(40, "[WSL2] Optional Python lifting dependencies skipped (offline or pip unavailable).")
+    return False
+
+
 def _slug_from_name(path: Path) -> str:
     stem = path.name
     for suffix in (".AppImage", ".appimage"):
@@ -1032,6 +1081,7 @@ def extract_appimage_windows(
     ensure_shared_sdk(progress, base_root=base_root)
     ensure_wsl_7zip(distro, progress=progress)
     ensure_wsl_build_headers(distro, progress=progress)
+    ensure_wsl_python_deps(distro, progress=progress)
 
     digest = file_sha256(appimage_path)
     short = digest[:12]

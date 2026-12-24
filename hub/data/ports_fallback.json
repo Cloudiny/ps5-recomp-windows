@@ -1,5 +1,132 @@
 [
   {
+    "id": "yosh",
+    "title_id": "PPSA89211",
+    "name": "Yoshi and the Mysterious Book",
+    "series": "2.5D Platformer (UE5)",
+    "repo": null,
+    "release_soon": true,
+    "data_slug": "yosh-ps5",
+    "has_gui": false,
+    "default_res": "2560x1440",
+    "default_fps_cap": 60,
+    "default_framegen": "off",
+    "default_fps_hud": true,
+    "default_hud_pos": "bottom_left",
+    "supports_framegen": false,
+    "supports_fps_hud": true,
+    "supports_hud_position": false,
+    "supports_mods": false,
+    "gamebanana_game_id": 0,
+    "status": "wip",
+    "resolution": "1440p / 4K",
+    "fps": "60 FPS (WIP)",
+    "accent": "#22c55e",
+    "accent2": "#facc15",
+    "badges": ["builders"],
+    "highlights_en": [
+      "Work in Progress — Title ID PPSA89211 reserved and Phase 0 signed PS5 FSELF verified (18.19 MiB)",
+      "Good-Feel UE5.4 Sage (NVN2RHI, SM5) on internal C++20 static lifter & Vulkan RADV NAVI21 runtime",
+      "Double Oodle Kraken GlobalShaderCache parser verified: 4,980 unique NVN2 shaders (0 errors)",
+      "IoStore TOC v6 inline ExportBundleData shader extraction & SPIR-V translation pipeline active",
+      "Headless PS5RecompHub architecture — live PS5 hardware bring-up underway"
+    ],
+    "highlights_es": [
+      "En Desarrollo (WIP) — Title ID PPSA89211 asignado y FSELF de PS5 Fase 0 firmado y verificado (18.19 MiB)",
+      "Good-Feel UE5.4 Sage (NVN2RHI, SM5) sobre lifter estático C++20 interno y runtime Vulkan RADV NAVI21",
+      "Parser doble Oodle Kraken de GlobalShaderCache verificado: 4,980 shaders NVN2 únicos (0 errores)",
+      "Extracción inline de shaders ExportBundleData en IoStore TOC v6 y traducción SPIR-V en curso",
+      "Arquitectura headless PS5RecompHub — arranque en hardware PS5 real en progreso"
+    ],
+    "summary_en": "Work-in-progress native PlayStation 5 static recompilation of Yoshi and the Mysterious Book (UE5.4 NVN2RHI, PPSA89211). Phase 0 signed PS5 FSELF and offline Oodle shader extractor verified; full static lifting and hardware bring-up underway.",
+    "summary_es": "Recompilación estática nativa para PlayStation 5 en desarrollo (WIP) de Yoshi and the Mysterious Book (UE5.4 NVN2RHI, PPSA89211). FSELF Fase 0 firmado y extractor offline Oodle verificados; levantamiento estático y pruebas en PS5 real en progreso."
+  },
+  {
+    "id": "m4b",
+    "title_id": "PPSA89210",
+    "name": "Metroid Prime 4: Beyond",
+    "series": "First-Person Action-Adventure",
+    "repo": null,
+    "release_soon": true,
+    "data_slug": "m4b-ps5",
+    "has_gui": false,
+    "default_res": "2560x1440",
+    "default_fps_cap": 60,
+    "default_framegen": "off",
+    "default_fps_hud": true,
+    "default_hud_pos": "bottom_left",
+    "supports_framegen": false,
+    "supports_fps_hud": true,
+    "supports_hud_position": false,
+    "supports_mods": false,
+    "gamebanana_game_id": 0,
+    "youtube_id": "YJ9kJG7YFgg",
+    "status": "wip",
+    "resolution": "1440p → 4K",
+    "fps": "60 FPS (WIP)",
+    "accent": "#06b6d4",
+    "accent2": "#a855f7",
+    "badges": ["60fps", "builders"],
+    "highlights_en": [
+      "Real PS5 hardware 3D first-person gameplay verified at locked 60.0 FPS (16.6–16.7 ms, 1440p → 4K)",
+      "Full static AArch64 lifting of all 4 ExeFS modules (29.22 MiB .text → 630 TUs)",
+      "69,250 / 69,250 offline SPIR-V shaders validated for Vulkan 1.3 RADV NAVI21 (0 missing shaders)",
+      "Native DualSense movement/camera/combat, Zen 2 AVX2 ASTC→BC7 cache & 48 kHz audio (0 underruns)",
+      "Active WIP — full SaveData persistence & pre-rendered FMV decoding in progress"
+    ],
+    "highlights_es": [
+      "Gameplay 3D en primera persona verificado en PS5 real a 60.0 FPS fijos (16.6–16.7 ms, 1440p → 4K)",
+      "Levantamiento estático AArch64 completo de los 4 módulos ExeFS (29.22 MiB .text → 630 TUs)",
+      "69,250 / 69,250 shaders SPIR-V validados offline para Vulkan 1.3 RADV NAVI21 (0 shaders faltantes)",
+      "Controles nativos DualSense (movimiento/cámara/disparo), caché ASTC→BC7 AVX2 y audio 48 kHz (0 cortes)",
+      "WIP activo — persistencia completa de SaveData y decodificación de FMVs en desarrollo"
+    ],
+    "summary_en": "Work-in-progress native PlayStation 5 static recompilation of Metroid Prime 4: Beyond running live 3D first-person gameplay at 1440p → 4K @ locked 60 FPS with 69,250 offline-validated shaders.",
+    "summary_es": "Recompilación estática nativa para PlayStation 5 (WIP) de Metroid Prime 4: Beyond corriendo gameplay 3D en primera persona a 1440p → 4K y 60 FPS fijos con 69,250 shaders validados offline."
+  },
+  {
+    "id": "smpj",
+    "title_id": "PPSA89209",
+    "name": "Super Mario Party Jamboree",
+    "series": "Party / Minigames",
+    "repo": null,
+    "release_soon": true,
+    "data_slug": "smpj-ps5",
+    "has_gui": false,
+    "default_res": "3840x2160",
+    "default_fps_cap": 60,
+    "default_framegen": "off",
+    "default_fps_hud": true,
+    "default_hud_pos": "bottom_left",
+    "supports_framegen": false,
+    "supports_fps_hud": true,
+    "supports_hud_position": false,
+    "supports_mods": false,
+    "gamebanana_game_id": 0,
+    "status": "wip",
+    "resolution": "Native 4K",
+    "fps": "60 FPS (Target)",
+    "accent": "#e11d48",
+    "accent2": "#facc15",
+    "badges": ["builders"],
+    "highlights_en": [
+      "Work in Progress — first signed native PS5 FSELF (eboot.bin) built & verified",
+      "Full static lifting of all 4 ExeFS modules + 139 dynamic RomFS .nro minigame modules",
+      "Native dynamic NRO module loader integrated into the PS5 runtime",
+      "25,615 offline Maxwell-to-SPIR-V shaders precompiled for RADV NAVI21 Vulkan 1.4",
+      "Headless PS5RecompHub engine ready — real PS5 hardware boot & gameplay testing underway"
+    ],
+    "highlights_es": [
+      "En Desarrollo (WIP) — primer FSELF nativo de PS5 firmado (eboot.bin) compilado y verificado",
+      "Levantamiento estático completo de los 4 módulos ExeFS + los 139 módulos dinámicos .nro de minijuegos",
+      "Cargador nativo de módulos dinámicos .nro integrado en el runtime de PS5",
+      "25,615 shaders Maxwell a SPIR-V precompilados offline para RADV NAVI21 Vulkan 1.4",
+      "Engine headless listo para PS5RecompHub — pruebas de arranque y gameplay en PS5 real en curso"
+    ],
+    "summary_en": "Work-in-progress native PlayStation 5 static recompilation of Super Mario Party Jamboree with full 139-module dynamic NRO lifting and offline Maxwell-to-SPIR-V shaders. Hardware boot testing coming soon.",
+    "summary_es": "Recompilación estática nativa para PlayStation 5 en desarrollo (WIP) de Super Mario Party Jamboree con levantamiento completo de los 139 módulos dinámicos .nro y shaders Maxwell a SPIR-V offline. Pruebas en PS5 real próximamente."
+  },
+  {
     "id": "xc3n2",
     "title_id": "PPSA89208",
     "name": "Xenoblade Chronicles 3: Switch 2 Edition",
@@ -27,7 +154,7 @@
       "32,138 offline pre-translated SPIR-V shaders (0 skipped) + Switch 2 NDSR Vulkan compute fallback",
       "Automatic PS5 console language detection, 4K VP9 movies & 48 kHz stereo audio (0 underruns)",
       "Per-user PS5 Save Game Manager (Import/Export) + 1-click PS5 Log Extractor for GitHub Issues",
-      "Linux AppImage & Windows x64 Desktop Builder + ShadowMountPlus .ffpkg (UFS2) & Loose Files"
+      "Headless Linux AppImage + universal PS5RecompHub (Windows & Linux) + ShadowMountPlus .ffpkg (UFS2)"
     ],
     "highlights_es": [
       "1h continua de gameplay real en PS5 verificada (~50 FPS prom., 60 FPS menús, 35–45 FPS campamentos, cero tirones)",
@@ -35,7 +162,7 @@
       "32,138 shaders SPIR-V precompilados offline (0 omitidos) + fallback Vulkan compute para NDSR de Switch 2",
       "Detección automática de idioma PS5, cinemáticas 4K VP9 y audio estéreo 48 kHz (0 cortes)",
       "Gestor de Save Games por usuario (Importar/Exportar) + Extractor de Logs a GitHub Issues en 1 clic",
-      "Builder Linux AppImage y Windows x64 + ShadowMountPlus .ffpkg (UFS2) y Archivos Sueltos"
+      "AppImage Linux headless + PS5RecompHub universal (Windows y Linux) + ShadowMountPlus .ffpkg (UFS2)"
     ],
     "summary_en": "Native PS5 static recompilation of Xenoblade Chronicles 3 – Switch 2 Edition (v3.0.0) built on oakosb/xc3-ns2-recomp (nxrecomp/nxrt). Verified across 1 hour of continuous gameplay at 1440p → 4K (~50 FPS avg, zero stutters, 0 crashes) with Native 4K support. Deeper late-game zones still need testing — PRs and bug reports are welcome!",
     "summary_es": "Recompilación estática nativa para PS5 de Xenoblade Chronicles 3 – Switch 2 Edition (v3.0.0) sobre la base oakosb/xc3-ns2-recomp (nxrecomp/nxrt). Verificado en 1 hora continua a 1440p → 4K (~50 FPS prom., cero tirones, 0 crashes) con opción 4K nativo. ¡PRs y reportes de zonas avanzadas son bienvenidos!"
@@ -58,28 +185,28 @@
     "youtube_id": "cJYg5x87V6c",
     "status": "playable",
     "resolution": "1440p → 4K / Native 4K",
-    "fps": "55–60 FPS · TAAU / FSR 1",
+    "fps": "57–60 FPS · TAAU / FSR 1",
     "accent": "#1e6e7a",
     "accent2": "#d4af37",
     "badges": ["60fps", "ffpkg", "builders"],
     "highlights_en": [
-      "Real PS5 hardware gameplay verified at 55–60 FPS (1440p → 4K TAAU temporal, zero crashes)",
-      "1440p → 4K (Recommended) + FSR 1 (EASU + RCAS) / NIS & Native 4K option",
+      "Real PS5 hardware verified at 57–60 FPS (1440p → 4K native, including heavy towns, 0 crashes)",
+      "Low-level PS5 Zen 2 optimizations (-O2 -march=znver2, L3 CCX co-pinning, RDTSC clock, AVX2 memcmp, -1.2 GB VRAM)",
       "12,009 offline pre-translated SPIR-V shaders + GPU ASTC→BC7 on RADV NAVI21 Vulkan 1.4",
-      "Automatic PS5 console language detection, DualSense support & custom QWERTY OSK",
-      "Fire Emblem Control Deck (L1+R1+OPTIONS) + 3-state 5-pos FPS HUD (L3+R3)",
-      "Linux AppImage Builder with 1-click Fast Update (loose files recommended) & .ffpkg support"
+      "Automatic PS5 language detection, DualSense QWERTY OSK & live PlayStation/Switch button layout toggle",
+      "Fire Emblem Control Deck (L1+R1+OPTIONS) + 3-state 5-pos FPS HUD (L3+R3) + RomFS translation mods",
+      "Headless Linux AppImage + universal PS5RecompHub with 1-click Fast Update & .ffpkg support"
     ],
     "highlights_es": [
-      "Gameplay real en PS5 verificado a 55–60 FPS (1440p → 4K TAAU temporal, cero crashes)",
-      "1440p → 4K (Recomendado) + FSR 1 (EASU + RCAS) / NIS y opción 4K nativo",
+      "Gameplay real en PS5 verificado a 57–60 FPS (1440p → 4K nativo, incluso en zonas pesadas, 0 crashes)",
+      "Optimizaciones PS5 Zen 2 (-O2 -march=znver2, co-pinning L3 CCX, reloj RDTSC, AVX2 memcmp, -1.2 GB VRAM)",
       "12,009 shaders SPIR-V precompilados offline + ASTC→BC7 por GPU en RADV NAVI21 Vulkan 1.4",
-      "Detección automática de idioma PS5, soporte DualSense y teclado QWERTY en pantalla",
-      "Control Deck Fire Emblem (L1+R1+OPTIONS) + HUD de FPS en 3 modos / 5 pos. (L3+R3)",
-      "Builder Linux AppImage con Fast Update en 1 clic (archivos sueltos recomendados) y soporte .ffpkg"
+      "Autodetección de idioma PS5, teclado QWERTY DualSense y cambio en vivo de layout PlayStation/Switch",
+      "Control Deck Fire Emblem (L1+R1+OPTIONS) + HUD de FPS 3 modos / 5 pos. (L3+R3) + mods RomFS de traducción",
+      "AppImage Linux headless + PS5RecompHub universal con Fast Update en 1 clic y soporte .ffpkg"
     ],
-    "summary_en": "Native PlayStation 5 static recompilation of Fire Emblem: Fortune's Weave (Switch 2 v131072) built on ObeliskChamber (nxrecomp/nxrt). Verified on real PS5 hardware at 1440p → 4K (55–60 FPS) with offline SPIR-V shaders, automatic PS5 language detection, DualSense OSK, and 1-click loose-folder Fast Updates.",
-    "summary_es": "Recompilación estática nativa para PlayStation 5 de Fire Emblem: Fortune's Weave (Switch 2 v131072) sobre ObeliskChamber (nxrecomp/nxrt). Verificado en PS5 real a 1440p → 4K (55–60 FPS) con shaders SPIR-V offline, autodetección de idioma PS5, teclado DualSense y Fast Updates en 1 clic."
+    "summary_en": "Native PlayStation 5 static recompilation of Fire Emblem: Fortune's Weave (Switch 2 v131072) built on ObeliskChamber (nxrecomp/nxrt). Verified on real PS5 hardware at 1440p → 4K native (57–60 FPS sustained even in heavy towns) with Zen 2 L3 CCX optimizations, offline SPIR-V shaders, live PlayStation/Switch button layout toggle, and RomFS translation mod support.",
+    "summary_es": "Recompilación estática nativa para PlayStation 5 de Fire Emblem: Fortune's Weave (Switch 2 v131072) sobre ObeliskChamber (nxrecomp/nxrt). Verificado en PS5 real a 1440p → 4K nativo (57–60 FPS sostenidos incluso en zonas pesadas) con optimizaciones Zen 2 L3 CCX, shaders SPIR-V offline, cambio en vivo de botones PlayStation/Switch y soporte para mods RomFS."
   },
   {
     "id": "bayo2",
@@ -107,14 +234,14 @@
       "26,299 offline prewarmed SPIR-V shaders (zero runtime compile stalls)",
       "Sapphire & Gold Control Deck (Touchpad + Options) + 6-pos FPS HUD (L3 + R3)",
       "GameBanana Mod Browser (ID 6745) + auto-staged DS4 button prompts",
-      "Linux AppImage & Windows x64 Desktop Builder + ShadowMountPlus .ffpkg"
+      "Headless Linux AppImage + universal PS5RecompHub (Windows & Linux) + ShadowMountPlus .ffpkg"
     ],
     "highlights_es": [
       "1440p y 4K a 60 FPS en PS5 real (RADV NAVI21, Vulkan 1.4)",
       "26,299 shaders SPIR-V precompilados offline (cero tirones al compilar)",
       "Control Deck Azul Zafiro y Dorado (Touchpad + Options) + HUD FPS 6 pos (L3 + R3)",
       "Catálogo de Mods GameBanana (ID 6745) + botones PS4 automáticos",
-      "Builder Linux AppImage y Windows x64 + ShadowMountPlus .ffpkg"
+      "AppImage Linux headless + PS5RecompHub universal (Windows y Linux) + ShadowMountPlus .ffpkg"
     ],
     "summary_en": "Native PS5 static recompilation of Bayonetta 2 with offline Maxwell-to-SPIR-V shader prewarm, cutscene-safe native pause, and PlayStation button prompts.",
     "summary_es": "Recompilación estática nativa para PS5 de Bayonetta 2 con precompilación offline de shaders Maxwell a SPIR-V, pausa nativa en cinemáticas y botones de PlayStation."
@@ -146,17 +273,17 @@
       "Umbran PS5 Control Deck with native pause injection & audio sync",
       "GameBanana Mod Browser (ID 17404) + DS4 button prompts support",
       "Single-file ShadowMountPlus .ffpkg (UFS2) & FTP one-click deploy",
-      "Bilingual Linux AppImage & Windows x64 Desktop Builder"
+      "Headless Linux AppImage + universal PS5RecompHub (Windows & Linux)"
     ],
     "highlights_es": [
       "Recompilación estática nativa 1440p–4K a 60 FPS (sin requerir FrameGen)",
       "Control Deck Umbran con pausa nativa integrada y audio sincronizado",
       "Catálogo de Mods GameBanana (ID 17404) + soporte de botones DS4",
       "Imagen única ShadowMountPlus .ffpkg (UFS2) y deploy FTP en un clic",
-      "Builder bilingüe en Linux AppImage y Windows x64"
+      "AppImage Linux headless + PS5RecompHub universal (Windows y Linux)"
     ],
-    "summary_en": "Native PlayStation 5 static recompilation port and Desktop Builder for Bayonetta 3 running at crisp 1440p–4K 60 FPS with full mod support.",
-    "summary_es": "Port de recompilación estática nativa para PlayStation 5 y Desktop Builder para Bayonetta 3 corriendo a 1440p–4K 60 FPS con soporte completo de mods."
+    "summary_en": "Native PlayStation 5 static recompilation port for Bayonetta 3 running at crisp 1440p–4K 60 FPS with full mod support, built via universal PS5RecompHub.",
+    "summary_es": "Port de recompilación estática nativa para PlayStation 5 de Bayonetta 3 corriendo a 1440p–4K 60 FPS con soporte completo de mods, compilado con PS5RecompHub universal."
   },
   {
     "id": "eow",
@@ -185,14 +312,14 @@
       "Multi-threaded 1080p VP9 WebM cutscene & title playback",
       "Tri-Rod PS5 Control Deck + live FPS & swapchain HUD (L3 + R3)",
       "Offline SPIR-V shader pack & DualSense button prompts overlay",
-      "All-in-one ShadowMountPlus .ffpkg (~12 GiB) & Desktop Builder"
+      "All-in-one ShadowMountPlus .ffpkg (~12 GiB) & universal PS5RecompHub"
     ],
     "highlights_es": [
       "59.9 FPS estables en 1440p (verificado 35 min / 128K frames sin crashes)",
       "Reproducción multi-hilo de cinemáticas VP9 WebM en 1080p",
       "Control Deck Tri-Rod + HUD de FPS y resolución en vivo (L3 + R3)",
       "Paquete de shaders SPIR-V offline + overlay de botones DualSense",
-      "Imagen única ShadowMountPlus .ffpkg (~12 GiB) y Desktop Builder"
+      "Imagen única ShadowMountPlus .ffpkg (~12 GiB) y PS5RecompHub universal"
     ],
     "summary_en": "Locked 60 FPS PlayStation 5 static recompilation of Echoes of Wisdom with native HDMI 1080p/1440p/4K output and zero VFS stalls.",
     "summary_es": "Recompilación estática para PlayStation 5 de Echoes of Wisdom a 60 FPS estables con salida HDMI 1080p/1440p/4K y cero tirones de lectura."
@@ -214,27 +341,27 @@
     "supports_hud_position": true,
     "youtube_id": "C5QcrYLld-0",
     "status": "playable",
-    "resolution": "1080p / 1440p",
-    "fps": "60 FPS",
+    "resolution": "1440p / 4K FSR",
+    "fps": "60 FPS Native",
     "accent": "#f59e0b",
     "accent2": "#38bdf8",
     "badges": ["60fps", "ffpkg", "builders"],
     "highlights_en": [
-      "Native PS5 static recompilation on Mesa RADV NAVI21 (1080p @ 60 FPS)",
-      "Offline SPIR-V shader cache & DualSense controller integration",
-      "PS5 Control Deck & live performance HUD",
-      "ShadowMountPlus .ffpkg (UFS2) single-file packaging",
-      "Bilingual Desktop Builder for Linux & Windows"
+      "PS5 Fat/Slim verified: 1440p Native & 1440p → 4K FSR 1 (EASU + RCAS) @ 60 FPS (Frame Gen OFF)",
+      "Async FIFO vk_submit_thread + lock-free texture slots (~58–60 FPS combat, 0 FATALs)",
+      "Full KTGL offline SPIR-V shader cache (root.rdb + system.rdb) & DualSense prompts",
+      "Zonai PS5 Control Deck, live telemetry HUD & ShadowMountPlus .ffpkg (UFS2)",
+      "Headless Linux AppImage + universal PS5RecompHub for Windows & Linux"
     ],
     "highlights_es": [
-      "Recompilación estática nativa para PS5 en Mesa RADV NAVI21 (1080p a 60 FPS)",
-      "Caché de shaders SPIR-V offline e integración nativa con DualSense",
-      "Control Deck PS5 y HUD de rendimiento en vivo",
-      "Empaquetado todo-en-uno ShadowMountPlus .ffpkg (UFS2)",
-      "Desktop Builder bilingüe para Linux y Windows"
+      "Verificado en PS5 Fat/Slim: 1440p Nativo y 1440p → 4K FSR 1 (EASU + RCAS) a 60 FPS (sin FrameGen)",
+      "Hilo FIFO asíncrono vk_submit_thread + slots de texturas lock-free (~58–60 FPS en combate, 0 FATALs)",
+      "Caché SPIR-V offline completa KTGL (root.rdb + system.rdb) y botones DualSense",
+      "Control Deck Zonai PS5, HUD de telemetría en vivo y ShadowMountPlus .ffpkg (UFS2)",
+      "AppImage Linux headless + PS5RecompHub universal para Windows y Linux"
     ],
-    "summary_en": "High-density Musou action brought natively to PlayStation 5 with RADV Vulkan rendering, DualSense haptics, and streamlined .ffpkg packaging.",
-    "summary_es": "Acción Musou nativa en PlayStation 5 con renderizado RADV Vulkan, soporte DualSense y empaquetado simplificado en .ffpkg."
+    "summary_en": "High-density Musou action brought natively to PlayStation 5 (Mesa RADV NAVI21) at 1440p native and 4K FSR (1440p → 4K) @ 60 FPS with Frame Gen OFF, DualSense haptics, and .ffpkg packaging.",
+    "summary_es": "Acción Musou nativa en PlayStation 5 (Mesa RADV NAVI21) a 1440p nativo y 4K FSR (1440p → 4K) a 60 FPS sin FrameGen, con soporte DualSense y empaquetado .ffpkg."
   },
   {
     "id": "orbitals",
@@ -264,14 +391,14 @@
       "Locked 30 FPS sim + Vulkan 2x Optical-Flow FrameGen (60.0 FG2X HDMI)",
       "100.0% real-time Wwise audio verified over continuous 1440p sessions",
       "Live resolution switching & dual-mode Mini/Compact HUD",
-      "All-in-one ShadowMountPlus .ffpkg & Desktop Builder"
+      "All-in-one ShadowMountPlus .ffpkg & universal PS5RecompHub"
     ],
     "highlights_es": [
       "Título de Unreal Engine 5 nativo en PS5 en 1P y pantalla dividida 2P",
       "Simulación estable a 30 FPS + FrameGen Vulkan 2x Optical-Flow (60 FG2X)",
       "Audio Wwise al 100% en tiempo real verificado en sesiones largas a 1440p",
       "Cambio de resolución en vivo y HUD dual Mini/Compacto",
-      "Imagen única ShadowMountPlus .ffpkg y Desktop Builder"
+      "Imagen única ShadowMountPlus .ffpkg y PS5RecompHub universal"
     ],
     "summary_en": "Static recompilation of Unreal Engine 5 co-op adventure Orbitals on PS5 featuring custom Vulkan 2x optical-flow Frame Generation and full 2-player split-screen.",
     "summary_es": "Recompilación estática del juego cooperativo en Unreal Engine 5 Orbitals para PS5 con Frame Generation Vulkan 2x y pantalla dividida para 2 jugadores."
@@ -284,35 +411,36 @@
     "repo": "Cloudiny/dkb-ps5-recomp",
     "has_gui": false,
     "default_res": "2560x1440",
-    "default_fps_cap": 30,
-    "default_framegen": "fsr3",
+    "default_fps_cap": 60,
+    "default_framegen": "off",
     "default_fps_hud": true,
     "default_hud_pos": "top_center",
     "supports_framegen": true,
     "supports_fps_hud": true,
     "supports_hud_position": true,
     "status": "playable",
-    "resolution": "1080p / 1440p",
-    "fps": "55–60 FPS + FG2X",
+    "resolution": "1440p / 4K FSR3",
+    "fps": "60 FPS Native",
+    "youtube_id": "MXZA_J6WX7M",
     "accent": "#eab308",
     "accent2": "#22c55e",
     "badges": ["60fps", "framegen", "ffpkg", "builders"],
     "highlights_en": [
-      "Verified on PS5 Fat & Slim at 1080p (54–58 FPS) & 1440p (50–56 FPS)",
-      "AMD FSR 3.1 upscaling + optional 2x Frame Generation",
-      "Zero offline shader misses & per-user PS5 save isolation",
-      "DualSense prompts & single-file ShadowMountPlus .ffpkg (UFS2)",
-      "Full Linux & Windows Desktop Builder"
+      "PS5 Fat/Slim verified: 1440p FSR 3.1 Quality @ locked 60 FPS (59.9 avg, Frame Gen OFF)",
+      "4K (3840x2160) FSR 3.1 Quality @ 45–60 FPS (~55 avg) native + optional 2x FrameGen",
+      "Zen 2 CCX-pinned 4-thread RADV replay, AVX2 memcmp, RDTSC clock & piecewise-DM heap guard",
+      "Zero-stall shader cache, DualSense prompts, per-user PS5 saves & ShadowMountPlus .ffpkg",
+      "Headless Linux AppImage + universal PS5RecompHub with Fast Update (--eboot-only)"
     ],
     "highlights_es": [
-      "Verificado en PS5 Fat y Slim a 1080p (54–58 FPS) y 1440p (50–56 FPS)",
-      "Reescalado AMD FSR 3.1 + Frame Generation 2x opcional",
-      "Cero misses de shaders offline y guardado aislado por usuario en PS5",
-      "Botones DualSense e imagen única ShadowMountPlus .ffpkg (UFS2)",
-      "Desktop Builder completo para Linux y Windows"
+      "Verificado en PS5 Fat/Slim: 1440p FSR 3.1 Quality a 60 FPS clavados (59.9 avg, sin FrameGen)",
+      "4K (3840x2160) FSR 3.1 Quality a 45–60 FPS (~55 avg) nativos + FrameGen 2x opcional",
+      "Replay RADV 4 hilos con afinidad Zen 2 CCX, memcmp AVX2, reloj RDTSC y heap guard DM",
+      "Shaders sin tirones, botones DualSense, saves aislados por usuario PS5 y .ffpkg",
+      "AppImage Linux headless + PS5RecompHub universal con Fast Update (--eboot-only)"
     ],
-    "summary_en": "Flagship PS5 Fat/Slim static recompilation port of Donkey Kong Bananza powered by Mesa RADV, AMD FSR 3.1, and zero-stall offline shader packs.",
-    "summary_es": "Port insignia de recompilación estática de Donkey Kong Bananza para PS5 Fat/Slim con Mesa RADV, AMD FSR 3.1 y shaders precompilados sin tirones."
+    "summary_en": "Flagship PS5 Fat/Slim static recompilation of Donkey Kong Bananza running at locked 60 FPS in 1440p FSR 3.1 Quality (Frame Gen OFF) and ~55 FPS native in 4K FSR 3.1 Quality.",
+    "summary_es": "Port insignia de recompilación estática de Donkey Kong Bananza en PS5 Fat/Slim a 60 FPS clavados en 1440p FSR 3.1 Quality (sin FrameGen) y ~55 FPS nativos en 4K FSR 3.1 Quality."
   },
   {
     "id": "totk",
@@ -323,33 +451,33 @@
     "has_gui": false,
     "default_res": "2560x1440",
     "default_fps_cap": 60,
-    "default_framegen": "fsr3",
+    "default_framegen": "off",
     "default_fps_hud": true,
     "default_hud_pos": "top_right",
-    "supports_framegen": true,
+    "supports_framegen": false,
     "supports_fps_hud": true,
     "supports_hud_position": true,
     "status": "playable",
-    "resolution": "1440p",
-    "fps": "120Hz (FSR 3.1.5)",
+    "resolution": "1440p / 4K Native",
+    "fps": "60 FPS Native",
     "accent": "#10b981",
     "accent2": "#fbbf24",
-    "badges": ["framegen", "mods", "ffpkg", "builders"],
+    "badges": ["60fps", "mods", "ffpkg", "builders"],
     "highlights_en": [
-      "Native PS5 static recompilation targeting 1440p @ 120Hz HDMI",
-      "AMD FSR 3.1.5 Frame Generation + custom PS5 Control Deck",
-      "38 custom PS5 Trophies & full DualSense integration",
-      "Built-in GameBanana Mod Browser directly inside the Builder",
-      "All-in-one Linux AppImage & Windows Desktop Builder"
+      "True 4K Native (3840x2160) & 1440p @ locked 60 FPS on PS5 (no FrameGen required)",
+      "Minimalist PS5 menu + Zonai 5-direction FPS HUD (L3+R3 4-state cycle) & auto PS5 language",
+      "38 custom PS5 Trophies & full DualSense gyro/rumble integration",
+      "Built-in GameBanana Mod Browser & native unencrypted .nup/.nx container support",
+      "Headless Linux AppImage + universal PS5RecompHub with Fast Update (--eboot-only)"
     ],
     "highlights_es": [
-      "Recompilación estática nativa para PS5 a 1440p y 120Hz HDMI",
-      "AMD FSR 3.1.5 Frame Generation + Control Deck nativo para PS5",
-      "38 trofeos personalizados de PS5 e integración completa con DualSense",
-      "Explorador de Mods de GameBanana integrado en el Builder",
-      "Builder todo-en-uno en Linux AppImage y Windows"
+      "4K Nativo real (3840x2160) y 1440p a 60 FPS clavados en PS5 (sin FrameGen)",
+      "Menú PS5 minimalista + HUD Zonai en 5 direcciones (ciclo L3+R3) e idioma automático PS5",
+      "38 trofeos personalizados de PS5 e integración completa DualSense (giroscopio y vibración)",
+      "Explorador de Mods GameBanana y soporte nativo para contenedores .nup / .nx desencriptados",
+      "AppImage Linux headless + PS5RecompHub universal con Fast Update (--eboot-only)"
     ],
-    "summary_en": "Ambitious native PS5 port of Tears of the Kingdom featuring 1440p @ 120Hz output, AMD FSR 3.1.5 Frame Gen, 38 PS5 trophies, and integrated GameBanana mods.",
-    "summary_es": "Ambicioso port nativo para PS5 de Tears of the Kingdom con salida 1440p a 120Hz, AMD FSR 3.1.5 Frame Gen, 38 trofeos de PS5 y mods de GameBanana integrados."
+    "summary_en": "Flagship native PS5 static recompilation of Tears of the Kingdom running at true 4K Native / 1440p @ 60 FPS with Zonai 5-direction HUD, 38 PS5 trophies, and GameBanana mods.",
+    "summary_es": "Port insignia nativo para PS5 de Tears of the Kingdom a 4K Nativo / 1440p y 60 FPS clavados, con HUD Zonai en 5 direcciones, 38 trofeos de PS5 y mods de GameBanana."
   }
 ]

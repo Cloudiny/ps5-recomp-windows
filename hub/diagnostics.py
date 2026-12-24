@@ -206,6 +206,22 @@ def run_environment_doctor(
         else:
             items.append(CheckItem("tools", "Host Toolchain", "ok", f"Ready ({', '.join(found_tools)})."))
 
+        import importlib.util
+
+        missing_py = [pkg for pkg in ("unicorn", "capstone") if importlib.util.find_spec(pkg) is None]
+        if missing_py:
+            items.append(
+                CheckItem(
+                    "py_lifter",
+                    "Python Lifter Deps",
+                    "warn",
+                    f"Optional/port-specific missing: {', '.join(missing_py)}",
+                    f"Install with: python3 -m pip install --user {' '.join(missing_py)} (needed by EoW / HW:AoI).",
+                )
+            )
+        else:
+            items.append(CheckItem("py_lifter", "Python Lifter Deps", "ok", "Ready (unicorn, capstone)."))
+
     if dump_dir is not None:
         items.append(validate_dump_dir(dump_dir))
 
