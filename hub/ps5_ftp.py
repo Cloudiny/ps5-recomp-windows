@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import stat
+import struct
 import tempfile
 import zipfile
 from collections.abc import Callable
@@ -46,8 +47,76 @@ _ALWAYS_UPLOAD_NAMES: frozenset[str] = frozenset(
         "shader-cache.pack",
     }
 )
+_SHADER_PACK_MAGICS: tuple[bytes, ...] = (b"TKSPACK1", b"NXSPACK1", b"B2SPACK1")
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
 _UNSAFE_SEGMENT_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def inspect_shader_pack_file(pack_path: Path) -> str | None:
+    """Return an error reason if *pack_path* is an empty/corrupt shader-cache.pack, else None."""
+    try:
+        size = pack_path.stat().st_size
+    except OSError:
+        return None
+    if size == 0:
+        return (
+            f"Built shader cache pack '{pack_path.name}' is empty (0 bytes). "
+            "Deploying an empty shader cache causes a black screen on PS5."
+        )
+    try:
+        with pack_path.open("rb") as fp:
+            head = fp.read(16)
+    except OSError:
+        return None
+    if any(head.startswith(m) for m in _SHADER_PACK_MAGICS):
+        if len(head) < 16:
+            return (
+                f"Built shader cache pack '{pack_path.name}' has a truncated header ({len(head)} bytes)."
+            )
+        count = struct.unpack_from("<I", head, 8)[0]
+        if count == 0:
+            return (
+                f"Built shader cache pack '{pack_path.name}' contains 0 translated shaders. "
+                "Deploying an empty shader cache causes a black screen on PS5 — "
+                "update the port engine or rebuild with shader pre-translation enabled."
+            )
+    return None
+
+
+def validate_built_shader_packs(
+    title_dir: Path | None,
+    *,
+    data_slug: str = "",
+) -> str | None:
+    """Scan *title_dir* and sibling data dirs for empty shader-cache.pack files.
+
+    Returns an error string if an empty/broken pack is detected, or ``None`` if OK
+    (or if no ``shader-cache.pack`` was produced, e.g. eboot-only builds).
+    """
+    if title_dir is None:
+        return None
+    candidates: list[Path] = [
+        title_dir / "shader-cache" / "shader-cache.pack",
+        title_dir / "shader_cache" / "shader-cache.pack",
+    ]
+    parent = title_dir.parent
+    if data_slug:
+        for dir_name in (data_slug, f"data_{data_slug.replace('-', '_')}"):
+            candidates.append(parent / dir_name / "shader-cache" / "shader-cache.pack")
+            candidates.append(parent / dir_name / "shader_cache" / "shader-cache.pack")
+    candidates.append(parent / "shader-cache" / "shader-cache.pack")
+    candidates.append(parent / "shader_cache" / "shader-cache.pack")
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand.is_file():
+            err = inspect_shader_pack_file(cand)
+            if err:
+                return err
+    return None
 
 
 class ProtectedSavePathError(PermissionError, ValueError):
@@ -967,6 +1036,13 @@ def deploy_title(
                             write=True,
                         )
                         planned.append((sf, rel, remote_path))
+
+        if not fast_update:
+            for local_file, _rel, _remote in planned:
+                if local_file.name == "shader-cache.pack":
+                    pack_err = inspect_shader_pack_file(local_file)
+                    if pack_err:
+                        raise RuntimeError(pack_err)
 
         summary = DeploySummary(
             title_id=title_id,

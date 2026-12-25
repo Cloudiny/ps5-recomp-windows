@@ -563,10 +563,10 @@ def test_fast_update_pulsing_cta_conditions(tmp_path: Path, monkeypatch: pytest.
         assert "⚡" in ws._fast_update_btn.text()
         assert ws._cta_pulse_timer.isActive() is True
 
-        # 4) Checking .ffpkg switches recommendation to Build PS5 (ffpkg can't fast-update loose eboot)
-        ws._ffpkg_check.setChecked(True)
+        # 4) Existing PS5 .ffpkg install switches recommendation to Build PS5 (ffpkg can't fast-update loose eboot)
+        ws.set_ps5_installed_version("v0.5.2", install_mode="ffpkg")
         assert ws._recommended_cta_target() == "build"
-        ws._ffpkg_check.setChecked(False)
+        ws.set_ps5_installed_version("v0.5.2", install_mode="loose")
         assert ws._recommended_cta_target() == "fast_update"
 
         # 5) Full rebuild required -> Build PS5 pulses

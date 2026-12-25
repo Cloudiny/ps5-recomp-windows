@@ -759,14 +759,18 @@ def test_workspace_no_duplicate_controls_smart_deploy_and_appimage_output_root(
         _pump_until(lambda: len(title_calls) == 2 and not ws.is_busy())
         assert title_calls == [False, True]
 
-        # When Pack .ffpkg is checked AND <TITLE_ID>.ffpkg exists -> smart deploy uses deploy_ffpkg()
+        # Single-file .ffpkg build option is removed (loose files only; next major version runs natively on PS5)
+        assert ws._ffpkg_check.isVisible() is False
+        assert ws._ffpkg_check.isEnabled() is False
+        assert ws._ffpkg_check.isChecked() is False
+        # Even if a stale .ffpkg exists locally, smart deploy always uploads loose files
         ffpkg_file = custom_out / "fefw" / f"{fefw.title_id}.ffpkg"
         ffpkg_file.parent.mkdir(parents=True, exist_ok=True)
         ffpkg_file.write_bytes(b"FFPKG")
-        ws._ffpkg_check.setChecked(True)
         ws._deploy_btn.click()
-        _pump_until(lambda: len(ffpkg_calls) == 1 and not ws.is_busy())
-        assert ffpkg_calls == [ffpkg_file]
+        _pump_until(lambda: len(title_calls) == 3 and not ws.is_busy())
+        assert title_calls == [False, True, False]
+        assert ffpkg_calls == []
     finally:
         ws.shutdown_workers()
         ws.close()
@@ -823,9 +827,10 @@ def test_workspace_mods_tab_autoloads_gamebanana_and_artwork_fetches_url(
     try:
         ws.set_port(totk)
 
-        # Pack .ffpkg checkbox & Output Folder show clear visible tips (fast updates + SSD/NVMe speed)
-        ffpkg_note = (ws._ffpkg_check.text() + " " + ws._ffpkg_hint_lbl.text()).lower()
-        assert "unchecked" in ffpkg_note and "fast" in ffpkg_note
+        # Loose-files-only notice & Output Folder show clear visible tips (no .ffpkg + native PS5 notice + SSD/NVMe)
+        ffpkg_note = ws._ffpkg_hint_lbl.text().lower()
+        assert "loose files" in ffpkg_note and "ps5" in ffpkg_note and ".ffpkg" in ffpkg_note
+        assert ws._ffpkg_check.isVisible() is False and ws._ffpkg_check.isEnabled() is False
         assert "ssd" in ws._out_disk_hint_lbl.text().lower() and "hdd" in ws._out_disk_hint_lbl.text().lower()
 
         # mode="none" with existing saves MUST NOT display "Installed (none)"
@@ -1175,11 +1180,10 @@ def test_button_by_button_ui_regression_all_home_and_workspace_controls(
                 btn.click()
                 app.processEvents()
 
-        # Pack .ffpkg checkbox toggles cleanly without crashing
-        ws._ffpkg_check.click()
-        app.processEvents()
-        ws._ffpkg_check.setChecked(False)
-        app.processEvents()
+        # Pack .ffpkg checkbox is removed/hidden & disabled (loose files only)
+        assert ws._ffpkg_check.isVisible() is False
+        assert ws._ffpkg_check.isEnabled() is False
+        assert ws._ffpkg_check.isChecked() is False
 
         # Cycle every visible tab in workspace without error
         for tab_key in list(ws._tab_bar.visible_tab_keys()):

@@ -885,21 +885,12 @@ def test_ffpkg_warning_popup_handles_port_without_version_attr(monkeypatch):
     ws.set_port(port)
     seen = []
 
-    def fake_warn(parent, title, text, *args, **kwargs):
-        seen.append((title, text))
-        return QMessageBox.StandardButton.No
-
-    monkeypatch.setattr(QMessageBox, "warning", fake_warn)
-    ws._ffpkg_check.setChecked(True)
-    ws._on_ffpkg_clicked(True)
-    assert len(seen) == 1
-    assert "v0.x.x" in seen[0][1]
+    # Single-file .ffpkg build option is removed from the workspace UI (loose files only)
+    assert ws._ffpkg_check.isVisible() is False
+    assert ws._ffpkg_check.isEnabled() is False
     assert ws._ffpkg_check.isChecked() is False
-
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.Yes)
-    ws._ffpkg_check.setChecked(True)
-    ws._on_ffpkg_clicked(True)
-    assert ws._ffpkg_check.isChecked() is True
+    hint = ws._ffpkg_hint_lbl.text().lower()
+    assert "loose files" in hint and "ps5" in hint and "not be supported" in hint
     ws.close()
 
 
@@ -998,9 +989,6 @@ def test_estimate_build_disk_space_loose_vs_ffpkg_and_blocks_low_space(tmp_path,
     ws.set_port(port)
     ws._dump_edit.setText(str(dump))
     ws._out_edit.setText(str(out))
-    ws._ffpkg_check.blockSignals(True)
-    ws._ffpkg_check.setChecked(True)
-    ws._ffpkg_check.blockSignals(False)
 
     warnings = []
     monkeypatch.setattr(gw, "estimate_build_disk_space", lambda *a, **kw: est_ffpkg)
@@ -1009,7 +997,7 @@ def test_estimate_build_disk_space_loose_vs_ffpkg_and_blocks_low_space(tmp_path,
     ws._start_build("build")
     assert len(warnings) == 1
     assert warnings[0][0] == "Not Enough Disk Space"
-    assert "Unchecking 'Pack .ffpkg'" in warnings[0][1]
+    assert "Loose files" in warnings[0][1]
     ws.close()
 
 
@@ -1499,6 +1487,50 @@ def test_oom_sigkill_hint_and_safe_shader_worker_capping() -> None:
     # Non-OOM errors stay untouched
     plain = "RuntimeError: missing file"
     assert wsl_entry_bridge.format_oom_hint(plain, is_windows=True) == plain
+
+
+def test_empty_shader_cache_pack_guard(tmp_path: Path) -> None:
+    """Empty (0-byte or 0-entry TKSPACK1/NXSPACK1) shader-cache.pack fails fast before deploy."""
+    import struct
+    from hub.ps5_ftp import inspect_shader_pack_file, validate_built_shader_packs
+
+    # 1. 0-byte file -> rejected
+    empty_pack = tmp_path / "empty.pack"
+    empty_pack.write_bytes(b"")
+    err_zero = inspect_shader_pack_file(empty_pack)
+    assert err_zero is not None and "0 bytes" in err_zero
+
+    # 2. TKSPACK1 with count=0 -> rejected
+    zero_count_pack = tmp_path / "zero_count.pack"
+    zero_count_pack.write_bytes(b"TKSPACK1" + struct.pack("<II", 0, 0))
+    err_cnt = inspect_shader_pack_file(zero_count_pack)
+    assert err_cnt is not None and "0 translated shaders" in err_cnt
+
+    # 3. NXSPACK1 truncated header -> rejected
+    trunc_pack = tmp_path / "trunc.pack"
+    trunc_pack.write_bytes(b"NXSPACK1\x00\x00")
+    err_trunc = inspect_shader_pack_file(trunc_pack)
+    assert err_trunc is not None and "truncated" in err_trunc
+
+    # 4. Valid TKSPACK1 with count=42 -> accepted
+    valid_pack = tmp_path / "valid.pack"
+    valid_pack.write_bytes(b"TKSPACK1" + struct.pack("<II", 42, 0) + b"\x00" * 64)
+    assert inspect_shader_pack_file(valid_pack) is None
+
+    # 5. validate_built_shader_packs catches sibling data_<slug>/shader-cache/shader-cache.pack
+    out_root = tmp_path / "build_out"
+    title_dir = out_root / "PPSA99202-vulkan"
+    title_dir.mkdir(parents=True)
+    sib_sc = out_root / "data_hwai_ps5" / "shader-cache"
+    sib_sc.mkdir(parents=True)
+    (sib_sc / "shader-cache.pack").write_bytes(b"TKSPACK1" + struct.pack("<II", 0, 0))
+    sib_err = validate_built_shader_packs(title_dir, data_slug="hwai-ps5")
+    assert sib_err is not None and "0 translated shaders" in sib_err
+
+    # 6. Replacing with non-empty pack clears the error
+    (sib_sc / "shader-cache.pack").write_bytes(b"TKSPACK1" + struct.pack("<II", 12, 0))
+    assert validate_built_shader_packs(title_dir, data_slug="hwai-ps5") is None
+
 
 
 

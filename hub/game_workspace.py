@@ -616,7 +616,7 @@ class GameWorkspaceWidget(QWidget):
         p_grid.addWidget(QLabel("Output Folder:", paths_box), 1, 0)
         self._out_edit = QLineEdit(paths_box)
         self._out_edit.setPlaceholderText(str(default_output_root()))
-        self._out_edit.setToolTip("Destination folder for compiled PS5 files and .ffpkg packages.")
+        self._out_edit.setToolTip("Destination folder for compiled PS5 loose files.")
         self._out_edit.textChanged.connect(self._persist_port_paths)
         p_grid.addWidget(self._out_edit, 1, 1)
         self._out_btn = QPushButton("Browse Folder...", paths_box)
@@ -685,17 +685,19 @@ class GameWorkspaceWidget(QWidget):
 
         self._prompts_check = QCheckBox("PlayStation Prompts", opts_box)
         self._prompts_check.setChecked(True)
-        self._ffpkg_check = QCheckBox("Pack .ffpkg (Single File)", opts_box)
-        self._ffpkg_check.setToolTip(
-            "Package the PS5 build into a single .ffpkg image. Leave unchecked (loose files) for fast eboot.bin updates."
-        )
-        self._ffpkg_check.clicked.connect(self._on_ffpkg_clicked)
-        self._ffpkg_check.toggled.connect(
-            lambda _c: (self._refresh_preflight_estimate(), self._refresh_update_banner(), self._refresh_cta_highlight())
-        )
+        # Single-file .ffpkg build option removed: loose files only (next major version runs natively on PS5 without .ffpkg).
+        self._ffpkg_check = QCheckBox("Pack .ffpkg (Removed)", opts_box)
+        self._ffpkg_check.setChecked(False)
+        self._ffpkg_check.setEnabled(False)
+        self._ffpkg_check.setVisible(False)
         self._dump_edit.textChanged.connect(lambda _t: self._refresh_preflight_estimate())
         self._out_edit.textChanged.connect(lambda _t: self._refresh_preflight_estimate())
-        self._ffpkg_hint_lbl = QLabel("Tip: leave unchecked (loose files) for fast eboot.bin updates.", opts_box)
+        self._ffpkg_hint_lbl = QLabel(
+            "Output format: Loose Files only (fast eboot.bin updates). Single-file .ffpkg has been removed — "
+            "the next major version will run natively on PS5, where .ffpkg will not be supported.",
+            opts_box,
+        )
+        self._ffpkg_hint_lbl.setWordWrap(True)
         self._ffpkg_hint_lbl.setStyleSheet("color: #f5c542; font-size: 11px; font-weight: 600;")
         self._auto_deploy_check = QCheckBox("Auto-Deploy to PS5 after Build", opts_box)
         self._auto_deploy_check.setToolTip("Automatically upload the completed build to your configured PS5 over FTP.")
@@ -713,7 +715,6 @@ class GameWorkspaceWidget(QWidget):
         checks_grid.setColumnStretch(1, 1)
         checks_grid.addWidget(self._prompts_check, 0, 0)
         checks_grid.addWidget(self._auto_deploy_check, 0, 1)
-        checks_grid.addWidget(self._ffpkg_check, 1, 0)
         self._checks_grid = checks_grid
         o_lay.addLayout(checks_grid)
         o_lay.addWidget(self._ffpkg_hint_lbl)
@@ -816,7 +817,7 @@ class GameWorkspaceWidget(QWidget):
         self._build_btn.clicked.connect(lambda: self._start_build("build"))
         self._deploy_btn = QPushButton("Deploy to PS5 (FTP)", page)
         self._deploy_btn.setToolTip(
-            "Upload the built game to your PS5 over FTP (automatically sends .ffpkg when Pack .ffpkg is enabled)."
+            "Upload the built loose files to your PS5 over FTP."
         )
         self._deploy_btn.clicked.connect(self._start_smart_deploy)
         self._fast_update_btn = QPushButton("Send eboot.bin (Fast Update)", page)
@@ -1708,10 +1709,7 @@ class GameWorkspaceWidget(QWidget):
             return None
         mode = str(info.get("mode", "unknown") or "unknown").lower()
         ps5_installed = bool(self._ps5_installed_version)
-        ffpkg_mode = bool(
-            (hasattr(self, "_ffpkg_check") and self._ffpkg_check.isChecked())
-            or self._ps5_install_mode == "ffpkg"
-        )
+        ffpkg_mode = bool(self._ps5_install_mode == "ffpkg")
         has_ready_for_fast = self._has_built_eboot() or self._has_dump_selected()
 
         if mode == "fast" and ps5_installed and not ffpkg_mode:
@@ -1861,7 +1859,9 @@ class GameWorkspaceWidget(QWidget):
             )
             return
         out_root = self._resolved_out_root()
-        pack_ffpkg = False if eboot_only else (self._ffpkg_check.isChecked() or action == "ffpkg")
+        if action == "ffpkg":
+            action = "build"
+        pack_ffpkg = False
         auto_deploy_wanted = True if fast_update_deploy else self._auto_deploy_check.isChecked()
         if (
             auto_deploy_wanted
@@ -2084,7 +2084,7 @@ class GameWorkspaceWidget(QWidget):
             tot_ram, avail_ram = _probe_memory_gib()
             workers = suggest_build_workers(avail_ram or tot_ram)
 
-            pack_ffpkg = bool(self._ffpkg_check.isChecked())
+            pack_ffpkg = False
             if dump_bytes is not None and dump_bytes >= 0:
                 loose_req = int(dump_bytes * 1.15 + 2.0 * gib)
                 ffpkg_req = int(dump_bytes * 2.25 + 3.0 * gib)
@@ -2279,11 +2279,8 @@ class GameWorkspaceWidget(QWidget):
             return
         tag = info.get("tag", "")
         mode = info.get("mode", "unknown")
-        ffpkg_checked = bool(hasattr(self, "_ffpkg_check") and self._ffpkg_check.isChecked())
         if mode == "fast" and self._ps5_install_mode == "ffpkg":
             mode_txt = "Installed as .ffpkg — Fast Update does not apply · Full Rebuild Required"
-        elif mode == "fast" and ffpkg_checked:
-            mode_txt = "Pack .ffpkg selected — Fast Update does not apply · Full Rebuild Required"
         elif mode == "fast":
             mode_txt = "Fast Update (Send eboot.bin)"
         elif mode == "full":
@@ -2780,11 +2777,6 @@ class GameWorkspaceWidget(QWidget):
                 "Please run 'Build PS5' first before deploying to your PS5.",
             )
             self._refresh_deploy_buttons_state()
-            return
-        ffpkg = self._resolved_ffpkg_path()
-        title_dir = self._resolved_title_dir()
-        if ffpkg.is_file() and (self._ffpkg_check.isChecked() or not (title_dir / "eboot.bin").is_file()):
-            self._start_deploy_ffpkg()
             return
         self._start_deploy_title(fast_update=False)
 

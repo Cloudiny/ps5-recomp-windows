@@ -45,8 +45,10 @@ from hub.ps5_ftp import (
     PS5ConnectionConfig,
     deploy_ffpkg,
     deploy_title,
+    inspect_shader_pack_file,
     load_ps5_config,
     resolve_data_slug,
+    validate_built_shader_packs,
 )
 from hub.wsl_entry_bridge import (
     DECRYPTED_CONTAINER_EXTS,
@@ -1034,6 +1036,19 @@ class EngineBuildWorker(QThread):
                 detail = "\n".join(tail) or f"Builder failed with exit code {proc.returncode}."
                 self.failed.emit(format_oom_hint(detail))
                 return
+
+            if action in ("build", "ffpkg") and not self.request.eboot_only and self.request.include_shaders:
+                chk_slug = resolve_data_slug(
+                    self.request.port,
+                    result_payload.get("port_config") or extracted.port_config,
+                )
+                chk_tdir_raw = result_payload.get("title_dir") or norm.get("title_dir")
+                chk_tdir = Path(str(chk_tdir_raw)) if chk_tdir_raw else None
+                pack_err = validate_built_shader_packs(chk_tdir, data_slug=chk_slug)
+                if pack_err:
+                    self.log_line.emit(f"[ERROR] {pack_err}")
+                    self.failed.emit(pack_err)
+                    return
 
             if self.request.auto_deploy and action in ("build", "ffpkg"):
                 ps5_cfg = self.request.ps5_config or load_ps5_config()
