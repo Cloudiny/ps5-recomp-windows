@@ -112,6 +112,13 @@ from hub.console_ui import (
     SixStageProgressBar,
 )
 from hub.engine_runner import BuildRequest, EngineBuildWorker, estimate_build_disk_space
+from hub.game_input import (
+    FOLDER_LAYOUTS,
+    GAME_INPUT_SWITCH,
+    find_game_root,
+    game_input_problem,
+    resolve_game_input,
+)
 from hub.mods import (
     GameBananaMod,
     StagedMod,
@@ -151,6 +158,7 @@ from hub.ps5_ftp import (
 from hub.wsl_runtime import RuntimeStatus, probe_runtime_status
 
 _DETACHED_WORKSPACE_WORKERS: set[QThread] = set()
+SWITCH_DUMP_PLACEHOLDER = "Decrypted game dump folder (exefs/ + romfs/) or decrypted .nup / .nx file..."
 
 
 def _qcolor(hex_str: str, fallback: str = "#1a75ff") -> QColor:
@@ -603,7 +611,7 @@ class GameWorkspaceWidget(QWidget):
 
         p_grid.addWidget(QLabel("Decrypted Dump:", paths_box), 0, 0)
         self._dump_edit = QLineEdit(paths_box)
-        self._dump_edit.setPlaceholderText("Decrypted game dump folder (exefs/ + romfs/) or decrypted .nup / .nx file...")
+        self._dump_edit.setPlaceholderText(SWITCH_DUMP_PLACEHOLDER)
         self._dump_edit.textChanged.connect(self._persist_port_paths)
         p_grid.addWidget(self._dump_edit, 0, 1)
         self._dump_dir_btn = QPushButton("Folder...", paths_box)
@@ -1268,6 +1276,7 @@ class GameWorkspaceWidget(QWidget):
         self._port = port
         self._port_config = dict(port_config) if port_config else {}
         self.clear_busy_notice()
+        self._refresh_dump_input()
 
         self._title_badge.setText(port.title_id)
         self._game_title_lbl.setText(port.name)
@@ -1571,11 +1580,25 @@ class GameWorkspaceWidget(QWidget):
         parent = base.parent if base.parent != base else base
         return str(parent / "out")
 
+    def _game_input(self) -> str:
+        return resolve_game_input(self._port, self._port_config) if self._port is not None else GAME_INPUT_SWITCH
+
+    def _refresh_dump_input(self) -> None:
+        """Match the dump row to the console the port's game comes from."""
+        layout = FOLDER_LAYOUTS.get(self._game_input())
+        self._dump_edit.setPlaceholderText(
+            f"Decrypted {layout.label} game folder ({layout.example})..." if layout else SWITCH_DUMP_PLACEHOLDER
+        )
+        self._dump_nup_btn.setVisible(layout is None)
+
     def _browse_dump_dir(self) -> None:
         self.popup_opened.emit()
+        layout = FOLDER_LAYOUTS.get(self._game_input())
         chosen = QFileDialog.getExistingDirectory(
             self,
-            "Select Decrypted Game Dump Folder (exefs/ + romfs/)",
+            f"Select Decrypted {layout.label} Game Folder ({layout.example})"
+            if layout
+            else "Select Decrypted Game Dump Folder (exefs/ + romfs/)",
             self._dump_edit.text() or str(Path.home()),
         )
         if chosen:
@@ -1837,6 +1860,16 @@ class GameWorkspaceWidget(QWidget):
             )
             return
         dump_raw = self._dump_edit.text().strip()
+        game_input = self._game_input()
+        if (
+            game_input in FOLDER_LAYOUTS
+            and action in ("build", "ffpkg")
+            and not self._offline_preview
+            and (dump_raw or not eboot_only)
+            and (not dump_raw or find_game_root(Path(dump_raw), game_input) is None)
+        ):
+            QMessageBox.warning(self, "Decrypted Dump Required", game_input_problem(Path(dump_raw), game_input))
+            return
         if (
             action in ("build", "ffpkg")
             and not eboot_only

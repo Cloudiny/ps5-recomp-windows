@@ -14,6 +14,7 @@ from typing import Any
 
 from hub import __version__, data_home
 from hub.bug_report import _probe_memory_gib, sanitize_text
+from hub.game_input import FOLDER_LAYOUTS, GAME_INPUT_SWITCH, find_game_root, game_input_problem
 
 
 @dataclass(frozen=True)
@@ -80,13 +81,20 @@ def _disk_free_gib(path: Path) -> float | None:
         return None
 
 
-def validate_dump_dir(dump_path: Path | None) -> CheckItem:
+def validate_dump_dir(dump_path: Path | None, game_input: str = GAME_INPUT_SWITCH) -> CheckItem:
     """Lightweight pre-flight check for a user-selected decrypted game dump folder or file."""
     if dump_path is None or not str(dump_path).strip():
         return CheckItem("dump", "Game Dump", "warn", "No dump path selected yet.")
     p = Path(dump_path)
     if not p.exists():
         return CheckItem("dump", "Game Dump", "fail", f"Path does not exist: {p.name}", "Choose a valid dump folder or file.")
+    if game_input in FOLDER_LAYOUTS:
+        layout = FOLDER_LAYOUTS[game_input]
+        if find_game_root(p, game_input) is not None:
+            return CheckItem("dump", "Game Dump", "ok", f"Valid {layout.label} layout detected ({layout.example}).")
+        return CheckItem(
+            "dump", "Game Dump", "fail", f"No {layout.label} game folder found.", game_input_problem(p, game_input)
+        )
     if p.is_file():
         ext = p.suffix.lower()
         if ext in (".nup", ".nx", ".ffpkg"):
@@ -145,6 +153,7 @@ def validate_dump_dir(dump_path: Path | None) -> CheckItem:
 def run_environment_doctor(
     *,
     dump_dir: Path | None = None,
+    game_input: str = GAME_INPUT_SWITCH,
     out_dir: Path | None = None,
     engine_dir: Path | None = None,
     ps5_host: str = "",
@@ -228,7 +237,7 @@ def run_environment_doctor(
             items.append(CheckItem("py_lifter", "Python Lifter Deps", "ok", "Ready (unicorn, capstone)."))
 
     if dump_dir is not None:
-        items.append(validate_dump_dir(dump_dir))
+        items.append(validate_dump_dir(dump_dir, game_input))
 
     if check_ps5_ftp and ps5_host.strip():
         import socket

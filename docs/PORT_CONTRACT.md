@@ -77,6 +77,7 @@ squashfs-root/
 | `supports_fps_hud` | `bool` | Yes | Declares whether the port accepts `fps_hud` in its options payload. |
 | `supports_hud_position` | `bool` | Yes | Declares whether the port accepts `fps_hud_pos` in its options payload. |
 | `supports_mods` | `bool` | Yes | Shows or hides the `Mods` tab in the port workspace. |
+| `game_input` | `str` | Optional | Console the game dump comes from: `"switch"` (default), `"wii"` or `"wiiu"`. Sets which decrypted folder layout the Hub asks for and checks (see section 4). |
 | `gamebanana_game_id` | `int` | Yes | Enables the built-in GameBanana browser when `> 0`. |
 
 Capability and default fields may alternatively be nested under `"capabilities": { "framegen": ..., "fps_hud": ..., "hud_position": ..., "default_res": ..., "default_fps_cap": ..., "default_framegen": ..., "default_fps_hud": ..., "default_hud_pos": ..., "mods": ... }`.
@@ -87,6 +88,7 @@ Capability and default fields may alternatively be nested under `"capabilities":
 
 1. **Decrypted Game Dumps Only:**
    Port engines operate strictly on user-supplied, already-decrypted dumps (`exefs/` + `romfs/` directory or pre-packed `.nup`). Engines must never request or process encryption keys (`prod.keys`, `title.keys`) or encrypted container formats (`.nsp`, `.xci`, `.nsz`, `.xcz`).
+   Ports with `"game_input": "wii"` or `"wiiu"` receive an extracted folder in `game_dir` / `game_input` instead: `sys/` (with `main.dol`) + `files/` for Wii, or `code/` (with an `.rpx`) + `content/` + `meta/` for Wii U. The Hub finds that folder up to two levels below the selected one and passes its path. Disc images (`.iso`, `.wbfs`, `.rvz`, `.wud`, `.wux`, ...) are rejected.
 2. **Options Payload & Forward Compatibility:**
    `builder/wsl_entry.py` receives a JSON options dictionary containing `title_dir`, `game_dir` / `game_input`, `shader_cache_dir`, `storage_root` (`"/data"` or `"/mnt/ext1"`), `res`, `hz`, `frame_gen`, `fps_hud`, `fps_hud_pos`, `include_prompts`, `include_shaders`, `eboot_only`, and `pack_ffpkg` / `out_ffpkg`. Engines should read fields via `options.get(...)` rather than strict keyword unpacking so newly added Hub options remain backwards-compatible.
 3. **Fast `eboot.bin` Updates (`eboot_only=True`):**
@@ -136,6 +138,7 @@ The Hub synchronizes its official catalog from `https://cloudiny.github.io/data/
 | `supports_fps_hud` | Optional | `true` | Whether the port accepts `fps_hud` |
 | `supports_hud_position` | Optional | `true` | Whether the port accepts `fps_hud_pos` |
 | `has_gui` | Optional | `false` | Set `false` for headless engines |
+| `game_input` | Optional | `"wiiu"` | Console the game dump comes from: `"switch"` (default), `"wii"` or `"wiiu"` |
 
 ---
 
