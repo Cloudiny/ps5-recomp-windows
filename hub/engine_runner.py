@@ -41,6 +41,7 @@ from hub.catalog import (
     resolve_default_upscaler,
     resolve_latest_appimage,
 )
+from hub.game_input import FOLDER_LAYOUTS, find_game_root, game_input_problem, resolve_game_input
 from hub.ps5_ftp import (
     PS5ConnectionConfig,
     deploy_ffpkg,
@@ -366,7 +367,14 @@ def normalize_port_options(
     out_root = Path(request.out_root) if request.out_root is not None else _default_build_out_root(request.port.id)
     title_id = request.port.title_id.strip().upper() or "PPSA00000"
     action = str(request.action or "build").strip().lower()
-    game_str = str(request.game_path) if request.game_path is not None else None
+    game_input = resolve_game_input(request.port, port_config)
+    game_path = request.game_path
+    if game_path is not None and game_input in FOLDER_LAYOUTS and action in ("build", "ffpkg"):
+        game_root = find_game_root(Path(game_path), game_input)
+        if game_root is None:
+            raise ValueError(game_input_problem(Path(game_path), game_input))
+        game_path = game_root
+    game_str = str(game_path) if game_path is not None else None
     if request.game_path is not None and request.game_path.suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz"):
         raise ValueError(
             "Encrypted console package files (.nsp / .xci / .nsz / .xcz) are not supported. "

@@ -73,6 +73,7 @@ class PortEntry:
     default_framegen: str = ""
     default_fps_hud: bool | None = None
     has_gui: bool | None = None
+    game_input: str = ""
     local_appimage: str = ""
     local_project_root: str = ""
     tier: str = "official"
@@ -193,6 +194,7 @@ class PortEntry:
             default_framegen=default_framegen,
             default_fps_hud=default_fps_hud,
             has_gui=has_gui,
+            game_input=str(raw.get("game_input") or caps.get("game_input") or "").strip().lower(),
             local_appimage=str(raw.get("local_appimage") or "").strip(),
             local_project_root=str(raw.get("local_project_root") or "").strip(),
             tier=tier,
